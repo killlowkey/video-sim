@@ -1,0 +1,13 @@
+[package]
+name = "sim-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sim-core = { path = "../sim-core" }
+sea-orm = { version = "1.1", default-features = false, features = ["macros", "runtime-tokio", "sqlx-sqlite", "with-json"] }
+sea-orm-migration = { version = "1.1", default-features = false, features = ["runtime-tokio", "sqlx-sqlite"] }
+uuid.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["sqlite"] }

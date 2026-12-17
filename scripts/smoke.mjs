@@ -1,0 +1,107 @@
+// Exercises a copied VideoSim binary from an empty working directory.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { chmod, copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { randomBytes } from 'node:crypto'
+
+const source = resolve(process.argv[2] ?? (process.platform === 'win32' ? 'target/debug/videosim.exe' : 'target/debug/videosim'))
+const dir = await mkdtemp(join(tmpdir(), 'videosim-check-'))
+const executable = join(dir, basename(source))
+const env = { ...process.env, VIDEOSIM_MCP_TOKEN: randomBytes(32).toString('hex'), NO_COLOR: '1', RUST_LOG: 'videosim=info' }
+const children = new Set()
+let logs = ''
+
+function launch(...args) {
+  const child = spawn(executable, args, { cwd: dir, env, windowsHide: true })
+  children.add(child)
+  child.on('exit', () => children.delete(child))
+  child.stderr.setEncoding('utf8').on('data', data => { logs = (logs + data).slice(-4000) })
+  return child
+}
+
+async function stop(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill()
+  await exited
+}
+
+async function start() {
+  const server = launch('--port', '0')
+  const lines = createInterface({ input: server.stderr, signal: AbortSignal.timeout(15_000) })
+  for await (const line of lines) {
+    const result = line.match(/http:\/\/127\.0\.0\.1:\d+/)
+    if (result) return { server, url: result[0] }
+  }
+  throw new Error('Server never announced a loopback address')
+}
+
+async function call(url, path, method = 'GET', body) {
+  const response = await fetch(url + path, {
+    method, signal: AbortSignal.timeout(5_000),
+    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  })
+  assert.ok(response.ok, `${method} ${path}: ${response.status} ${!response.ok ? await response.text() : ''}`)
+  return response
+}
+
+async function testStdio(url, id) {
+  const bridge = launch('mcp', '--endpoint', url + '/mcp')
+  const lines = createInterface({ input: bridge.stdout, signal: AbortSignal.timeout(15_000) })[Symbol.asyncIterator]()
+  let seq = 0
+  const send = message => bridge.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+  const rpc = async (method, params) => {
+    const id = ++seq
+    send({ id, method, params })
+    for (;;) {
+      const line = await lines.next()
+      assert.equal(line.done, false, `Bridge closed during ${method}`)
+      const response = JSON.parse(line.value)
+      if (response.id !== id) continue
+      assert.equal(response.error, undefined, JSON.stringify(response.error))
+      return response.result
+    }
+  }
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'VideoSim smoke', version: '1' } })
+  send({ method: 'notifications/initialized' })
+  assert.ok((await rpc('tools/list', {})).tools.some(tool => tool.name === 'invoke_device_action'))
+  const result = await rpc('tools/call', { name: 'invoke_device_action', arguments: { id, action: 'ping' } })
+  assert.equal(result.structuredContent?.data?.pings, 1, JSON.stringify(result))
+  bridge.stdin.end()
+  await lines.return()
+  await stop(bridge)
+}
+
+try {
+  await copyFile(source, executable)
+  if (process.platform !== 'win32') await chmod(executable, 0o755)
+  const { server, url } = await start()
+  const index = await (await call(url, '/')).text()
+  assert.match(index, /VideoSim/)
+  const asset = index.match(/src="(\/assets\/[^\"]+\.js)"/)
+  assert.ok(asset, 'Embedded index references a bundled JS entry')
+  await call(url, asset[1])
+  assert.deepEqual(await (await call(url, '/api/v1/health')).json(), { status: 'ok' })
+  const device = await (await call(url, '/api/v1/devices', 'POST', { name: 'Smoke', driver: 'custom_sdk' })).json()
+  const path = `/api/v1/devices/${device.id}`
+  await call(url, path + '/start', 'POST')
+  await testStdio(url, device.id)
+  assert.equal((await (await call(url, path + '/state')).json()).details.pings, 1)
+  await call(url, path + '/stop', 'POST')
+  await stop(server)
+  const restarted = await start()
+  const devices = await (await call(restarted.url, '/api/v1/devices')).json()
+  assert.equal(devices[0].id, device.id)
+  assert.equal((await (await call(restarted.url, path + '/state')).json()).status, 'stopped')
+  console.log('Standalone binary: embedded web, REST, MCP stdio/HTTP, and SQLite restart verified')
+} catch (error) {
+  process.stderr.write(logs)
+  throw error
+} finally {
+  await Promise.all([...children].map(stop))
+  await rm(dir, { recursive: true, force: true, maxRetries: 4 })
+}

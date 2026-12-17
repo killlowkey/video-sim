@@ -1,0 +1,12 @@
+[package]
+name = "sim-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sim-core = { path = "../sim-core" }
+async-trait.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

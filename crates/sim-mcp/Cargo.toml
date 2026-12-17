@@ -1,0 +1,25 @@
+[package]
+name = "sim-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sim-sdk = { path = "../sim-sdk" }
+sim-engine = { path = "../sim-engine" }
+rmcp = { version = "=3.15.0", default-features = false, features = ["client", "server", "macros", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "transport-io"] }
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+tracing.workspace = true
+subtle = "2"
+reqwest = { version = "0.13", default-features = false }
+url = "2"
+tokio.workspace = true
+tokio-util = "0.7"
+
+[dev-dependencies]
+sim-db = { path = "../sim-db" }

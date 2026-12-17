@@ -1,0 +1,17 @@
+/target/
+/web/node_modules/
+/web/dist/
+/data/
+/.idea/
+/.vscode/
+/.claude/settings.local.json
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.pem
+*.key
+*.pfx
+*.log

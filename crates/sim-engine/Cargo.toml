@@ -1,0 +1,15 @@
+[package]
+name = "sim-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sim-db = { path = "../sim-db" }
+sim-sdk = { path = "../sim-sdk" }
+sea-orm = { version = "1.1", default-features = false }
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
