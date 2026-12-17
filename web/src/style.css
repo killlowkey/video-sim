@@ -928,26 +928,7 @@ code, .mono {
   gap: 10px;
 }
 
-/* Active Streams Display */
-.stream-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.stream-mini-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 12px;
-}
-
-.stream-dest {
-  color: var(--ink);
-  font-weight: 500;
-}
-
+/* Active Streams Display (Detail Page) */
 .stream-card-list {
   display: flex;
   flex-direction: column;
@@ -1000,11 +981,6 @@ code, .mono {
   background: var(--good-bg);
 }
 
-.stream-type-tag.sm {
-  padding: 1px 6px;
-  font-size: 11px;
-}
-
 .stream-type-tag.playback {
   color: var(--gb);
   background: var(--gb-bg);
@@ -1028,14 +1004,55 @@ code, .mono {
   white-space: nowrap;
 }
 
-.speed-tag.sm {
-  padding: 1px 5px;
-  font-size: 11px;
-}
-
 .speed-tag.paused {
   color: var(--warn);
   background: var(--warn-bg);
+}
+
+.preset-channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.preset-channel-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preset-channel-head {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.preset-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.preset-chip.active {
+  border-color: var(--good);
+  background: var(--good-bg);
+  color: var(--good);
+  font-weight: 600;
+}
+
+.preset-id {
+  opacity: 0.75;
 }
 
 .form-disclosure {

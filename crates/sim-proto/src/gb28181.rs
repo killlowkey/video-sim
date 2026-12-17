@@ -1,8 +1,8 @@
 //! GB/T 28181 device simulator supporting global or per-device upstream SIP settings,
-//! multi-channel catalog with IP info, live/playback/download streaming, RecordInfo query,
-//! MANSRTSP/XML playback speed & pause/seek control, and live stream telemetry.
+//! multi-channel catalog with IP/PTZ info, preset query/control, live/playback/download streaming,
+//! RecordInfo query, MANSRTSP/XML playback speed & pause/seek control, and live stream telemetry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
 use sim_sdk::{
-    DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance, DeviceSpec, DriverDescriptor,
-    DriverError, GbSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
+    ActionDescriptor, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance, DeviceSpec,
+    DriverDescriptor, DriverError, GbSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -438,6 +438,189 @@ struct StreamSnapshot {
     started_at_ms: u64,
 }
 
+#[derive(Clone, Serialize)]
+struct PresetEntry {
+    id: u8,
+    name: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ChannelPresetSnapshot {
+    channel_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_preset: Option<u8>,
+    presets: Vec<PresetEntry>,
+}
+
+#[derive(Clone)]
+struct ChannelPresets {
+    presets: BTreeMap<u8, String>,
+    active_preset: Option<u8>,
+}
+
+impl Default for ChannelPresets {
+    fn default() -> Self {
+        let mut presets = BTreeMap::new();
+        presets.insert(1, "Preset_1".into());
+        presets.insert(2, "Preset_2".into());
+        Self {
+            presets,
+            active_preset: Some(1),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PresetStore {
+    channels: Vec<String>,
+    by_channel: BTreeMap<String, ChannelPresets>,
+}
+
+impl PresetStore {
+    fn new(channels: &[String]) -> Self {
+        let mut by_channel = BTreeMap::new();
+        for ch in channels {
+            by_channel.insert(ch.clone(), ChannelPresets::default());
+        }
+        Self {
+            channels: channels.to_vec(),
+            by_channel,
+        }
+    }
+
+    fn resolve_channel<'a>(&'a self, requested: Option<&str>) -> Option<&'a str> {
+        if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ch) = self.channels.iter().find(|ch| ch.as_str() == id) {
+                return Some(ch.as_str());
+            }
+            return None;
+        }
+        self.channels.first().map(String::as_str)
+    }
+
+    fn resolve_or_first<'a>(&'a self, target_id: &str) -> Option<&'a str> {
+        self.channels
+            .iter()
+            .find(|ch| ch.as_str() == target_id)
+            .or_else(|| self.channels.first())
+            .map(String::as_str)
+    }
+
+    fn list_for(&self, target_id: &str) -> Vec<PresetEntry> {
+        let Some(ch) = self.resolve_or_first(target_id) else {
+            return Vec::new();
+        };
+        let Some(state) = self.by_channel.get(ch) else {
+            return Vec::new();
+        };
+        state
+            .presets
+            .iter()
+            .map(|(&id, name)| PresetEntry {
+                id,
+                name: name.clone(),
+            })
+            .collect()
+    }
+
+    fn set_preset(
+        &mut self,
+        channel_id: &str,
+        preset_id: u8,
+        name: Option<&str>,
+    ) -> ChannelPresetSnapshot {
+        let ch_key = self
+            .resolve_or_first(channel_id)
+            .unwrap_or(channel_id)
+            .to_owned();
+        let entry = self.by_channel.entry(ch_key.clone()).or_default();
+        let clean_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>());
+        match clean_name {
+            Some(n) => {
+                entry.presets.insert(preset_id, n);
+            }
+            None => {
+                entry
+                    .presets
+                    .entry(preset_id)
+                    .or_insert_with(|| format!("Preset_{preset_id}"));
+            }
+        }
+        entry.active_preset = Some(preset_id);
+        self.snapshot_for(&ch_key)
+    }
+
+    fn goto_preset(
+        &mut self,
+        channel_id: &str,
+        preset_id: u8,
+    ) -> Result<ChannelPresetSnapshot, DriverError> {
+        let ch_key = self
+            .resolve_or_first(channel_id)
+            .unwrap_or(channel_id)
+            .to_owned();
+        let entry = self.by_channel.entry(ch_key.clone()).or_default();
+        if !entry.presets.contains_key(&preset_id) {
+            return Err(DriverError::Invalid(format!("预置位 {preset_id} 不存在")));
+        }
+        entry.active_preset = Some(preset_id);
+        Ok(self.snapshot_for(&ch_key))
+    }
+
+    fn goto_preset_sip(&mut self, channel_id: &str, preset_id: u8) {
+        let ch_key = self
+            .resolve_or_first(channel_id)
+            .unwrap_or(channel_id)
+            .to_owned();
+        let entry = self.by_channel.entry(ch_key).or_default();
+        if entry.presets.contains_key(&preset_id) {
+            entry.active_preset = Some(preset_id);
+        }
+    }
+
+    fn delete_preset(&mut self, channel_id: &str, preset_id: u8) -> ChannelPresetSnapshot {
+        let ch_key = self
+            .resolve_or_first(channel_id)
+            .unwrap_or(channel_id)
+            .to_owned();
+        let entry = self.by_channel.entry(ch_key.clone()).or_default();
+        entry.presets.remove(&preset_id);
+        if entry.active_preset == Some(preset_id) {
+            entry.active_preset = None;
+        }
+        self.snapshot_for(&ch_key)
+    }
+
+    fn snapshot_for(&self, channel_id: &str) -> ChannelPresetSnapshot {
+        let state = self.by_channel.get(channel_id);
+        ChannelPresetSnapshot {
+            channel_id: channel_id.to_owned(),
+            active_preset: state.and_then(|s| s.active_preset),
+            presets: state
+                .map(|s| {
+                    s.presets
+                        .iter()
+                        .map(|(&id, name)| PresetEntry {
+                            id,
+                            name: name.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn snapshots(&self) -> Vec<ChannelPresetSnapshot> {
+        self.channels
+            .iter()
+            .map(|ch| self.snapshot_for(ch))
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct Status {
     registered: bool,
@@ -449,6 +632,7 @@ struct Status {
 struct GbInstance {
     worker: Worker,
     status: Arc<Mutex<Status>>,
+    presets: Arc<Mutex<PresetStore>>,
     device_id: String,
     channels: Vec<String>,
     upstream: SocketAddrV4,
@@ -465,7 +649,7 @@ impl ProtocolDriver for GbDriver {
             id: "gb28181".into(),
             name: "GB28181".into(),
             description:
-                "GB/T 28181 设备模拟，支持多通道、录像查询与倍速回放、UDP/TCP 连接与自定义码流。"
+                "GB/T 28181 设备模拟，支持多通道、预置位管理与查询、录像查询与倍速回放、UDP/TCP 连接与自定义码流。"
                     .into(),
             config_schema: json!({
                 "type": "object",
@@ -485,7 +669,48 @@ impl ProtocolDriver for GbDriver {
                     "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
                 }
             }),
-            actions: vec![],
+            actions: vec![
+                ActionDescriptor {
+                    id: "set_preset".into(),
+                    description: "设置或修改指定预置位（编号 1–255）。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["preset_id"],
+                        "properties": {
+                            "preset_id": { "type": "integer", "minimum": 1, "maximum": 255, "default": 1 },
+                            "name": { "type": "string", "maxLength": 64 },
+                            "channel_id": { "type": "string", "pattern": "^[0-9]{20}$" }
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "goto_preset".into(),
+                    description: "调用指定预置位（编号 1–255）。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["preset_id"],
+                        "properties": {
+                            "preset_id": { "type": "integer", "minimum": 1, "maximum": 255, "default": 1 },
+                            "channel_id": { "type": "string", "pattern": "^[0-9]{20}$" }
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "delete_preset".into(),
+                    description: "删除指定预置位（编号 1–255）。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["preset_id"],
+                        "properties": {
+                            "preset_id": { "type": "integer", "minimum": 1, "maximum": 255, "default": 1 },
+                            "channel_id": { "type": "string", "pattern": "^[0-9]{20}$" }
+                        }
+                    }),
+                },
+            ],
         }
     }
 
@@ -633,6 +858,7 @@ async fn start(
     }));
     let device_id = cfg.device_id.clone();
     let channels = cfg.channel_ids();
+    let presets = Arc::new(Mutex::new(PresetStore::new(&channels)));
     let upstream = operator.upstream;
     let platform_id = operator.platform_id.clone();
     let transport = operator.transport;
@@ -645,6 +871,7 @@ async fn start(
         name,
         profile: profile.clone(),
         status: status.clone(),
+        presets: presets.clone(),
         call_id: format!("{:016x}@{}", rand::random::<u64>(), local.ip()),
         from_tag: random_tag(),
         cseq: 1,
@@ -660,6 +887,7 @@ async fn start(
     Ok(GbInstance {
         worker,
         status,
+        presets,
         device_id,
         channels,
         upstream,
@@ -675,6 +903,7 @@ impl DeviceInstance for GbInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         let stopped = self.worker.finished().await;
         let state = self.status.lock().unwrap().clone();
+        let presets = self.presets.lock().unwrap().snapshots();
         RuntimeSnapshot {
             status: if stopped {
                 "stopped"
@@ -698,6 +927,7 @@ impl DeviceInstance for GbInstance {
                 "streaming": !stopped && state.active_streams > 0,
                 "active_streams": if stopped { 0 } else { state.active_streams },
                 "streams": if stopped { Vec::<StreamSnapshot>::new() } else { state.streams },
+                "presets": presets,
                 "transport": self.transport.as_str(),
                 "codec": "H264/PS",
                 "media_file": self.profile.clip.id,
@@ -707,8 +937,67 @@ impl DeviceInstance for GbInstance {
         }
     }
 
-    async fn action(&self, action: &str, _params: Value) -> Result<Value, DriverError> {
-        Err(DriverError::Unsupported(action.into()))
+    async fn action(&self, action: &str, params: Value) -> Result<Value, DriverError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SetPresetParams {
+            preset_id: u8,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            channel_id: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PresetIdParams {
+            preset_id: u8,
+            #[serde(default)]
+            channel_id: Option<String>,
+        }
+
+        match action {
+            "set_preset" => {
+                let p = config::<SetPresetParams>(&params)?;
+                if p.preset_id == 0 {
+                    return Err(DriverError::Invalid("预置位编号须在 1–255 之间".into()));
+                }
+                let mut store = self.presets.lock().unwrap();
+                let ch = store
+                    .resolve_channel(p.channel_id.as_deref())
+                    .ok_or_else(|| DriverError::Invalid("指定的通道编码不存在".into()))?
+                    .to_owned();
+                let snap = store.set_preset(&ch, p.preset_id, p.name.as_deref());
+                Ok(json!(snap))
+            }
+            "goto_preset" => {
+                let p = config::<PresetIdParams>(&params)?;
+                if p.preset_id == 0 {
+                    return Err(DriverError::Invalid("预置位编号须在 1–255 之间".into()));
+                }
+                let mut store = self.presets.lock().unwrap();
+                let ch = store
+                    .resolve_channel(p.channel_id.as_deref())
+                    .ok_or_else(|| DriverError::Invalid("指定的通道编码不存在".into()))?
+                    .to_owned();
+                let snap = store.goto_preset(&ch, p.preset_id)?;
+                Ok(json!(snap))
+            }
+            "delete_preset" => {
+                let p = config::<PresetIdParams>(&params)?;
+                if p.preset_id == 0 {
+                    return Err(DriverError::Invalid("预置位编号须在 1–255 之间".into()));
+                }
+                let mut store = self.presets.lock().unwrap();
+                let ch = store
+                    .resolve_channel(p.channel_id.as_deref())
+                    .ok_or_else(|| DriverError::Invalid("指定的通道编码不存在".into()))?
+                    .to_owned();
+                let snap = store.delete_preset(&ch, p.preset_id);
+                Ok(json!(snap))
+            }
+            _ => Err(DriverError::Unsupported(action.into())),
+        }
     }
 
     async fn stop(&self) -> Result<(), DriverError> {
@@ -758,6 +1047,7 @@ struct Endpoint {
     name: String,
     profile: StreamProfile,
     status: Arc<Mutex<Status>>,
+    presets: Arc<Mutex<PresetStore>>,
     call_id: String,
     from_tag: String,
     cseq: u32,
@@ -1089,7 +1379,7 @@ impl Endpoint {
                     let _ = self.send(&reply(&message, "403 Forbidden")).await;
                 }
             }
-            SipMethod::Message => self.query(&message).await,
+            SipMethod::Message => self.handle_message(&message).await,
             SipMethod::Invite => self.invite(&message, cseq, &target_id).await,
             SipMethod::Ack => {
                 if let Some(call_id) = message.get_header("Call-ID")
@@ -1272,7 +1562,7 @@ impl Endpoint {
         }
     }
 
-    async fn query(&mut self, message: &SipMessage) {
+    async fn handle_message(&mut self, message: &SipMessage) {
         let content_type = message.get_header("Content-Type").unwrap_or_default();
         if !content_type
             .split(';')
@@ -1286,7 +1576,22 @@ impl Endpoint {
                 .await;
             return;
         }
-        let Some(query) = parse_query(&message.body, &self.cfg.device_id, &self.channels) else {
+        let Ok(document) = roxmltree::Document::parse(strip_xml_decl(&message.body)) else {
+            let _ = self.send(&reply(message, "400 Bad Request")).await;
+            return;
+        };
+        let root = document.root_element();
+        if root.has_tag_name("Query") {
+            self.handle_query(message, root).await;
+        } else if root.has_tag_name("Control") {
+            self.handle_control(message, root).await;
+        } else {
+            let _ = self.send(&reply(message, "400 Bad Request")).await;
+        }
+    }
+
+    async fn handle_query(&mut self, message: &SipMessage, root: roxmltree::Node<'_, '_>) {
+        let Some(query) = parse_query_node(root, &self.cfg.device_id, &self.channels) else {
             let _ = self.send(&reply(message, "400 Bad Request")).await;
             return;
         };
@@ -1308,7 +1613,7 @@ impl Endpoint {
                         format!("{name}-CH{:02}", idx + 1)
                     };
                     items.push_str(&format!(
-                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><IPAddress>{local_ip}</IPAddress><Port>{local_port}</Port><Status>ON</Status><Longitude>0.0</Longitude><Latitude>0.0</Latitude></Item>",
+                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><IPAddress>{local_ip}</IPAddress><Port>{local_port}</Port><Status>ON</Status><Longitude>0.0</Longitude><Latitude>0.0</Latitude><Info><PTZType>1</PTZType></Info></Item>",
                         &ch_id[..6]
                     ));
                 }
@@ -1325,6 +1630,20 @@ impl Endpoint {
             "DeviceStatus" => {
                 response_device_id = id.as_str();
                 "<Result>OK</Result><Online>ONLINE</Online><Status>OK</Status>".into()
+            }
+            "PresetQuery" => {
+                response_device_id = queried_id.as_str();
+                let presets = self.presets.lock().unwrap().list_for(queried_id);
+                let count = presets.len();
+                let mut items = String::new();
+                for preset in &presets {
+                    items.push_str(&format!(
+                        "<Item><PresetID>{}</PresetID><PresetName>{}</PresetName></Item>",
+                        preset.id,
+                        xml_name(&preset.name)
+                    ));
+                }
+                format!("<PresetList Num=\"{count}\">{items}</PresetList>")
             }
             "RecordInfo" => {
                 response_device_id = queried_id.as_str();
@@ -1363,6 +1682,55 @@ impl Endpoint {
         let cseq = self.next_cseq();
         let response = self.xml_message(cseq, &body);
         let _ = self.send(&response).await;
+    }
+
+    async fn handle_control(&mut self, message: &SipMessage, root: roxmltree::Node<'_, '_>) {
+        let Some(control) = parse_control_node(root, &self.cfg.device_id, &self.channels) else {
+            let _ = self.send(&reply(message, "400 Bad Request")).await;
+            return;
+        };
+        if control.cmd_type != "DeviceControl" {
+            let _ = self.send(&reply(message, "501 Not Implemented")).await;
+            return;
+        }
+        if let Some(ptz_hex) = control.ptz_cmd.as_deref() {
+            let Some(ptz) = parse_ptz_cmd(ptz_hex) else {
+                let _ = self.send(&reply(message, "400 Bad Request")).await;
+                return;
+            };
+            match ptz {
+                PtzCommand::SetPreset(id) => {
+                    self.presets.lock().unwrap().set_preset(
+                        &control.device_id,
+                        id,
+                        control.preset_name.as_deref(),
+                    );
+                }
+                PtzCommand::CallPreset(id) => {
+                    self.presets
+                        .lock()
+                        .unwrap()
+                        .goto_preset_sip(&control.device_id, id);
+                }
+                PtzCommand::DeletePreset(id) => {
+                    self.presets
+                        .lock()
+                        .unwrap()
+                        .delete_preset(&control.device_id, id);
+                }
+                PtzCommand::Other => {}
+            }
+        }
+        let _ = self.send(&reply(message, "200 OK")).await;
+        if let Some(sn) = control.sn {
+            let body = format!(
+                "<Response><CmdType>DeviceControl</CmdType><SN>{sn}</SN><DeviceID>{}</DeviceID><Result>OK</Result></Response>",
+                control.device_id
+            );
+            let cseq = self.next_cseq();
+            let response = self.xml_message(cseq, &body);
+            let _ = self.send(&response).await;
+        }
     }
 
     fn xml_message(&self, cseq: u32, xml: &str) -> SipMessage {
@@ -1942,9 +2310,11 @@ struct QueryRequest {
     record_type: Option<String>,
 }
 
-fn parse_query(body: &str, device_id: &str, channels: &[String]) -> Option<QueryRequest> {
-    let document = roxmltree::Document::parse(strip_xml_decl(body)).ok()?;
-    let root = document.root_element();
+fn parse_query_node(
+    root: roxmltree::Node<'_, '_>,
+    device_id: &str,
+    channels: &[String],
+) -> Option<QueryRequest> {
     if !root.has_tag_name("Query") {
         return None;
     }
@@ -1968,6 +2338,73 @@ fn parse_query(body: &str, device_id: &str, channels: &[String]) -> Option<Query
         end_time: field("EndTime").map(str::to_owned),
         record_type: field("Type").map(str::to_owned),
     })
+}
+
+struct ControlRequest {
+    cmd_type: String,
+    sn: Option<u32>,
+    device_id: String,
+    ptz_cmd: Option<String>,
+    preset_name: Option<String>,
+}
+
+fn parse_control_node(
+    root: roxmltree::Node<'_, '_>,
+    device_id: &str,
+    channels: &[String],
+) -> Option<ControlRequest> {
+    if !root.has_tag_name("Control") {
+        return None;
+    }
+    let req_id = xml_child_text(root, "DeviceID")?;
+    if req_id != device_id && !channels.iter().any(|ch| ch == req_id) {
+        return None;
+    }
+    let cmd_type = xml_child_text(root, "CmdType")?.to_owned();
+    let sn = xml_child_text(root, "SN").and_then(|s| s.parse::<u32>().ok());
+    let ptz_cmd = xml_child_text(root, "PTZCmd").map(str::to_owned);
+    let preset_name = xml_child_text(root, "PresetName")
+        .or_else(|| {
+            root.children()
+                .find(|n| n.has_tag_name("Info"))
+                .and_then(|info| xml_child_text(info, "PresetName"))
+        })
+        .map(str::to_owned);
+    Some(ControlRequest {
+        cmd_type,
+        sn,
+        device_id: req_id.to_owned(),
+        ptz_cmd,
+        preset_name,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtzCommand {
+    SetPreset(u8),
+    CallPreset(u8),
+    DeletePreset(u8),
+    Other,
+}
+
+fn parse_ptz_cmd(raw: &str) -> Option<PtzCommand> {
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.len() != 16 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    if bytes[0] != 0xA5 {
+        return None;
+    }
+    match bytes[3] {
+        0x81 => (bytes[5] > 0).then_some(PtzCommand::SetPreset(bytes[5])),
+        0x82 => (bytes[5] > 0).then_some(PtzCommand::CallPreset(bytes[5])),
+        0x83 => (bytes[5] > 0).then_some(PtzCommand::DeletePreset(bytes[5])),
+        _ => Some(PtzCommand::Other),
+    }
 }
 
 fn parse_mansrtsp_control(body: &str) -> Option<(PlaybackControl, u32)> {

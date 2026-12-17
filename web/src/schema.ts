@@ -3,6 +3,7 @@ import {
   DEFAULT_GB_PORT,
   type Device,
   type Driver,
+  type GbChannelPresets,
   type GbSettings,
   type GbStreamInfo,
   isObject,
@@ -160,6 +161,10 @@ const FIELD_META: Record<string, FieldMeta> = {
   tilt: { label: '垂直位置 (-1~1)', mono: true },
   zoom: { label: '变倍 (0~1)', mono: true },
   preset: { label: '预置位名称', placeholder: 'Preset_1' },
+  preset_id: { label: '预置位编号 (1–255)', placeholder: '1', mono: true },
+  name: { label: '预置位名称', placeholder: 'Preset_1' },
+  channel_id: { label: '通道编码（可选）', placeholder: '留空默认首通道', mono: true },
+  active_preset: { label: '当前预置位', mono: true },
 }
 
 export interface ProtocolVisual {
@@ -482,7 +487,7 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
   const entries: DisplayEntry[] = []
   for (const [key, value] of Object.entries(details)) {
     if (value === undefined || value === null || value === '') continue
-    if (key === 'registered' || key === 'streams' || key === 'upstream_host' || key === 'upstream_port') continue
+    if (key === 'registered' || key === 'streams' || key === 'presets' || key === 'upstream_host' || key === 'upstream_port') continue
 
     if (key === 'registration' && typeof value === 'string') {
       const reg = formatRegistration(value)
@@ -597,6 +602,15 @@ export function formatStreamSpeed(speed: number, paused: boolean): string {
   if (paused) return '已暂停'
   if (!Number.isFinite(speed) || Math.abs(speed - 1) < 0.01) return '1x'
   return `${Number(speed.toFixed(2))}x`
+}
+
+export function parseGbPresets(details: unknown): GbChannelPresets[] {
+  if (!isObject(details) || !Array.isArray(details.presets)) return []
+  return details.presets.filter((item): item is GbChannelPresets => (
+    isObject(item)
+    && typeof item.channel_id === 'string'
+    && Array.isArray(item.presets)
+  ))
 }
 
 export function formatMediaName(mediaFile: unknown): string {

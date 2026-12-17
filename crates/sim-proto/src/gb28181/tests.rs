@@ -96,6 +96,31 @@ fn multi_channel_and_override_resolution() {
     assert_eq!(default_resolved.domain, "3402000000");
 }
 
+#[test]
+fn parse_ptz_cmd_presets_and_validation() {
+    assert_eq!(
+        parse_ptz_cmd("A50F018100010037"),
+        Some(PtzCommand::SetPreset(1))
+    );
+    assert_eq!(
+        parse_ptz_cmd("a5 0f 01 82 00 ff 00 36"),
+        Some(PtzCommand::CallPreset(255))
+    );
+    assert_eq!(
+        parse_ptz_cmd("A50F0183000A0042"),
+        Some(PtzCommand::DeletePreset(10))
+    );
+    // Directional PTZ move & stop accepted as Other
+    assert_eq!(parse_ptz_cmd("A50F01011F0000D5"), Some(PtzCommand::Other));
+    assert_eq!(parse_ptz_cmd("A50F0100000000B5"), Some(PtzCommand::Other));
+    // Preset 0, wrong prefix, or bad length rejected
+    assert_eq!(parse_ptz_cmd("A50F018100000036"), None);
+    assert_eq!(parse_ptz_cmd("A50F018200000037"), None);
+    assert_eq!(parse_ptz_cmd("A50F018300000038"), None);
+    assert_eq!(parse_ptz_cmd("B50F018100010047"), None);
+    assert_eq!(parse_ptz_cmd("A50F0181"), None);
+}
+
 fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str) -> String {
     let tag = to_tag.map(|t| format!(";tag={t}")).unwrap_or_default();
     let content_type = match method {
@@ -265,7 +290,145 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
             .body
             .contains(&format!("<Port>{}</Port>", peer.port()))
     );
+    assert!(catalog.body.contains("<Info><PTZType>1</PTZType></Info>"));
     send(&platform, peer, &reply(&catalog, "200 OK").serialize()).await;
+
+    // PresetQuery returns default presets
+    let preset_query = format!(
+        "<Query><CmdType>PresetQuery</CmdType><SN>21</SN><DeviceID>{DEVICE}</DeviceID></Query>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "preset-q1", 1, None, &preset_query),
+    )
+    .await;
+    let (pq_ack, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("preset-q1")).await;
+    assert!(ok(&pq_ack));
+    let (pq_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>PresetQuery</CmdType>") && m.body.contains("<SN>21</SN>")
+    })
+    .await;
+    assert!(pq_resp.body.contains("<PresetList Num=\"2\">"));
+    assert!(
+        pq_resp
+            .body
+            .contains("<PresetID>1</PresetID><PresetName>Preset_1</PresetName>")
+    );
+    assert!(
+        pq_resp
+            .body
+            .contains("<PresetID>2</PresetID><PresetName>Preset_2</PresetName>")
+    );
+    send(&platform, peer, &reply(&pq_resp, "200 OK").serialize()).await;
+
+    // DeviceControl SetPreset (0x81) preset 5 with custom name
+    let set_preset_xml = format!(
+        "<Control><CmdType>DeviceControl</CmdType><SN>22</SN><DeviceID>{DEVICE}</DeviceID><PTZCmd>A50F01810005003B</PTZCmd><Info><ControlPriority>5</ControlPriority><PresetName>MainGate</PresetName></Info></Control>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "preset-set", 1, None, &set_preset_xml),
+    )
+    .await;
+    let (set_ack, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("preset-set")).await;
+    assert!(ok(&set_ack));
+    let (set_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>DeviceControl</CmdType>") && m.body.contains("<SN>22</SN>")
+    })
+    .await;
+    assert!(set_resp.body.contains("<Result>OK</Result>"));
+    send(&platform, peer, &reply(&set_resp, "200 OK").serialize()).await;
+
+    // DeviceControl CallPreset (0x82) preset 2
+    let call_preset_xml = format!(
+        "<Control><CmdType>DeviceControl</CmdType><SN>23</SN><DeviceID>{DEVICE}</DeviceID><PTZCmd>A50F018200020039</PTZCmd></Control>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "preset-call", 1, None, &call_preset_xml),
+    )
+    .await;
+    let (call_ack, _) = recv(&platform, |m| {
+        m.get_header("Call-ID") == Some("preset-call")
+    })
+    .await;
+    assert!(ok(&call_ack));
+    let (call_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>DeviceControl</CmdType>") && m.body.contains("<SN>23</SN>")
+    })
+    .await;
+    assert!(call_resp.body.contains("<Result>OK</Result>"));
+    send(&platform, peer, &reply(&call_resp, "200 OK").serialize()).await;
+    assert_eq!(
+        instance.snapshot().await.details["presets"][0]["active_preset"],
+        2
+    );
+
+    // DeviceControl DeletePreset (0x83) preset 2
+    let del_preset_xml = format!(
+        "<Control><CmdType>DeviceControl</CmdType><SN>24</SN><DeviceID>{DEVICE}</DeviceID><PTZCmd>A50F01830002003A</PTZCmd></Control>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "preset-del", 1, None, &del_preset_xml),
+    )
+    .await;
+    let (del_ack, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("preset-del")).await;
+    assert!(ok(&del_ack));
+    let (del_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>DeviceControl</CmdType>") && m.body.contains("<SN>24</SN>")
+    })
+    .await;
+    assert!(del_resp.body.contains("<Result>OK</Result>"));
+    send(&platform, peer, &reply(&del_resp, "200 OK").serialize()).await;
+
+    // Local actions also sync with PresetQuery
+    instance
+        .action("set_preset", json!({ "preset_id": 8, "name": "Lobby" }))
+        .await
+        .unwrap();
+    instance
+        .action("goto_preset", json!({ "preset_id": 8 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        instance.snapshot().await.details["presets"][0]["active_preset"],
+        8
+    );
+
+    // PresetQuery reflects 1 (default), 5 (MainGate), 8 (Lobby), without deleted 2
+    let preset_query2 = format!(
+        "<Query><CmdType>PresetQuery</CmdType><SN>25</SN><DeviceID>{DEVICE}</DeviceID></Query>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "preset-q2", 1, None, &preset_query2),
+    )
+    .await;
+    let (pq2_ack, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("preset-q2")).await;
+    assert!(ok(&pq2_ack));
+    let (pq2_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>PresetQuery</CmdType>") && m.body.contains("<SN>25</SN>")
+    })
+    .await;
+    assert!(pq2_resp.body.contains("<PresetList Num=\"3\">"));
+    assert!(
+        pq2_resp
+            .body
+            .contains("<PresetID>5</PresetID><PresetName>MainGate</PresetName>")
+    );
+    assert!(
+        pq2_resp
+            .body
+            .contains("<PresetID>8</PresetID><PresetName>Lobby</PresetName>")
+    );
+    assert!(!pq2_resp.body.contains("<PresetID>2</PresetID>"));
+    send(&platform, peer, &reply(&pq2_resp, "200 OK").serialize()).await;
 
     send(
         &platform,

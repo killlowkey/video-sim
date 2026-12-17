@@ -26,6 +26,7 @@ import {
   type FormValues,
   formValuesFromConfig,
   initialFormValues,
+  parseGbPresets,
   parseGbStreams,
   parseSchemaFields,
 } from '../schema'
@@ -237,6 +238,7 @@ export function DeviceDetailPage({
     ? detailObj.stream_urls.filter((v): v is string => typeof v === 'string')
     : []
   const activeGbStreams = parseGbStreams(details)
+  const gbPresets = parseGbPresets(details)
   const mediaLabel = formatMediaName(detailObj?.media_file ?? device.config?.media_file)
 
   const detailEntries = formatDetailEntries(details).filter(
@@ -400,6 +402,45 @@ export function DeviceDetailPage({
                       : `设备未启动（媒体源：${mediaLabel}）`}
                   </p>
                 )}
+              </div>
+            </section>
+          )}
+
+          {device.driver === 'gb28181' && gbPresets.length > 0 && (
+            <section className="detail-card">
+              <div className="detail-card-head">
+                <h2>
+                  预置位 ({gbPresets.reduce((sum, ch) => sum + ch.presets.length, 0)})
+                </h2>
+              </div>
+              <div className="detail-card-body">
+                <div className="preset-channel-list">
+                  {gbPresets.map(ch => (
+                    <div key={ch.channel_id} className="preset-channel-block">
+                      {gbPresets.length > 1 && (
+                        <div className="preset-channel-head mono">{ch.channel_id}</div>
+                      )}
+                      {ch.presets.length > 0 ? (
+                        <div className="preset-chip-list">
+                          {ch.presets.map(preset => {
+                            const isActive = ch.active_preset === preset.id
+                            return (
+                              <span
+                                key={preset.id}
+                                className={`preset-chip${isActive ? ' active' : ''}`}
+                              >
+                                <span className="preset-id mono">#{preset.id}</span>
+                                <span>{preset.name}</span>
+                              </span>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <p className="empty-inline">暂无预置位</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             </section>
           )}

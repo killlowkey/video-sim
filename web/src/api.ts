@@ -77,6 +77,17 @@ export interface GbStreamInfo {
   started_at_ms: number
 }
 
+export interface GbPresetEntry {
+  id: number
+  name: string
+}
+
+export interface GbChannelPresets {
+  channel_id: string
+  active_preset?: number
+  presets: GbPresetEntry[]
+}
+
 export interface GbSettings {
   upstream_host: string
   upstream_port: number
@@ -242,7 +253,8 @@ export function deviceStatus(readout?: Readout<DeviceState>): { label: string; t
 
   if (raw === 'running') {
     if (details?.streaming === true) {
-      return { label: '推流中', tone: 'good', live: true, busy: false }
+      const count = typeof details?.active_streams === 'number' ? details.active_streams : 0
+      return { label: count > 0 ? `推流中 (${count})` : '推流中', tone: 'good', live: true, busy: false }
     }
     if (details?.registered === true) {
       return { label: '已注册', tone: 'good', live: true, busy: false }
