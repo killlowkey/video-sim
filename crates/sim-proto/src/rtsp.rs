@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,11 +14,11 @@ use sim_media::{
 };
 use sim_sdk::{
     ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, PlatformSettings,
-    ProtocolDriver, RuntimeSnapshot, async_trait,
+    ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
@@ -34,6 +34,7 @@ const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER";
 pub(crate) struct RtspDriver {
     pub(crate) media: Arc<MediaLibrary>,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
+    pub(crate) traffic: Arc<TrafficMeter>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +91,7 @@ pub(crate) struct RtspStreamSnapshot {
 struct RtspLiveStream {
     call_id: String,
     channel_id: String,
+    stream_type: &'static str,
     destination: String,
     ssrc: String,
     media_file: String,
@@ -98,16 +100,26 @@ struct RtspLiveStream {
     started_at_ms: u64,
     frames_sent: AtomicU64,
     bytes_sent: AtomicU64,
+    cancelled: AtomicBool,
+    cancel: Notify,
 }
 
-#[derive(Default)]
 struct RtspPeers {
     next_id: AtomicU64,
     active: Mutex<BTreeMap<u64, ConnectedPeer>>,
     streams: Mutex<BTreeMap<u64, Arc<RtspLiveStream>>>,
+    traffic: Arc<TrafficMeter>,
 }
 
 impl RtspPeers {
+    fn new(traffic: Arc<TrafficMeter>) -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            active: Mutex::new(BTreeMap::new()),
+            streams: Mutex::new(BTreeMap::new()),
+            traffic,
+        }
+    }
     fn register(&self, peer_addr: SocketAddr) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let now = now_unix_ms();
@@ -154,9 +166,15 @@ impl RtspPeers {
             .get(&id)
             .map(|p| p.remote_addr.clone())
             .unwrap_or_default();
+        let stream_type = if channel_id.starts_with("/replay") {
+            "Playback"
+        } else {
+            "Play"
+        };
         let entry = Arc::new(RtspLiveStream {
             call_id,
             channel_id,
+            stream_type,
             destination,
             ssrc: format!("{ssrc:08X}"),
             media_file: profile.clip.id.clone(),
@@ -165,6 +183,8 @@ impl RtspPeers {
             started_at_ms: now_unix_ms(),
             frames_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            cancel: Notify::new(),
         });
         self.streams.lock().unwrap().insert(id, Arc::clone(&entry));
         entry
@@ -172,6 +192,22 @@ impl RtspPeers {
 
     fn stop_stream(&self, id: u64) {
         self.streams.lock().unwrap().remove(&id);
+    }
+
+    fn stop_stream_by_call_id(&self, call_id: &str) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        let key = streams
+            .iter()
+            .find(|(_, s)| s.call_id == call_id)
+            .map(|(k, _)| *k);
+        if let Some(k) = key
+            && let Some(entry) = streams.remove(&k)
+        {
+            entry.cancelled.store(true, Ordering::SeqCst);
+            entry.cancel.notify_waiters();
+            return true;
+        }
+        false
     }
 
     fn remove(&self, id: u64) {
@@ -191,7 +227,7 @@ impl RtspPeers {
             .map(|s| RtspStreamSnapshot {
                 call_id: s.call_id.clone(),
                 channel_id: s.channel_id.clone(),
-                stream_type: "Play",
+                stream_type: s.stream_type,
                 protocol: "RTSP/TCP",
                 destination: s.destination.clone(),
                 ssrc: s.ssrc.clone(),
@@ -245,6 +281,10 @@ impl RtspServer {
         self.peers.stream_snapshots()
     }
 
+    pub(crate) fn stop_stream(&self, call_id: &str) -> bool {
+        self.peers.stop_stream_by_call_id(call_id)
+    }
+
     pub(crate) async fn stop(&self) -> Result<(), DriverError> {
         self.worker.stop().await
     }
@@ -260,13 +300,14 @@ pub(crate) async fn spawn_rtsp(
     channels: u16,
     profile: StreamProfile,
     platform: Arc<RwLock<PlatformSettings>>,
+    traffic: Arc<TrafficMeter>,
 ) -> Result<RtspServer, DriverError> {
     let addr = SocketAddrV4::new(bind_ip, port);
     let listener = bind_tcp_v4(addr).map_err(runtime)?;
     let bound_port = listener.local_addr().map_err(runtime)?.port();
     let serve_profile = profile.clone();
     let serve_platform = Arc::clone(&platform);
-    let peers = Arc::new(RtspPeers::default());
+    let peers = Arc::new(RtspPeers::new(traffic));
     let serve_peers = Arc::clone(&peers);
     let worker = Worker::spawn(move |stop| {
         serve(
@@ -330,6 +371,7 @@ impl ProtocolDriver for RtspDriver {
             1,
             profile,
             Arc::clone(&self.platform),
+            Arc::clone(&self.traffic),
         )
         .await?;
         Ok(Box::new(RtspInstance { server }))
@@ -375,6 +417,10 @@ impl DeviceInstance for RtspInstance {
 
     async fn stop(&self) -> Result<(), DriverError> {
         self.server.stop().await
+    }
+
+    async fn stop_stream(&self, call_id: &str) -> Result<bool, DriverError> {
+        Ok(self.server.stop_stream(call_id))
     }
 
     fn resolved_config_patch(&self) -> Option<Value> {
@@ -529,20 +575,23 @@ fn path(target: &str) -> &str {
 
 fn match_stream_path(target: &str, channels: u16) -> (bool, bool) {
     let clean = target.split('?').next().unwrap_or(target);
-    if matches!(clean, "/live" | "/live/") {
-        return (true, false);
-    }
-    if clean == "/live/trackID=0" {
-        return (false, true);
-    }
-    if let Some(rest) = clean.strip_prefix("/live/ch") {
-        if let Some(num) = rest.strip_suffix("/trackID=0") {
-            let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
-            return (false, valid);
+    for prefix in ["/live", "/replay"] {
+        if clean == prefix || clean == format!("{prefix}/") {
+            return (true, false);
         }
-        let num = rest.trim_end_matches('/');
-        let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
-        return (valid, false);
+        if clean == format!("{prefix}/trackID=0") {
+            return (false, true);
+        }
+        let ch_prefix = format!("{prefix}/ch");
+        if let Some(rest) = clean.strip_prefix(&ch_prefix) {
+            if let Some(num) = rest.strip_suffix("/trackID=0") {
+                let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
+                return (false, valid);
+            }
+            let num = rest.trim_end_matches('/');
+            let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
+            return (valid, false);
+        }
     }
     (false, false)
 }
@@ -683,16 +732,34 @@ async fn client(
     let mut out = Vec::new();
     let mut content_base = format!("{base}/");
     loop {
+        if live_stats
+            .as_ref()
+            .is_some_and(|s| s.cancelled.load(Ordering::SeqCst))
+        {
+            return Ok(());
+        }
         let request = {
             let request = timeout(CLIENT_TIMEOUT, read_request(&mut reader));
             tokio::pin!(request);
             loop {
+                let cancel_fut = async {
+                    if let Some(ref stats) = live_stats {
+                        if stats.cancelled.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        stats.cancel.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 tokio::select! {
+                    _ = cancel_fut => return Ok(()),
                     result = &mut request => break result??,
                     _ = ticker.tick(), if active_stream.as_ref().is_some_and(|s| s.playing) => {
                         out.clear();
                         active_stream.as_mut().unwrap().advance(&mut out);
                         write(&mut writer, &out).await?;
+                        peers.traffic.record(1, out.len() as u64);
                         if let Some(ref stats) = live_stats {
                             stats.frames_sent.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_sent.fetch_add(out.len() as u64, Ordering::Relaxed);

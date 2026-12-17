@@ -1,12 +1,11 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ChevronLeft,
   ChevronRight,
   LoaderCircle,
-  Play,
   Plus,
+  Power,
+  PowerOff,
   Search,
-  Square,
   Trash2,
   Video,
 } from 'lucide-react'
@@ -24,7 +23,7 @@ import {
   type PagedDevices,
   type Readout,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
 import { collectGbIds, parseConnectedPeers, protocolMeta } from '../schema'
 
 async function readout<T>(promise: Promise<T>): Promise<Readout<T>> {
@@ -41,18 +40,6 @@ function driverRank(id: string): number {
   if (id === 'rtsp') return 2
   if (id === 'itc_nettv') return 3
   return 10
-}
-
-function pageButtons(current: number, total: number): Array<number | 'ellipsis'> {
-  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
-  const out: Array<number | 'ellipsis'> = [1]
-  const start = Math.max(2, current - 1)
-  const end = Math.min(total - 1, current + 1)
-  if (start > 2) out.push('ellipsis')
-  for (let p = start; p <= end; p++) out.push(p)
-  if (end < total - 1) out.push('ellipsis')
-  out.push(total)
-  return out
 }
 
 function DeviceEndpointCell({
@@ -406,26 +393,26 @@ export function DevicesPage({
 
         <div className="toolbar-group">
           {totalAll > 0 && (
-            <>
+            <div className="power-group" role="group" aria-label="批量启停">
               <button
                 type="button"
-                className="btn secondary sm"
+                className="btn power-on sm"
                 disabled={Boolean(batchBusy)}
                 onClick={() => void runBatch('start', true)}
               >
-                <Play size={12} />
+                <Power size={14} strokeWidth={2.2} />
                 <span>{batchBusy === 'all-start' ? '启动中' : '全启'}</span>
               </button>
               <button
                 type="button"
-                className="btn secondary sm"
+                className="btn power-off sm"
                 disabled={Boolean(batchBusy) || runningCount === 0}
                 onClick={() => void runBatch('stop', true)}
               >
-                <Square size={12} />
+                <PowerOff size={14} strokeWidth={2.2} />
                 <span>{batchBusy === 'all-stop' ? '停止中' : '全停'}</span>
               </button>
-            </>
+            </div>
           )}
 
           <label className="search-field">
@@ -457,20 +444,20 @@ export function DevicesPage({
             <span>已选 {selectedIds.size}</span>
             <button
               type="button"
-              className="btn subtle xs"
+              className="btn power-on xs"
               disabled={Boolean(batchBusy)}
               onClick={() => void runBatch('start', false)}
             >
-              <Play size={11} />
+              <Power size={12} strokeWidth={2.2} />
               <span>启动</span>
             </button>
             <button
               type="button"
-              className="btn subtle xs"
+              className="btn power-off xs"
               disabled={Boolean(batchBusy)}
               onClick={() => void runBatch('stop', false)}
             >
-              <Square size={11} />
+              <PowerOff size={12} strokeWidth={2.2} />
               <span>停止</span>
             </button>
             {confirmBatchDelete ? (
@@ -520,7 +507,7 @@ export function DevicesPage({
 
       {pagedReadout?.error && <Notice>{pagedReadout.error}</Notice>}
 
-      <section className="card" aria-label="设备列表">
+      <section className="card paginated-card" aria-label="设备列表">
         {!pagedReadout ? (
           <div className="empty-box" role="status">
             <LoaderCircle size={20} className="spin" />
@@ -561,182 +548,132 @@ export function DevicesPage({
             )}
           </div>
         ) : (
-          <>
-            <div className="table-scroll">
-              <table className="apple-table">
-                <thead>
-                  <tr>
-                    <th scope="col" className="col-check">
-                      <input
-                        type="checkbox"
-                        aria-label="全选"
-                        checked={allOnPageSelected}
-                        onChange={toggleSelectAll}
-                      />
-                    </th>
-                    <th scope="col">设备</th>
-                    <th scope="col">协议</th>
-                    <th scope="col">连接与标识</th>
-                    <th scope="col">状态</th>
-                    <th scope="col" className="col-right">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map(device => {
-                    const stateReadout: Readout<DeviceState> = { data: device.state }
-                    const status = deviceStatus(stateReadout)
-                    const rawStatus = (device.state?.status || '').toLowerCase()
-                    const active = rawStatus === 'running' || rawStatus === 'starting'
-                    const rowBusy = busyById[device.id]
-                    const isChecked = selectedIds.has(device.id)
-                    const isConfirming = confirmRowId === device.id
+          <div className="table-scroll">
+            <table className="apple-table">
+              <thead>
+                <tr>
+                  <th scope="col" className="col-check">
+                    <input
+                      type="checkbox"
+                      aria-label="全选"
+                      checked={allOnPageSelected}
+                      onChange={toggleSelectAll}
+                    />
+                  </th>
+                  <th scope="col">设备</th>
+                  <th scope="col">协议</th>
+                  <th scope="col">连接与标识</th>
+                  <th scope="col">状态</th>
+                  <th scope="col" className="col-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map(device => {
+                  const stateReadout: Readout<DeviceState> = { data: device.state }
+                  const status = deviceStatus(stateReadout)
+                  const rawStatus = (device.state?.status || '').toLowerCase()
+                  const active = rawStatus === 'running' || rawStatus === 'starting'
+                  const rowBusy = busyById[device.id]
+                  const isChecked = selectedIds.has(device.id)
+                  const isConfirming = confirmRowId === device.id
 
-                    return (
-                      <tr
-                        key={device.id}
-                        className={`clickable${isChecked ? ' selected' : ''}`}
-                        onClick={() => navigate(`/devices/${encodeURIComponent(device.id)}`)}
-                      >
-                        <td className="col-check" onClick={stopProp}>
-                          <input
-                            type="checkbox"
-                            aria-label={`选择 ${device.name}`}
-                            checked={isChecked}
-                            onChange={() => toggleRow(device.id)}
-                          />
-                        </td>
-                        <td>
-                          <div className="cell-primary">
-                            <span>{device.name}</span>
-                            <ChevronRight size={14} className="row-chevron" aria-hidden="true" />
-                          </div>
-                        </td>
-                        <td>
-                          <ProtocolTag driverId={device.driver} driver={driverMap.get(device.driver)} />
-                        </td>
-                        <td onClick={stopProp}>
-                          <DeviceEndpointCell
-                            device={device}
-                            state={stateReadout}
-                            gbGlobal={gbSettings}
-                            platformIp={platformIp}
-                          />
-                        </td>
-                        <td>
-                          <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
-                        </td>
-                        <td className="col-right" onClick={stopProp}>
-                          <div className="row-actions">
-                            {isConfirming ? (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn danger-solid xs"
-                                  disabled={Boolean(rowBusy)}
-                                  onClick={() => void handleDelete(device)}
-                                >
-                                  {rowBusy === 'delete' ? '删除中' : '确认删除'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn ghost xs"
-                                  disabled={Boolean(rowBusy)}
-                                  onClick={() => setConfirmRowId(null)}
-                                >
-                                  取消
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <AppleSwitch
-                                  checked={active}
-                                  pending={rawStatus === 'starting'}
-                                  disabled={Boolean(rowBusy)}
-                                  label={`启停 ${device.name}`}
-                                  onChange={next => void toggleDevice(device, next)}
-                                />
-                                <button
-                                  type="button"
-                                  className="btn-icon sm danger-hover"
-                                  aria-label={`删除 ${device.name}`}
-                                  disabled={Boolean(rowBusy)}
-                                  onClick={() => setConfirmRowId(device.id)}
-                                >
-                                  <Trash2 size={14} />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {pageData && (
-              <div className="pagination" aria-label="分页">
-                <div className="pagination-left">
-                  <span className="tnum">共 {pageData.total} 台</span>
-                  <select
-                    aria-label="每页条数"
-                    className="page-size"
-                    value={pageSize}
-                    onChange={e => {
-                      setPageSize(Number(e.target.value))
-                      setPage(1)
-                    }}
-                  >
-                    {[10, 20, 50, 100].map(n => (
-                      <option key={n} value={n}>{n} / 页</option>
-                    ))}
-                  </select>
-                </div>
-
-                {pageData.total_pages > 1 && (
-                  <div className="pagination-pages">
-                    <button
-                      type="button"
-                      className="btn-icon sm"
-                      aria-label="上一页"
-                      disabled={pageData.page <= 1}
-                      onClick={() => setPage(p => Math.max(1, p - 1))}
+                  return (
+                    <tr
+                      key={device.id}
+                      className={`clickable${isChecked ? ' selected' : ''}`}
+                      onClick={() => navigate(`/devices/${encodeURIComponent(device.id)}`)}
                     >
-                      <ChevronLeft size={15} />
-                    </button>
-
-                    {pageButtons(pageData.page, pageData.total_pages).map((entry, idx) =>
-                      entry === 'ellipsis' ? (
-                        <span key={`e-${idx}`} className="cell-muted" style={{ padding: '0 4px' }}>…</span>
-                      ) : (
-                        <button
-                          key={entry}
-                          type="button"
-                          className={`page-btn${entry === pageData.page ? ' active' : ''}`}
-                          aria-current={entry === pageData.page ? 'page' : undefined}
-                          onClick={() => setPage(entry)}
-                        >
-                          {entry}
-                        </button>
-                      ),
-                    )}
-
-                    <button
-                      type="button"
-                      className="btn-icon sm"
-                      aria-label="下一页"
-                      disabled={pageData.page >= pageData.total_pages}
-                      onClick={() => setPage(p => Math.min(pageData.total_pages, p + 1))}
-                    >
-                      <ChevronRight size={15} />
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </>
+                      <td className="col-check" onClick={stopProp}>
+                        <input
+                          type="checkbox"
+                          aria-label={`选择 ${device.name}`}
+                          checked={isChecked}
+                          onChange={() => toggleRow(device.id)}
+                        />
+                      </td>
+                      <td>
+                        <div className="cell-primary">
+                          <span>{device.name}</span>
+                          <ChevronRight size={14} className="row-chevron" aria-hidden="true" />
+                        </div>
+                      </td>
+                      <td>
+                        <ProtocolTag driverId={device.driver} driver={driverMap.get(device.driver)} />
+                      </td>
+                      <td onClick={stopProp}>
+                        <DeviceEndpointCell
+                          device={device}
+                          state={stateReadout}
+                          gbGlobal={gbSettings}
+                          platformIp={platformIp}
+                        />
+                      </td>
+                      <td>
+                        <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
+                      </td>
+                      <td className="col-right" onClick={stopProp}>
+                        <div className="row-actions">
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn danger-solid xs"
+                                disabled={Boolean(rowBusy)}
+                                onClick={() => void handleDelete(device)}
+                              >
+                                {rowBusy === 'delete' ? '删除中' : '确认删除'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost xs"
+                                disabled={Boolean(rowBusy)}
+                                onClick={() => setConfirmRowId(null)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <AppleSwitch
+                                checked={active}
+                                pending={rawStatus === 'starting'}
+                                disabled={Boolean(rowBusy)}
+                                label={`启停 ${device.name}`}
+                                onChange={next => void toggleDevice(device, next)}
+                              />
+                              <button
+                                type="button"
+                                className="btn-icon sm danger-hover"
+                                aria-label={`删除 ${device.name}`}
+                                disabled={Boolean(rowBusy)}
+                                onClick={() => setConfirmRowId(device.id)}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
+
+        <PaginationBar
+          total={pageData?.total ?? 0}
+          unit="台"
+          page={pageData?.page ?? page}
+          pageSize={pageSize}
+          totalPages={pageData?.total_pages ?? 1}
+          onPageChange={setPage}
+          onPageSizeChange={size => {
+            setPageSize(size)
+            setPage(1)
+          }}
+        />
       </section>
     </>
   )

@@ -28,7 +28,7 @@ pub(crate) fn now_unix_ms() -> u64 {
 
 use serde::de::DeserializeOwned;
 use sim_media::MediaLibrary;
-use sim_sdk::{DriverError, GbSettings, PlatformSettings, ProtocolDriver};
+use sim_sdk::{DriverError, GbSettings, PlatformSettings, ProtocolDriver, TrafficMeter};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -41,6 +41,7 @@ pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {
         Arc::new(RwLock::new(gb_settings_from_env())),
         Arc::new(RwLock::new(PlatformSettings::default())),
         Arc::new(MediaLibrary::in_memory()),
+        Arc::new(TrafficMeter::default()),
     )
 }
 
@@ -49,24 +50,29 @@ pub fn drivers_with_context(
     gb_settings: Arc<RwLock<GbSettings>>,
     platform_settings: Arc<RwLock<PlatformSettings>>,
     media: Arc<MediaLibrary>,
+    traffic: Arc<TrafficMeter>,
 ) -> Vec<Arc<dyn ProtocolDriver>> {
     vec![
         Arc::new(rtsp::RtspDriver {
             media: Arc::clone(&media),
             platform: Arc::clone(&platform_settings),
+            traffic: Arc::clone(&traffic),
         }),
         Arc::new(gb28181::GbDriver {
             settings: gb_settings,
             platform: Arc::clone(&platform_settings),
             media: Arc::clone(&media),
+            traffic: Arc::clone(&traffic),
         }),
         Arc::new(onvif::OnvifDriver {
             media: Arc::clone(&media),
             platform: Arc::clone(&platform_settings),
+            traffic: Arc::clone(&traffic),
         }),
         Arc::new(itc_nettv::ItcNetTvDriver {
             media,
             platform: platform_settings,
+            traffic,
         }),
     ]
 }

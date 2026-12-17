@@ -103,3 +103,41 @@ async fn authenticated_agent_uses_the_live_engine() -> anyhow::Result<()> {
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_allows_requests_when_token_auth_disabled() -> anyhow::Result<()> {
+    let mut registry = DriverRegistry::default();
+    registry.register(Arc::new(TemplateDriver))?;
+    let engine = Arc::new(Engine::new(registry, Repository::in_memory().await?));
+    let stop = CancellationToken::new();
+    let settings = Arc::new(std::sync::RwLock::new(sim_sdk::McpSettings {
+        enabled: true,
+        auth_enabled: false,
+        token: String::new(),
+    }));
+    let app = sim_mcp::http_routes_dynamic(engine, settings, stop.clone(), "127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let uri = format!("http://{}/mcp", listener.local_addr()?);
+    let server = tokio::spawn(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
+            .into_future(),
+    );
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let config = StreamableHttpClientTransportConfig::with_uri(uri);
+    let client = ClientConfig::default()
+        .serve(StreamableHttpClientTransport::with_client(http, config))
+        .await?;
+    assert!(
+        client
+            .list_all_tools()
+            .await?
+            .iter()
+            .any(|tool| tool.name == "list_devices")
+    );
+    client.cancel().await?;
+    stop.cancel();
+    server.await??;
+    Ok(())
+}

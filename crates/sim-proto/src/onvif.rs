@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
-    PlatformSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
+    PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,6 +31,7 @@ const MAX_CHANNELS: u16 = 16;
 pub(crate) struct OnvifDriver {
     pub(crate) media: Arc<MediaLibrary>,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
+    pub(crate) traffic: Arc<TrafficMeter>,
 }
 
 fn default_username() -> String {
@@ -292,6 +293,7 @@ impl ProtocolDriver for OnvifDriver {
             cfg.channels,
             profile.clone(),
             Arc::clone(&self.platform),
+            Arc::clone(&self.traffic),
         )
         .await?;
         let ctx = Arc::new(OnvifContext {
@@ -425,6 +427,10 @@ impl DeviceInstance for OnvifInstance {
         let r1 = self.worker.stop().await;
         let r2 = self.rtsp.stop().await;
         r1.and(r2)
+    }
+
+    async fn stop_stream(&self, call_id: &str) -> Result<bool, DriverError> {
+        Ok(self.rtsp.stop_stream(call_id))
     }
 
     fn resolved_config_patch(&self) -> Option<Value> {
@@ -1064,6 +1070,7 @@ mod tests {
         let driver = OnvifDriver {
             media: Arc::new(MediaLibrary::in_memory()),
             platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
         };
         let instance = driver
             .start(DeviceSpec {

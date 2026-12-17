@@ -106,6 +106,7 @@ export function SettingsPage({
   const [showToken, setShowToken] = useState(false)
 
   const mcpEnabled = mcpInfo?.data?.enabled === true
+  const mcpAuthEnabled = mcpInfo?.data?.auth_enabled !== false
   const mcpEndpoint = mcpInfo?.data?.endpoint || '/mcp'
   const mcpToken = mcpInfo?.data?.token || ''
   const fullEndpoint = mcpEndpoint.startsWith('http')
@@ -167,8 +168,22 @@ export function SettingsPage({
     setMcpError('')
     setMcpBusy(next ? 'enable' : 'disable')
     try {
-      const saved = await api.updateMcpSettings({ enabled: next })
+      const saved = await api.updateMcpSettings({ enabled: next, auth_enabled: mcpAuthEnabled })
       onMcpUpdated(saved, next ? '已开启 MCP' : '已关闭 MCP')
+    } catch (err) {
+      setMcpError(errorMessage(err))
+    } finally {
+      setMcpBusy('')
+    }
+  }
+
+  async function toggleMcpAuth(next: boolean) {
+    if (mcpBusy) return
+    setMcpError('')
+    setMcpBusy(next ? 'auth-on' : 'auth-off')
+    try {
+      const saved = await api.updateMcpSettings({ enabled: mcpEnabled, auth_enabled: next })
+      onMcpUpdated(saved, next ? '已开启 MCP Token 鉴权' : '已关闭 MCP Token 鉴权')
     } catch (err) {
       setMcpError(errorMessage(err))
     } finally {
@@ -181,7 +196,11 @@ export function SettingsPage({
     setMcpError('')
     setMcpBusy('regen')
     try {
-      const saved = await api.updateMcpSettings({ enabled: true, regenerate_token: true })
+      const saved = await api.updateMcpSettings({
+        enabled: true,
+        auth_enabled: true,
+        regenerate_token: true,
+      })
       setShowToken(true)
       onMcpUpdated(saved, '已重置 MCP 令牌')
     } catch (err) {
@@ -297,6 +316,19 @@ export function SettingsPage({
               </div>
             </div>
 
+            <div className="settings-row">
+              <span className="settings-row-label">Token 鉴权</span>
+              <div className="settings-row-control">
+                {!mcpAuthEnabled && <span className="sub-tag">免鉴权</span>}
+                <AppleSwitch
+                  checked={mcpAuthEnabled}
+                  disabled={Boolean(mcpBusy)}
+                  label="启用 MCP Token 鉴权"
+                  onChange={next => void toggleMcpAuth(next)}
+                />
+              </div>
+            </div>
+
             {mcpError && (
               <div className="settings-row">
                 <Notice>{mcpError}</Notice>
@@ -310,7 +342,7 @@ export function SettingsPage({
               </div>
             </div>
 
-            {mcpEnabled && mcpToken && (
+            {mcpEnabled && mcpAuthEnabled && mcpToken && (
               <div className="settings-row">
                 <span className="settings-row-label">Bearer 令牌</span>
                 <div className="settings-row-control">

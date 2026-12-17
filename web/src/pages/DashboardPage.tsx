@@ -5,11 +5,11 @@ import {
   Cpu,
   HardDrive,
   LoaderCircle,
-  Play,
   Plus,
+  Power,
+  PowerOff,
   Radio,
   Server,
-  Square,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -397,26 +397,26 @@ export function DashboardPage({
               <h2 className="card-title">设备状态</h2>
               <div className="row-actions">
                 {totalDevices > 0 && (
-                  <>
+                  <div className="power-group" role="group" aria-label="批量启停">
                     <button
                       type="button"
-                      className="btn subtle xs"
+                      className="btn power-on xs"
                       disabled={Boolean(batchBusy)}
                       onClick={() => void runBatchAll('start')}
                     >
-                      <Play size={11} />
+                      <Power size={12} strokeWidth={2.2} />
                       <span>{batchBusy === 'start' ? '启动中' : '全启'}</span>
                     </button>
                     <button
                       type="button"
-                      className="btn subtle xs"
+                      className="btn power-off xs"
                       disabled={Boolean(batchBusy) || onlineDevices === 0}
                       onClick={() => void runBatchAll('stop')}
                     >
-                      <Square size={11} />
+                      <PowerOff size={12} strokeWidth={2.2} />
                       <span>{batchBusy === 'stop' ? '停止中' : '全停'}</span>
                     </button>
-                  </>
+                  </div>
                 )}
               </div>
             </div>

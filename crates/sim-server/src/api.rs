@@ -13,7 +13,7 @@ use sim_media::MediaLibrary;
 use sim_sdk::{
     BatchDevicesRequest, BatchResult, CreateDevice, DeviceSpec, DeviceWithState, DriverDescriptor,
     DriverError, GbSettings, McpSettings, MediaFileInfo, PlatformSettings, RuntimeSnapshot,
-    UpdateDevice,
+    TrafficMeter, UpdateDevice,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 pub const GB_SETTINGS_KEY: &str = "gb28181_global";
 pub const PLATFORM_SETTINGS_KEY: &str = "platform_settings";
 pub const MCP_SETTINGS_KEY: &str = "mcp_settings";
+pub const TRAFFIC_STATS_KEY: &str = "traffic_stats";
 const MAX_MEDIA_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct ApiState {
     pub platform_settings: Arc<RwLock<PlatformSettings>>,
     pub mcp_settings: Arc<RwLock<McpSettings>>,
     pub media: Arc<MediaLibrary>,
+    pub traffic: Arc<TrafficMeter>,
 }
 
 pub fn validate_mcp_token(value: &str) -> Result<(), String> {
@@ -51,8 +53,9 @@ fn generate_mcp_token() -> String {
 fn mcp_info_payload(settings: &McpSettings) -> Value {
     json!({
         "enabled": settings.enabled,
+        "auth_enabled": settings.auth_enabled,
         "endpoint": "/mcp",
-        "token": if settings.enabled { settings.token.as_str() } else { "" },
+        "token": if settings.enabled && settings.auth_enabled { settings.token.as_str() } else { "" },
         "token_configured": !settings.token.is_empty(),
     })
 }
@@ -82,6 +85,7 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/state", get(state_handler))
         .route("/api/v1/devices/{id}/start", post(start))
         .route("/api/v1/devices/{id}/stop", post(stop))
+        .route("/api/v1/devices/{id}/streams/stop", post(stop_stream))
         .route("/api/v1/devices/{id}/actions/{action}", post(action))
         .route(
             "/api/v1/settings/gb28181",
@@ -135,6 +139,8 @@ struct UploadParams {
 #[derive(Deserialize)]
 struct UpdateMcpSettings {
     enabled: bool,
+    #[serde(default)]
+    auth_enabled: Option<bool>,
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
@@ -222,11 +228,25 @@ async fn start(
     Ok(Json(state.engine.start(&id).await?))
 }
 
+#[derive(Deserialize)]
+struct StopStreamRequest {
+    call_id: String,
+}
+
 async fn stop(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<RuntimeSnapshot>, ApiError> {
     Ok(Json(state.engine.stop(&id).await?))
+}
+
+async fn stop_stream(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(input): Json<StopStreamRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let stopped = state.engine.stop_stream(&id, &input.call_id).await?;
+    Ok(Json(json!({ "stopped": stopped })))
 }
 
 async fn action(
@@ -294,6 +314,7 @@ async fn put_mcp_settings(
     Json(input): Json<UpdateMcpSettings>,
 ) -> Result<Json<Value>, ApiError> {
     let current = state.mcp_settings.read().unwrap().clone();
+    let next_auth_enabled = input.auth_enabled.unwrap_or(current.auth_enabled);
     let next_token = if input.regenerate_token {
         generate_mcp_token()
     } else if let Some(raw) = input
@@ -307,7 +328,7 @@ async fn put_mcp_settings(
         raw.to_owned()
     } else if !current.token.is_empty() && validate_mcp_token(&current.token).is_ok() {
         current.token.clone()
-    } else if input.enabled {
+    } else if input.enabled && next_auth_enabled {
         generate_mcp_token()
     } else {
         current.token.clone()
@@ -315,6 +336,7 @@ async fn put_mcp_settings(
 
     let next = McpSettings {
         enabled: input.enabled,
+        auth_enabled: next_auth_enabled,
         token: next_token,
     };
     let serialized = serde_json::to_value(&next)
@@ -324,7 +346,11 @@ async fn put_mcp_settings(
         .set_setting(MCP_SETTINGS_KEY, serialized)
         .await?;
     *state.mcp_settings.write().unwrap() = next.clone();
-    tracing::info!(mcp_enabled = next.enabled, "MCP settings updated");
+    tracing::info!(
+        mcp_enabled = next.enabled,
+        mcp_auth_enabled = next.auth_enabled,
+        "MCP settings updated"
+    );
     Ok(Json(mcp_info_payload(&next)))
 }
 
@@ -757,8 +783,8 @@ async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, A
     let mut streaming_devices = 0usize;
     let mut by_driver: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_bitrate_kbps = 0u64;
-    let mut total_bytes_sent = 0u64;
-    let mut total_frames_sent = 0u64;
+    let mut active_bytes_sent = 0u64;
+    let mut active_frames_sent = 0u64;
 
     for dev in &devices {
         let dev_streams = extract_device_streams(dev);
@@ -767,8 +793,8 @@ async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, A
             *by_driver.entry(dev.driver.clone()).or_insert(0) += dev_streams.len();
             for s in &dev_streams {
                 total_bitrate_kbps += u64::from(s.bitrate_kbps);
-                total_bytes_sent += s.bytes_sent;
-                total_frames_sent += s.frames_sent;
+                active_bytes_sent += s.bytes_sent;
+                active_frames_sent += s.frames_sent;
             }
         }
         channels.extend(extract_device_channels(
@@ -779,6 +805,10 @@ async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, A
         ));
         active.extend(dev_streams);
     }
+
+    let traffic = state.traffic.snapshot();
+    let total_bytes_sent = traffic.total_bytes_sent.max(active_bytes_sent);
+    let total_frames_sent = traffic.total_frames_sent.max(active_frames_sent);
 
     active.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
     channels.sort_by(|a, b| {
@@ -799,6 +829,8 @@ async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, A
             "total_bitrate_kbps": total_bitrate_kbps,
             "total_bytes_sent": total_bytes_sent,
             "total_frames_sent": total_frames_sent,
+            "active_bytes_sent": active_bytes_sent,
+            "active_frames_sent": active_frames_sent,
             "by_driver": by_driver,
         }
     })))
@@ -820,8 +852,8 @@ async fn overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError
     let mut unique_ips: HashSet<String> = HashSet::new();
     let mut all_streams = Vec::new();
     let mut total_bitrate_kbps = 0u64;
-    let mut total_bytes_sent = 0u64;
-    let mut total_frames_sent = 0u64;
+    let mut active_bytes_sent = 0u64;
+    let mut active_frames_sent = 0u64;
 
     let mut device_summaries = Vec::with_capacity(devices.len());
 
@@ -848,8 +880,8 @@ async fn overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError
             *streams_by_driver.entry(dev.driver.clone()).or_insert(0) += dev_stream_count;
             for s in &dev_streams {
                 total_bitrate_kbps += u64::from(s.bitrate_kbps);
-                total_bytes_sent += s.bytes_sent;
-                total_frames_sent += s.frames_sent;
+                active_bytes_sent += s.bytes_sent;
+                active_frames_sent += s.frames_sent;
             }
             all_streams.extend(dev_streams);
         }
@@ -888,6 +920,10 @@ async fn overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError
         ));
     }
 
+    let traffic = state.traffic.snapshot();
+    let total_bytes_sent = traffic.total_bytes_sent.max(active_bytes_sent);
+    let total_frames_sent = traffic.total_frames_sent.max(active_frames_sent);
+
     all_streams.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
     let active_count = all_streams.len();
     all_streams.truncate(8);
@@ -911,6 +947,8 @@ async fn overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError
             "total_bitrate_kbps": total_bitrate_kbps,
             "total_bytes_sent": total_bytes_sent,
             "total_frames_sent": total_frames_sent,
+            "active_bytes_sent": active_bytes_sent,
+            "active_frames_sent": active_frames_sent,
         },
         "peers": {
             "total_connections": total_connections,

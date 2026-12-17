@@ -17,7 +17,9 @@ use clap::{Parser, Subcommand};
 use sim_db::Repository;
 use sim_engine::Engine;
 use sim_media::MediaLibrary;
-use sim_sdk::{DriverRegistry, GbSettings, McpSettings, PlatformSettings};
+use sim_sdk::{
+    DriverRegistry, GbSettings, McpSettings, PlatformSettings, TrafficMeter, TrafficStats,
+};
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
@@ -76,13 +78,7 @@ async fn main() -> anyhow::Result<()> {
         Err(error) => return Err(error).context("read VIDEOSIM_MCP_TOKEN"),
     };
     if let Some(Command::Mcp { endpoint }) = cli.command {
-        return sim_mcp::stdio_bridge(
-            &endpoint,
-            env_token
-                .as_deref()
-                .context("set VIDEOSIM_MCP_TOKEN to connect")?,
-        )
-        .await;
+        return sim_mcp::stdio_bridge(&endpoint, env_token.as_deref()).await;
     }
 
     let media_dir = if let Some(parent) = cli.db.parent().filter(|dir| !dir.as_os_str().is_empty())
@@ -139,6 +135,7 @@ async fn main() -> anyhow::Result<()> {
         None => match env_token {
             Some(token) => McpSettings {
                 enabled: true,
+                auth_enabled: true,
                 token,
             },
             None => McpSettings::default(),
@@ -147,18 +144,51 @@ async fn main() -> anyhow::Result<()> {
     let mcp_enabled = initial_mcp.enabled;
     let mcp_settings = Arc::new(RwLock::new(initial_mcp));
 
+    let initial_traffic = match repo.get_setting(api::TRAFFIC_STATS_KEY).await? {
+        Some(value) => serde_json::from_value::<TrafficStats>(value).unwrap_or_default(),
+        None => TrafficStats::default(),
+    };
+    let traffic = Arc::new(TrafficMeter::new(initial_traffic));
+
     let mut registry = DriverRegistry::default();
     for driver in sim_proto::drivers_with_context(
         Arc::clone(&gb_settings),
         Arc::clone(&platform_settings),
         Arc::clone(&media),
+        Arc::clone(&traffic),
     ) {
         registry.register(driver)?;
     }
     let engine = Arc::new(Engine::new(registry, repo));
+    engine.restore_running().await;
     let listener = TcpListener::bind(SocketAddrV4::new(cli.host, cli.port)).await?;
     let address = listener.local_addr()?;
     let cancel = CancellationToken::new();
+
+    let flush_engine = Arc::clone(&engine);
+    let flush_traffic = Arc::clone(&traffic);
+    let flush_cancel = cancel.clone();
+    let traffic_flusher = tokio::spawn(async move {
+        let mut last_saved = initial_traffic;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = flush_cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    let current = flush_traffic.snapshot();
+                    if current != last_saved
+                        && let Ok(val) = serde_json::to_value(current)
+                        && flush_engine.set_setting(api::TRAFFIC_STATS_KEY, val).await.is_ok()
+                    {
+                        last_saved = current;
+                    }
+                }
+            }
+        }
+    });
+
     let app = app(
         api::ApiState {
             engine: Arc::clone(&engine),
@@ -166,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
             platform_settings,
             mcp_settings,
             media,
+            traffic: Arc::clone(&traffic),
         },
         cancel.clone(),
         address.ip().to_string(),
@@ -179,6 +210,10 @@ async fn main() -> anyhow::Result<()> {
         })
         .await;
     engine.shutdown().await;
+    let _ = traffic_flusher.await;
+    if let Ok(val) = serde_json::to_value(traffic.snapshot()) {
+        let _ = engine.set_setting(api::TRAFFIC_STATS_KEY, val).await;
+    }
     outcome?;
     Ok(())
 }

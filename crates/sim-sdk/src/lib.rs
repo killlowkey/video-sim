@@ -33,6 +33,11 @@ pub trait DeviceInstance: Send + Sync {
     async fn action(&self, action: &str, params: Value) -> Result<Value, DriverError>;
     async fn stop(&self) -> Result<(), DriverError>;
 
+    /// Stop a single active media stream (by call_id / session ID) without stopping the device.
+    async fn stop_stream(&self, _call_id: &str) -> Result<bool, DriverError> {
+        Ok(false)
+    }
+
     /// Optional resolved runtime config fields (such as OS-allocated random ports)
     /// that the engine should persist when those fields were unset or zero.
     fn resolved_config_patch(&self) -> Option<Value> {

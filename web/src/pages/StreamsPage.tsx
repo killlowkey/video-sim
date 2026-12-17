@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ChevronRight, Layers, LoaderCircle, Radio, Search, Square, Video } from 'lucide-react'
+import { Activity, ChevronRight, CircleStop, Layers, LoaderCircle, Radio, Search, Video } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import {
   api,
+  type DeviceStreamEntry,
   type Driver,
   errorMessage,
   formatBitrate,
@@ -11,7 +12,7 @@ import {
   type Readout,
   type StreamsPayload,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
 import { formatMediaName, formatStreamSpeed, formatStreamType, protocolMeta } from '../schema'
 
 function driverRank(id: string): number {
@@ -36,7 +37,10 @@ export function StreamsPage({
   const [view, setView] = useState<'active' | 'channels'>('active')
   const [driverFilter, setDriverFilter] = useState('')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [busyById, setBusyById] = useState<Record<string, boolean>>({})
+  const [stoppingStreams, setStoppingStreams] = useState<Record<string, boolean>>({})
   const ctrl = useRef<AbortController | null>(null)
 
   const load = useCallback(() => {
@@ -114,6 +118,43 @@ export function StreamsPage({
     })
   }, [data, driverFilter, query])
 
+  const currentListCount = view === 'active' ? filteredActive.length : filteredChannels.length
+  const totalPages = Math.max(1, Math.ceil(currentListCount / pageSize))
+  const safePage = Math.min(page, totalPages)
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages)
+  }, [page, totalPages])
+
+  const pagedActive = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return filteredActive.slice(start, start + pageSize)
+  }, [filteredActive, safePage, pageSize])
+
+  const pagedChannels = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return filteredChannels.slice(start, start + pageSize)
+  }, [filteredChannels, safePage, pageSize])
+
+  async function handleStopStream(item: DeviceStreamEntry) {
+    const key = `${item.device_id}:${item.call_id}`
+    if (stoppingStreams[key]) return
+    setStoppingStreams(prev => ({ ...prev, [key]: true }))
+    try {
+      const res = await api.stopStream(item.device_id, item.call_id)
+      onNotify(res.stopped ? `已停止推流 (${item.device_name})` : '该推流已结束')
+      load()
+    } catch (err) {
+      onNotify(errorMessage(err), 'error')
+    } finally {
+      setStoppingStreams(prev => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    }
+  }
+
   async function toggleDevice(deviceId: string, deviceName: string, start: boolean) {
     if (busyById[deviceId]) return
     setBusyById(prev => ({ ...prev, [deviceId]: true }))
@@ -181,7 +222,7 @@ export function StreamsPage({
             累计发送
           </span>
           <span className="telemetry-value">{formatBytes(data.summary.total_bytes_sent)}</span>
-          <span className="telemetry-sub">实时采样</span>
+          <span className="telemetry-sub">历史累计</span>
         </div>
 
         <div className="telemetry-cell">
@@ -199,7 +240,10 @@ export function StreamsPage({
           <SegmentedControl
             ariaLabel="推流视图"
             value={view}
-            onChange={setView}
+            onChange={next => {
+              setView(next)
+              setPage(1)
+            }}
             options={[
               { value: 'active', label: '实时推流', count: data.summary.active_count },
               { value: 'channels', label: '所有通道', count: data.summary.total_channels },
@@ -209,7 +253,10 @@ export function StreamsPage({
           <SegmentedControl
             ariaLabel="协议筛选"
             value={driverFilter}
-            onChange={setDriverFilter}
+            onChange={next => {
+              setDriverFilter(next)
+              setPage(1)
+            }}
             options={protocolOptions}
           />
         </div>
@@ -221,19 +268,29 @@ export function StreamsPage({
             aria-label="搜索推流"
             placeholder="搜索设备、目标、通道或 SSRC"
             value={query}
-            onChange={e => setQuery(e.target.value)}
+            onChange={e => {
+              setQuery(e.target.value)
+              setPage(1)
+            }}
           />
         </label>
       </div>
 
-      <section className="card" aria-label={view === 'active' ? '实时推流列表' : '所有推流通道'}>
+      <section className="card paginated-card" aria-label={view === 'active' ? '实时推流列表' : '所有推流通道'}>
         {view === 'active' ? (
           filteredActive.length === 0 ? (
             <div className="empty-box">
               <span className="empty-icon"><Radio size={22} /></span>
               <span className="empty-title">暂无活跃推流</span>
               {data.summary.total_channels > 0 && (
-                <button type="button" className="btn secondary sm" onClick={() => setView('channels')}>
+                <button
+                  type="button"
+                  className="btn secondary sm"
+                  onClick={() => {
+                    setView('channels')
+                    setPage(1)
+                  }}
+                >
                   查看所有通道 ({data.summary.total_channels})
                 </button>
               )}
@@ -254,7 +311,7 @@ export function StreamsPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredActive.map(item => (
+                  {pagedActive.map(item => (
                     <tr
                       key={`${item.device_id}-${item.call_id}`}
                       className="clickable"
@@ -303,12 +360,12 @@ export function StreamsPage({
                         <div className="row-actions">
                           <button
                             type="button"
-                            className="btn subtle xs"
-                            disabled={Boolean(busyById[item.device_id])}
-                            onClick={() => void toggleDevice(item.device_id, item.device_name, false)}
+                            className="btn power-off xs"
+                            disabled={Boolean(stoppingStreams[`${item.device_id}:${item.call_id}`])}
+                            onClick={() => void handleStopStream(item)}
                           >
-                            <Square size={11} />
-                            <span>停止设备</span>
+                            <CircleStop size={13} strokeWidth={2.1} />
+                            <span>{stoppingStreams[`${item.device_id}:${item.call_id}`] ? '停止中' : '停止推流'}</span>
                           </button>
                         </div>
                       </td>
@@ -338,7 +395,7 @@ export function StreamsPage({
                 </tr>
               </thead>
               <tbody>
-                {filteredChannels.map(ch => {
+                {pagedChannels.map(ch => {
                   const active = ch.status === 'running' || ch.status === 'starting'
                   const badge = ch.active_count > 0
                     ? { tone: 'good' as const, label: `推流中 · ${ch.active_count}`, pulse: true }
@@ -403,6 +460,19 @@ export function StreamsPage({
             </table>
           </div>
         )}
+
+        <PaginationBar
+          total={currentListCount}
+          unit={view === 'active' ? '路' : '个通道'}
+          page={safePage}
+          pageSize={pageSize}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          onPageSizeChange={size => {
+            setPageSize(size)
+            setPage(1)
+          }}
+        />
       </section>
     </>
   )

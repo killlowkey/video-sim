@@ -1,5 +1,5 @@
 import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, Check, CircleCheck, Copy, Plus, Search, X } from 'lucide-react'
+import { AlertCircle, Check, ChevronLeft, ChevronRight, CircleCheck, Copy, Plus, Search, X } from 'lucide-react'
 import { type Driver, type StatusTone } from '../api'
 import { protocolMeta } from '../schema'
 
@@ -218,6 +218,97 @@ export function Modal({
         {children}
       </div>
     </dialog>
+  )
+}
+
+function buildPageButtons(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+  const out: Array<number | 'ellipsis'> = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(total - 1, current + 1)
+  if (start > 2) out.push('ellipsis')
+  for (let p = start; p <= end; p++) out.push(p)
+  if (end < total - 1) out.push('ellipsis')
+  out.push(total)
+  return out
+}
+
+export function PaginationBar({
+  total,
+  unit = '条',
+  page,
+  pageSize,
+  totalPages,
+  pageSizeOptions = [10, 20, 50, 100],
+  onPageChange,
+  onPageSizeChange,
+}: {
+  total: number
+  unit?: string
+  page: number
+  pageSize: number
+  totalPages?: number
+  pageSizeOptions?: number[]
+  onPageChange: (nextPage: number) => void
+  onPageSizeChange: (nextSize: number) => void
+}) {
+  const safeTotalPages = Math.max(1, totalPages ?? Math.ceil(total / Math.max(1, pageSize)))
+  const safePage = Math.min(Math.max(1, page), safeTotalPages)
+
+  return (
+    <div className="pagination" aria-label="分页">
+      <div className="pagination-left">
+        <span className="tnum">共 {total} {unit}</span>
+        <select
+          aria-label="每页条数"
+          className="page-size"
+          value={pageSize}
+          onChange={e => onPageSizeChange(Number(e.target.value))}
+        >
+          {pageSizeOptions.map(n => (
+            <option key={n} value={n}>{n} / 页</option>
+          ))}
+        </select>
+      </div>
+
+      <div className="pagination-pages">
+        <button
+          type="button"
+          className="btn-icon sm"
+          aria-label="上一页"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(Math.max(1, safePage - 1))}
+        >
+          <ChevronLeft size={15} />
+        </button>
+
+        {buildPageButtons(safePage, safeTotalPages).map((entry, idx) =>
+          entry === 'ellipsis' ? (
+            <span key={`e-${idx}`} className="cell-muted" style={{ padding: '0 4px' }}>…</span>
+          ) : (
+            <button
+              key={entry}
+              type="button"
+              className={`page-btn${entry === safePage ? ' active' : ''}`}
+              aria-current={entry === safePage ? 'page' : undefined}
+              onClick={() => onPageChange(entry)}
+            >
+              {entry}
+            </button>
+          ),
+        )}
+
+        <button
+          type="button"
+          className="btn-icon sm"
+          aria-label="下一页"
+          disabled={safePage >= safeTotalPages}
+          onClick={() => onPageChange(Math.min(safeTotalPages, safePage + 1))}
+        >
+          <ChevronRight size={15} />
+        </button>
+      </div>
+    </div>
   )
 }
 

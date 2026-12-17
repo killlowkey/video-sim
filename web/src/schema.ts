@@ -8,6 +8,7 @@ import {
   type GbSettings,
   type GbStreamInfo,
   isObject,
+  type ItcAutoEventStatus,
   type ItcEventRecord,
   type JsonObject,
 } from './api'
@@ -188,6 +189,18 @@ const FIELD_META: Record<string, FieldMeta> = {
   enter_count: { label: '进入人数', mono: true },
   leave_count: { label: '离开人数', mono: true },
   current_people: { label: '当前人数', mono: true },
+  record_enabled: { label: '录像服务' },
+  record_days: { label: '录像保留天数', mono: true },
+  replay_sessions: { label: '活跃回放会话', mono: true },
+  include_image: { label: '附带抓拍图' },
+  face_name: { label: '比对姓名' },
+  face_lib_name: { label: '人脸库名' },
+  similarity: { label: '相似度 (0–100)', mono: true },
+  object_type: { label: '目标类型', mono: true },
+  count: { label: '连发次数', mono: true },
+  interval_ms: { label: '间隔 (ms)', mono: true },
+  scenario: { label: '场景预设' },
+  max_count: { label: '最大次数 (0无限)', mono: true },
 }
 
 export interface ProtocolVisual {
@@ -521,6 +534,7 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
       || key === 'streams'
       || key === 'presets'
       || key === 'recent_events'
+      || key === 'auto_event'
       || key === 'connections'
       || key === 'connection_count'
       || key === 'port'
@@ -661,6 +675,22 @@ export function parseItcEvents(details: unknown): ItcEventRecord[] {
     && typeof item.seq === 'number'
     && typeof item.command_hex === 'string'
   ))
+}
+
+export function parseItcAutoEvent(details: unknown): ItcAutoEventStatus | undefined {
+  if (!isObject(details) || !isObject(details.auto_event)) return undefined
+  const raw = details.auto_event
+  if (typeof raw.enabled !== 'boolean') return undefined
+  return {
+    enabled: raw.enabled,
+    scenario: typeof raw.scenario === 'string' ? raw.scenario : 'security',
+    events: Array.isArray(raw.events) ? raw.events.filter((e): e is string => typeof e === 'string') : [],
+    interval_ms: typeof raw.interval_ms === 'number' ? raw.interval_ms : 3000,
+    channel: typeof raw.channel === 'number' ? raw.channel : 0,
+    include_image: typeof raw.include_image === 'boolean' ? raw.include_image : true,
+    max_count: typeof raw.max_count === 'number' ? raw.max_count : 0,
+    sent_count: typeof raw.sent_count === 'number' ? raw.sent_count : 0,
+  }
 }
 
 export function parseConnectedPeers(details: unknown): ConnectedPeer[] {

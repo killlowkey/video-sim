@@ -22,11 +22,11 @@ use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance,
     DeviceSpec, DriverDescriptor, DriverError, GbSettings, PlatformSettings, ProtocolDriver,
-    RuntimeSnapshot, async_trait,
+    RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 
 use crate::{Worker, config, runtime};
@@ -49,6 +49,7 @@ pub(crate) struct GbDriver {
     pub(crate) settings: Arc<RwLock<GbSettings>>,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
     pub(crate) media: Arc<MediaLibrary>,
+    pub(crate) traffic: Arc<TrafficMeter>,
 }
 
 fn default_channels() -> u16 {
@@ -635,6 +636,7 @@ struct GbInstance {
     worker: Worker,
     status: Arc<Mutex<Status>>,
     presets: Arc<Mutex<PresetStore>>,
+    stop_stream_tx: mpsc::UnboundedSender<(String, oneshot::Sender<bool>)>,
     device_id: String,
     channels: Vec<String>,
     upstream: SocketAddrV4,
@@ -739,6 +741,7 @@ impl ProtocolDriver for GbDriver {
                 operator,
                 profile,
                 Arc::clone(&self.platform),
+                Arc::clone(&self.traffic),
             )
             .await?,
         ))
@@ -881,6 +884,7 @@ async fn start(
     operator: Operator,
     profile: StreamProfile,
     platform: Arc<RwLock<PlatformSettings>>,
+    traffic: Arc<TrafficMeter>,
 ) -> Result<GbInstance, DriverError> {
     let (link, local) = SipLink::connect(&operator, cfg.local_port).await?;
     let status = Arc::new(Mutex::new(Status {
@@ -895,6 +899,7 @@ async fn start(
     let upstream = operator.upstream;
     let platform_id = operator.platform_id.clone();
     let transport = operator.transport;
+    let (stop_stream_tx, stop_stream_rx) = mpsc::unbounded_channel();
     let endpoint = Endpoint {
         link,
         local,
@@ -916,12 +921,15 @@ async fn start(
         heartbeat: None,
         missed_heartbeats: 0,
         streams: HashMap::new(),
+        stop_stream_rx,
+        traffic,
     };
     let worker = Worker::spawn(move |stop| endpoint.run(stop));
     Ok(GbInstance {
         worker,
         status,
         presets,
+        stop_stream_tx,
         device_id,
         channels,
         upstream,
@@ -1082,6 +1090,18 @@ impl DeviceInstance for GbInstance {
         self.worker.stop().await
     }
 
+    async fn stop_stream(&self, call_id: &str) -> Result<bool, DriverError> {
+        let (tx, rx) = oneshot::channel();
+        if self.stop_stream_tx.send((call_id.to_owned(), tx)).is_err() {
+            return Ok(false);
+        }
+        Ok(timeout(Duration::from_secs(2), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false))
+    }
+
     fn resolved_config_patch(&self) -> Option<Value> {
         Some(json!({ "local_port": self.local.port() }))
     }
@@ -1141,6 +1161,8 @@ struct Endpoint {
     heartbeat: Option<Transaction>,
     missed_heartbeats: u8,
     streams: HashMap<String, Stream>,
+    stop_stream_rx: mpsc::UnboundedReceiver<(String, oneshot::Sender<bool>)>,
+    traffic: Arc<TrafficMeter>,
 }
 
 impl Endpoint {
@@ -1149,6 +1171,10 @@ impl Endpoint {
             let wakeup = self.next_wakeup();
             tokio::select! {
                 _ = &mut stop => break,
+                Some((call_id, reply)) = self.stop_stream_rx.recv() => {
+                    let stopped = self.stop_stream_by_call_id(&call_id).await;
+                    let _ = reply.send(stopped);
+                }
                 result = self.link.recv_message() => {
                     match result {
                         Ok(Some(message)) => self.handle(message).await,
@@ -1213,6 +1239,51 @@ impl Endpoint {
                 .then_with(|| a.call_id.cmp(&b.call_id))
         });
         list
+    }
+
+    async fn stop_stream_by_call_id(&mut self, call_id: &str) -> bool {
+        let Some(stream) = self.streams.remove(call_id) else {
+            return false;
+        };
+        let cseq = self.next_cseq();
+        let domain = &self.operator.domain;
+        let platform_id = &self.operator.platform_id;
+        let uri = format!("sip:{platform_id}@{domain}");
+        let headers = [
+            (
+                "Via",
+                format!(
+                    "SIP/2.0/{} {};rport;branch={}",
+                    self.operator.transport.via_proto(),
+                    self.local,
+                    random_branch()
+                ),
+            ),
+            (
+                "From",
+                format!("<sip:{}@{domain}>;tag={}", stream.channel_id, stream.to_tag),
+            ),
+            ("To", format!("<{uri}>;tag={}", stream.from_tag)),
+            ("Call-ID", stream.invite.call_id),
+            ("CSeq", format!("{cseq} BYE")),
+            ("Max-Forwards", "70".into()),
+            ("Content-Length", "0".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let bye = SipMessage {
+            start_line: format!("BYE {uri} SIP/2.0"),
+            method: Some(SipMethod::Bye),
+            status_code: None,
+            uri: Some(uri),
+            version: "SIP/2.0".into(),
+            headers,
+            body: String::new(),
+        };
+        let _ = self.send(&bye).await;
+        self.update_stream_status();
+        true
     }
 
     fn set_status(&self, registration: &'static str) {
@@ -1291,7 +1362,7 @@ impl Endpoint {
                 dead.push(call_id.clone());
                 continue;
             }
-            match stream.frame(&self.profile, now).await {
+            match stream.frame(&self.profile, &self.traffic, now).await {
                 Ok(()) => {
                     sent_any = true;
                     if stream.is_completed() {
@@ -2142,7 +2213,12 @@ impl Stream {
         }
     }
 
-    async fn frame(&mut self, profile: &StreamProfile, now: Instant) -> io::Result<()> {
+    async fn frame(
+        &mut self,
+        profile: &StreamProfile,
+        traffic: &TrafficMeter,
+        now: Instant,
+    ) -> io::Result<()> {
         let effective_fps = f64::from(profile.fps) * self.speed;
         let stride = if effective_fps > 120.0 {
             (effective_fps / 60.0).ceil() as usize
@@ -2166,6 +2242,7 @@ impl Stream {
 
         self.frames_sent = self.frames_sent.saturating_add(1);
         self.bytes_sent = self.bytes_sent.saturating_add(sent_bytes as u64);
+        traffic.record(1, sent_bytes as u64);
         self.index = (self.index + stride) % unit_count;
         self.timestamp += u64::from(profile.rtp_ticks_per_frame()) * (stride as u64);
         self.elapsed_media_ms += (1000.0 / f64::from(profile.fps)) * (stride as f64);

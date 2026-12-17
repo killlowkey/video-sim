@@ -26,11 +26,13 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     let platform_settings = Arc::new(RwLock::new(PlatformSettings::default()));
     let mcp_settings = Arc::new(RwLock::new(McpSettings::default()));
     let media = Arc::new(MediaLibrary::in_memory());
+    let traffic = Arc::new(TrafficMeter::default());
     let mut registry = DriverRegistry::default();
     for driver in sim_proto::drivers_with_context(
         Arc::clone(&gb_settings),
         Arc::clone(&platform_settings),
         Arc::clone(&media),
+        Arc::clone(&traffic),
     ) {
         registry.register(driver)?;
     }
@@ -42,6 +44,7 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
             platform_settings,
             mcp_settings,
             media,
+            traffic: Arc::clone(&traffic),
         },
         CancellationToken::new(),
         "127.0.0.1".into(),
@@ -142,9 +145,32 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     assert_eq!(mcp_on.status(), 200);
     let mcp_on_body = body(mcp_on).await;
     assert_eq!(mcp_on_body["enabled"], true);
+    assert_eq!(mcp_on_body["auth_enabled"], true);
     let generated_token = mcp_on_body["token"].as_str().unwrap().to_owned();
     assert!(generated_token.len() >= 24);
     assert_eq!(
+        app.clone()
+            .oneshot(request(Method::POST, "/mcp", Some(json!({}))))
+            .await?
+            .status(),
+        401
+    );
+
+    // Disable token auth while MCP remains enabled -> /mcp no longer returns 401
+    let mcp_no_auth = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/mcp/settings",
+            Some(json!({"enabled": true, "auth_enabled": false})),
+        ))
+        .await?;
+    assert_eq!(mcp_no_auth.status(), 200);
+    let mcp_no_auth_body = body(mcp_no_auth).await;
+    assert_eq!(mcp_no_auth_body["enabled"], true);
+    assert_eq!(mcp_no_auth_body["auth_enabled"], false);
+    assert_eq!(mcp_no_auth_body["token"], "");
+    assert_ne!(
         app.clone()
             .oneshot(request(Method::POST, "/mcp", Some(json!({}))))
             .await?
@@ -434,7 +460,10 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     let first_rtsp = first_start["details"]["rtsp_port"].as_u64().unwrap();
     assert!(first_http > 0 && first_rtsp > 0);
 
-    // Verify overview & streams endpoints see the running device
+    // Verify cumulative traffic persists even when no stream is currently active
+    traffic.record(42, 65_536);
+
+    // Verify overview & streams endpoints see the running device and cumulative traffic
     let ov = body(
         app.clone()
             .oneshot(request(Method::GET, "/api/v1/overview", None))
@@ -442,6 +471,8 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(ov["devices"]["running"], 1);
+    assert_eq!(ov["streams"]["total_bytes_sent"], 65_536);
+    assert_eq!(ov["streams"]["total_frames_sent"], 42);
     let st = body(
         app.clone()
             .oneshot(request(Method::GET, "/api/v1/streams", None))
@@ -449,6 +480,8 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     )
     .await;
     assert!(st["channels"].as_array().is_some_and(|a| !a.is_empty()));
+    assert_eq!(st["summary"]["total_bytes_sent"], 65_536);
+    assert_eq!(st["summary"]["total_frames_sent"], 42);
 
     // Stop, update config without ports, and start again -> ports MUST NOT change
     let _ = app

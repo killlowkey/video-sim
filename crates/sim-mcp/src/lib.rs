@@ -180,6 +180,7 @@ pub fn http_routes(
 ) -> Router {
     let settings = Arc::new(RwLock::new(McpSettings {
         enabled: true,
+        auth_enabled: true,
         token: token.to_owned(),
     }));
     http_routes_dynamic(engine, settings, cancel, host)
@@ -220,11 +221,17 @@ async fn authenticate(
     req: Request,
     next: Next,
 ) -> Response {
-    let (enabled, token) = {
+    let (enabled, auth_enabled, token) = {
         let guard = settings.read().unwrap();
-        (guard.enabled, guard.token.clone())
+        (guard.enabled, guard.auth_enabled, guard.token.clone())
     };
-    if !enabled || token.is_empty() {
+    if !enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !auth_enabled {
+        return next.run(req).await;
+    }
+    if token.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let expected = format!("Bearer {token}");
@@ -295,7 +302,7 @@ impl ServerHandler for Bridge {
     }
 }
 
-pub async fn stdio_bridge(endpoint: &str, token: &str) -> anyhow::Result<()> {
+pub async fn stdio_bridge(endpoint: &str, token: Option<&str>) -> anyhow::Result<()> {
     let url = url::Url::parse(endpoint)?;
     anyhow::ensure!(
         url.scheme() == "http"
@@ -312,8 +319,10 @@ pub async fn stdio_bridge(endpoint: &str, token: &str) -> anyhow::Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()?;
-    let config =
-        StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned()).auth_header(token);
+    let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned());
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        config = config.auth_header(tok);
+    }
     let upstream = ClientConfig::default()
         .serve(StreamableHttpClientTransport::with_client(http, config))
         .await?;

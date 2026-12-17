@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 const MAX_RUNNING: usize = 256;
 const MAX_DEVICES: usize = 2000;
+const RUNNING_DEVICES_KEY: &str = "running_devices";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -313,19 +314,27 @@ impl Engine {
             .update(id, next_name, next_config)
             .await?
             .ok_or(Error::Missing)?;
-        if was_running && let Ok(instance) = driver.start(updated.clone()).await {
-            if let Some(pinned) =
-                merge_pinned_config(&updated.config, instance.resolved_config_patch())
-                && let Ok(Some(saved)) = self.repo.update(id, updated.name.clone(), pinned).await
-            {
-                updated = saved;
+        if was_running {
+            if let Ok(instance) = driver.start(updated.clone()).await {
+                if let Some(pinned) =
+                    merge_pinned_config(&updated.config, instance.resolved_config_patch())
+                    && let Ok(Some(saved)) = self.repo.update(id, updated.name.clone(), pinned).await
+                {
+                    updated = saved;
+                }
+                lifecycle.running.insert(id.to_owned(), instance);
+            } else {
+                self.persist_running_ids(&lifecycle.running).await;
             }
-            lifecycle.running.insert(id.to_owned(), instance);
         }
         Ok(updated)
     }
 
     pub async fn start(&self, id: &str) -> Result<RuntimeSnapshot, Error> {
+        self.start_inner(id, true).await
+    }
+
+    async fn start_inner(&self, id: &str, persist: bool) -> Result<RuntimeSnapshot, Error> {
         let mut lifecycle = self.lifecycle.lock().await;
         if lifecycle.closing {
             return Err(Error::Conflict("服务正在停止"));
@@ -347,7 +356,55 @@ impl Engine {
         }
         let result = instance.snapshot().await;
         lifecycle.running.insert(id.to_owned(), instance);
+        if persist {
+            self.persist_running_ids(&lifecycle.running).await;
+        }
         Ok(result)
+    }
+
+    pub async fn restore_running(&self) -> (usize, usize) {
+        let saved: Vec<String> = match self.repo.get_setting(RUNNING_DEVICES_KEY).await {
+            Ok(Some(val)) => serde_json::from_value(val).unwrap_or_default(),
+            Ok(None) => return (0, 0),
+            Err(err) => {
+                tracing::warn!(%err, "failed to read saved running devices");
+                return (0, 0);
+            }
+        };
+        if saved.is_empty() {
+            return (0, 0);
+        }
+        let total = saved.len();
+        let mut restored = 0usize;
+        for id in &saved {
+            match self.start_inner(id, false).await {
+                Ok(_) => restored += 1,
+                Err(Error::Missing) => {
+                    tracing::debug!(%id, "skipping deleted device during startup restore");
+                }
+                Err(err) => {
+                    tracing::warn!(%id, %err, "failed to restore previously running device");
+                }
+            }
+        }
+        {
+            let lifecycle = self.lifecycle.lock().await;
+            self.persist_running_ids(&lifecycle.running).await;
+        }
+        tracing::info!(restored, total, "restored previously running devices");
+        (restored, total)
+    }
+
+    async fn persist_running_ids(&self, running: &Instances) {
+        let mut ids: Vec<String> = running.keys().cloned().collect();
+        ids.sort();
+        if let Err(err) = self
+            .repo
+            .set_setting(RUNNING_DEVICES_KEY, json!(ids))
+            .await
+        {
+            tracing::warn!(%err, "failed to persist running devices state");
+        }
     }
 
     pub async fn snapshot(&self, id: &str) -> Result<RuntimeSnapshot, Error> {
@@ -363,13 +420,29 @@ impl Engine {
         let mut lifecycle = self.lifecycle.lock().await;
         self.repo.get(id).await?.ok_or(Error::Missing)?;
         stop_instance(&mut lifecycle.running, id).await?;
+        self.persist_running_ids(&lifecycle.running).await;
         Ok(stopped())
+    }
+
+    pub async fn stop_stream(&self, id: &str, call_id: &str) -> Result<bool, Error> {
+        let call_id = call_id.trim();
+        if call_id.is_empty() {
+            return Err(DriverError::Invalid("推流标识 (call_id) 不能为空".into()).into());
+        }
+        let lifecycle = self.lifecycle.lock().await;
+        self.repo.get(id).await?.ok_or(Error::Missing)?;
+        let instance = lifecycle
+            .running
+            .get(id)
+            .ok_or(Error::Conflict("设备尚未启动"))?;
+        Ok(instance.stop_stream(call_id).await?)
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
         let mut lifecycle = self.lifecycle.lock().await;
         stop_instance(&mut lifecycle.running, id).await?;
         if self.repo.delete(id).await? {
+            self.persist_running_ids(&lifecycle.running).await;
             Ok(())
         } else {
             Err(Error::Missing)
@@ -559,5 +632,55 @@ mod tests {
             .unwrap();
         assert_eq!(batch_del.succeeded, 1);
         assert!(engine.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_running_preserves_previously_started_devices() {
+        let repo = Repository::in_memory().await.unwrap();
+        let make_engine = |repo: Repository| {
+            let mut registry = DriverRegistry::default();
+            registry.register(Arc::new(TemplateDriver)).unwrap();
+            Engine::new(registry, repo)
+        };
+
+        let engine1 = make_engine(repo.clone());
+        let d1 = engine1
+            .create(CreateDevice {
+                name: "dev-1".into(),
+                driver: "custom_sdk".into(),
+                config: json!({}),
+            })
+            .await
+            .unwrap();
+        let d2 = engine1
+            .create(CreateDevice {
+                name: "dev-2".into(),
+                driver: "custom_sdk".into(),
+                config: json!({}),
+            })
+            .await
+            .unwrap();
+        let d3 = engine1
+            .create(CreateDevice {
+                name: "dev-3".into(),
+                driver: "custom_sdk".into(),
+                config: json!({}),
+            })
+            .await
+            .unwrap();
+
+        engine1.start(&d1.id).await.unwrap();
+        engine1.start(&d2.id).await.unwrap();
+        engine1.start(&d3.id).await.unwrap();
+        engine1.stop(&d2.id).await.unwrap();
+        engine1.shutdown().await;
+
+        let engine2 = make_engine(repo);
+        let (restored, total) = engine2.restore_running().await;
+        assert_eq!((restored, total), (2, 2));
+        assert_eq!(engine2.snapshot(&d1.id).await.unwrap().status, "running");
+        assert_eq!(engine2.snapshot(&d2.id).await.unwrap().status, "stopped");
+        assert_eq!(engine2.snapshot(&d3.id).await.unwrap().status, "running");
+        engine2.shutdown().await;
     }
 }

@@ -1,7 +1,7 @@
-import { type ChangeEvent, type DragEvent, useRef, useState } from 'react'
+import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Film, Trash2, Upload } from 'lucide-react'
 import { api, errorMessage, formatBitrate, formatBytes, type MediaFileInfo } from '../api'
-import { Notice } from '../components/ui'
+import { Notice, PaginationBar } from '../components/ui'
 
 export function MediaPage({
   items,
@@ -18,6 +18,20 @@ export function MediaPage({
   const [deletingId, setDeletingId] = useState('')
   const [confirmId, setConfirmId] = useState('')
   const [error, setError] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages)
+  }, [page, totalPages])
+
+  const pagedItems = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return items.slice(start, start + pageSize)
+  }, [items, safePage, pageSize])
 
   async function uploadFile(file: File) {
     setError('')
@@ -103,72 +117,92 @@ export function MediaPage({
 
       {error && <Notice>{error}</Notice>}
 
-      <section className="card" aria-label="媒体文件">
-        <div className="table-scroll">
-          <table className="apple-table">
-            <thead>
-              <tr>
-                <th>名称</th>
-                <th>大小</th>
-                <th>帧数</th>
-                <th>帧率</th>
-                <th>码率</th>
-                <th className="col-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map(item => (
-                <tr key={item.id}>
-                  <td>
-                    <div className="cell-primary">
-                      <Film size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <span>{item.name}</span>
-                      {item.builtin && <span className="sub-tag">内置</span>}
-                    </div>
-                  </td>
-                  <td className="mono">{formatBytes(item.size_bytes)}</td>
-                  <td className="mono">{item.frames.toLocaleString()}</td>
-                  <td className="mono">{item.native_fps} fps</td>
-                  <td className="mono">{formatBitrate(item.natural_bitrate_kbps)}</td>
-                  <td className="col-right">
-                    {item.builtin ? (
-                      <span className="cell-muted">—</span>
-                    ) : confirmId === item.id ? (
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn danger-solid xs"
-                          disabled={deletingId === item.id}
-                          onClick={() => void handleDelete(item)}
-                        >
-                          {deletingId === item.id ? '删除中' : '确认删除'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn ghost xs"
-                          disabled={deletingId === item.id}
-                          onClick={() => setConfirmId('')}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-icon sm danger-hover"
-                        aria-label={`删除 ${item.name}`}
-                        disabled={Boolean(deletingId)}
-                        onClick={() => setConfirmId(item.id)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                  </td>
+      <section className="card paginated-card" aria-label="媒体文件">
+        {items.length === 0 ? (
+          <div className="empty-box">
+            <span className="empty-icon"><Film size={22} /></span>
+            <span className="empty-title">暂无媒体文件</span>
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="apple-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>大小</th>
+                  <th>帧数</th>
+                  <th>帧率</th>
+                  <th>码率</th>
+                  <th className="col-right">操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {pagedItems.map(item => (
+                  <tr key={item.id}>
+                    <td>
+                      <div className="cell-primary">
+                        <Film size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                        <span>{item.name}</span>
+                        {item.builtin && <span className="sub-tag">内置</span>}
+                      </div>
+                    </td>
+                    <td className="mono">{formatBytes(item.size_bytes)}</td>
+                    <td className="mono">{item.frames.toLocaleString()}</td>
+                    <td className="mono">{item.native_fps} fps</td>
+                    <td className="mono">{formatBitrate(item.natural_bitrate_kbps)}</td>
+                    <td className="col-right">
+                      {item.builtin ? (
+                        <span className="cell-muted">—</span>
+                      ) : confirmId === item.id ? (
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn danger-solid xs"
+                            disabled={deletingId === item.id}
+                            onClick={() => void handleDelete(item)}
+                          >
+                            {deletingId === item.id ? '删除中' : '确认删除'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost xs"
+                            disabled={deletingId === item.id}
+                            onClick={() => setConfirmId('')}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-icon sm danger-hover"
+                          aria-label={`删除 ${item.name}`}
+                          disabled={Boolean(deletingId)}
+                          onClick={() => setConfirmId(item.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <PaginationBar
+          total={items.length}
+          unit="个文件"
+          page={safePage}
+          pageSize={pageSize}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          onPageSizeChange={size => {
+            setPageSize(size)
+            setPage(1)
+          }}
+        />
       </section>
     </>
   )

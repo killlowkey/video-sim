@@ -106,6 +106,8 @@ export interface StreamsSummary {
   total_bitrate_kbps: number
   total_bytes_sent: number
   total_frames_sent: number
+  active_bytes_sent?: number
+  active_frames_sent?: number
   by_driver: Record<string, number>
 }
 
@@ -142,6 +144,8 @@ export interface OverviewData {
     total_bitrate_kbps: number
     total_bytes_sent: number
     total_frames_sent: number
+    active_bytes_sent?: number
+    active_frames_sent?: number
   }
   peers: {
     total_connections: number
@@ -175,7 +179,21 @@ export interface ItcEventRecord {
   channel: number
   delivered_listeners: number
   timestamp_ms: number
+  has_image?: boolean
+  source?: 'manual' | 'burst' | 'auto' | string
   detail?: string
+  payload_preview?: unknown
+}
+
+export interface ItcAutoEventStatus {
+  enabled: boolean
+  scenario: string
+  events: string[]
+  interval_ms: number
+  channel: number
+  include_image: boolean
+  max_count: number
+  sent_count: number
 }
 
 export interface ConnectedPeer {
@@ -225,6 +243,7 @@ export interface Health {
 
 export interface McpInfo {
   enabled: boolean
+  auth_enabled?: boolean
   endpoint: string
   token?: string
   token_configured?: boolean
@@ -308,7 +327,7 @@ export const api = {
   overview: (signal?: AbortSignal) => request<OverviewData>('/overview', 'GET', undefined, signal),
   streams: (signal?: AbortSignal) => request<StreamsPayload>('/streams', 'GET', undefined, signal),
   mcpInfo: (signal?: AbortSignal) => request<McpInfo>('/mcp/info', 'GET', undefined, signal),
-  updateMcpSettings: (body: { enabled: boolean; token?: string; regenerate_token?: boolean }) =>
+  updateMcpSettings: (body: { enabled: boolean; auth_enabled?: boolean; token?: string; regenerate_token?: boolean }) =>
     request<McpInfo>('/mcp/settings', 'PUT', body),
   platformSettings: (signal?: AbortSignal) =>
     request<PlatformSettings>('/settings/platform', 'GET', undefined, signal),
@@ -343,6 +362,8 @@ export const api = {
   update: (id: string, patch: { name?: string; config?: JsonObject }) => request<Device>(devicePath(id), 'PUT', patch),
   start: (id: string) => request<DeviceState>(`${devicePath(id)}/start`, 'POST'),
   stop: (id: string) => request<DeviceState>(`${devicePath(id)}/stop`, 'POST'),
+  stopStream: (id: string, callId: string) =>
+    request<{ stopped: boolean }>(`${devicePath(id)}/streams/stop`, 'POST', { call_id: callId }),
   remove: (id: string) => request<void>(devicePath(id), 'DELETE'),
   action: (id: string, action: string, input: JsonObject) =>
     request<unknown>(`${devicePath(id)}/actions/${encodeURIComponent(action)}`, 'POST', input),

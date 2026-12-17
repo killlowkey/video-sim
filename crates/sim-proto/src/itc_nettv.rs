@@ -1,6 +1,7 @@
 //! ItcNetTVSDK (TVAPI/V1.0) device simulator: HTTP/JSON session & config APIs,
-//! HTTP Digest login, multipart/mixed real-time alarm & channel-status event push,
-//! and embedded RTSP live streams.
+//! HTTP Digest login, multipart/mixed real-time alarm & channel-status event push
+//! (manual, burst, and scheduled auto-simulation with valid JPEG snapshots),
+//! recording query/playback/download/frame-stream APIs, and embedded RTSP live/replay streams.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -15,13 +16,13 @@ use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
-    PlatformSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
+    PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
-use tokio::task::JoinSet;
-use tokio::time::{Instant, interval, timeout};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, interval, sleep, timeout};
 
 use crate::rtsp::{RtspServer, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, runtime};
@@ -30,16 +31,27 @@ const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 256 * 1024;
 const MAX_CLIENTS: usize = 64;
 const MAX_CHANNELS: u16 = 64;
-const MAX_RECENT_EVENTS: usize = 30;
+const MAX_RECENT_EVENTS: usize = 80;
+const RECORD_RETENTION_DAYS: i64 = 30;
+const TZ_OFFSET_SECS: i64 = 8 * 3600; // Asia/Shanghai (UTC+8)
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const ALARM_HEARTBEAT: Duration = Duration::from_secs(15);
 const SESSION_TTL: Duration = Duration::from_secs(120);
 const BOUNDARY: &str = "boundary";
 const DIGEST_REALM: &str = "ItcNetTV";
 
+// Valid 320x180 JPEG surveillance snapshot (3404 bytes)
+const SAMPLE_PANORAMA_JPG_LEN: usize = 3404;
+const SAMPLE_PANORAMA_JPG_B64: &str = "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";
+
+// Valid 96x96 JPEG target/face/plate crop (1731 bytes)
+const SAMPLE_CROP_JPG_LEN: usize = 1731;
+const SAMPLE_CROP_JPG_B64: &str = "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";
+
 pub(crate) struct ItcNetTvDriver {
     pub(crate) media: Arc<MediaLibrary>,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
+    pub(crate) traffic: Arc<TrafficMeter>,
 }
 
 fn default_device_type() -> String {
@@ -148,260 +160,167 @@ struct EventDef {
 
 const KNOWN_EVENTS: &[EventDef] = &[
     // Basic alarms (0x1000 - 0x10FF)
-    EventDef {
-        key: "motion_detect",
-        command: 0x1001,
-        event_name: "MotionDetect",
-        label: "移动侦测",
-    },
-    EventDef {
-        key: "occlusion",
-        command: 0x1002,
-        event_name: "Occlusion",
-        label: "视频遮挡",
-    },
-    EventDef {
-        key: "anomaly",
-        command: 0x1003,
-        event_name: "Anomaly",
-        label: "通用异常报警",
-    },
-    EventDef {
-        key: "audio",
-        command: 0x1004,
-        event_name: "AudioAlarm",
-        label: "声音报警",
-    },
-    EventDef {
-        key: "alarm_input",
-        command: 0x1005,
-        event_name: "AlarmInput",
-        label: "IO报警输入",
-    },
-    EventDef {
-        key: "pir",
-        command: 0x1008,
-        event_name: "PirAlarm",
-        label: "PIR红外报警",
-    },
+    EventDef { key: "motion_detect", command: 0x1001, event_name: "MotionDetect", label: "移动侦测" },
+    EventDef { key: "occlusion", command: 0x1002, event_name: "Occlusion", label: "视频遮挡" },
+    EventDef { key: "anomaly", command: 0x1003, event_name: "Anomaly", label: "通用异常报警" },
+    EventDef { key: "audio", command: 0x1004, event_name: "AudioAlarm", label: "声音报警" },
+    EventDef { key: "alarm_input", command: 0x1005, event_name: "AlarmInput", label: "IO报警输入" },
+    EventDef { key: "alarm_output", command: 0x1006, event_name: "AlarmOutput", label: "IO报警输出" },
+    EventDef { key: "flash", command: 0x1007, event_name: "FlashAlarm", label: "闪光灯报警" },
+    EventDef { key: "pir", command: 0x1008, event_name: "PirAlarm", label: "PIR红外报警" },
     // Rule alarms (0x2000 - 0x20FF)
-    EventDef {
-        key: "line_crossing",
-        command: 0x2001,
-        event_name: "LineCrossing",
-        label: "越界侦测",
-    },
-    EventDef {
-        key: "intrusion",
-        command: 0x2002,
-        event_name: "Intrusion",
-        label: "区域入侵",
-    },
-    EventDef {
-        key: "enter_region",
-        command: 0x2003,
-        event_name: "EnterRegion",
-        label: "进入区域",
-    },
-    EventDef {
-        key: "leave_region",
-        command: 0x2004,
-        event_name: "LeaveRegion",
-        label: "离开区域",
-    },
-    EventDef {
-        key: "object_removal",
-        command: 0x2005,
-        event_name: "ObjectRemoval",
-        label: "物品拿取",
-    },
-    EventDef {
-        key: "unattended_object",
-        command: 0x2006,
-        event_name: "UnattendedObject",
-        label: "物品遗留",
-    },
-    EventDef {
-        key: "key_area_stay",
-        command: 0x2007,
-        event_name: "KeyAreaAbnormalStay",
-        label: "重点区域异常滞留",
-    },
-    EventDef {
-        key: "kitchen_unrelated",
-        command: 0x200A,
-        event_name: "KitchenUnrelatedPerson",
-        label: "后厨无关人员进入",
-    },
-    // AI object alarms (0x3000 - 0x3FFF)
-    EventDef {
-        key: "face_detect",
-        command: 0x3001,
-        event_name: "FaceDetect",
-        label: "人脸侦测",
-    },
-    EventDef {
-        key: "crowd_gathering",
-        command: 0x3003,
-        event_name: "CrowdGathering",
-        label: "人员聚集",
-    },
-    EventDef {
-        key: "loitering",
-        command: 0x3004,
-        event_name: "Loitering",
-        label: "徘徊侦测",
-    },
-    EventDef {
-        key: "person_fall",
-        command: 0x3005,
-        event_name: "PersonFall",
-        label: "人员倒地",
-    },
-    EventDef {
-        key: "sleep_on_duty",
-        command: 0x3020,
-        event_name: "SleepOnDuty",
-        label: "睡岗",
-    },
-    EventDef {
-        key: "leave_post",
-        command: 0x3021,
-        event_name: "LeavePost",
-        label: "离岗",
-    },
-    EventDef {
-        key: "smoking",
-        command: 0x3022,
-        event_name: "Smoking",
-        label: "抽烟",
-    },
-    EventDef {
-        key: "phone_usage",
-        command: 0x3023,
-        event_name: "PhoneUsage",
-        label: "玩手机",
-    },
-    EventDef {
-        key: "helmet_missing",
-        command: 0x3024,
-        event_name: "HelmetMissing",
-        label: "未戴安全帽",
-    },
-    EventDef {
-        key: "no_reflective_vest",
-        command: 0x3025,
-        event_name: "NoReflectiveVest",
-        label: "未穿反光衣",
-    },
-    EventDef {
-        key: "smoke_fire",
-        command: 0x3026,
-        event_name: "SmokeFire",
-        label: "烟火检测",
-    },
-    EventDef {
-        key: "ebike_elevator",
-        command: 0x3028,
-        event_name: "ElectricVehicleInElevator",
-        label: "电瓶车进电梯",
-    },
-    EventDef {
-        key: "open_flame",
-        command: 0x3039,
-        event_name: "OpenFlame",
-        label: "明火识别",
-    },
-    EventDef {
-        key: "fight_detection",
-        command: 0x3040,
-        event_name: "FightDetection",
-        label: "打架斗殴",
-    },
-    EventDef {
-        key: "kitchen_clothing",
-        command: 0x3043,
-        event_name: "KitchenClothing",
-        label: "后厨穿戴规范",
-    },
+    EventDef { key: "line_crossing", command: 0x2001, event_name: "LineCrossing", label: "越界侦测" },
+    EventDef { key: "intrusion", command: 0x2002, event_name: "Intrusion", label: "区域入侵" },
+    EventDef { key: "enter_region", command: 0x2003, event_name: "EnterRegion", label: "进入区域" },
+    EventDef { key: "leave_region", command: 0x2004, event_name: "LeaveRegion", label: "离开区域" },
+    EventDef { key: "object_removal", command: 0x2005, event_name: "ObjectRemoval", label: "物品拿取" },
+    EventDef { key: "unattended_object", command: 0x2006, event_name: "UnattendedObject", label: "物品遗留" },
+    EventDef { key: "key_area_stay", command: 0x2007, event_name: "KeyAreaAbnormalStay", label: "重点区域异常滞留" },
+    EventDef { key: "danger_zone_stay", command: 0x2008, event_name: "DangerZoneStay", label: "危险区域滞留" },
+    EventDef { key: "danger_zone_approach", command: 0x2009, event_name: "DangerZoneApproach", label: "危险区域靠近" },
+    EventDef { key: "kitchen_unrelated", command: 0x200A, event_name: "KitchenUnrelatedPerson", label: "后厨无关人员进入" },
+    EventDef { key: "access_control_abnormal", command: 0x200B, event_name: "AccessControlAbnormal", label: "门禁异常通行" },
+    EventDef { key: "rooftop_stay", command: 0x200C, event_name: "RooftopStay", label: "天台滞留" },
+    // AI person & face alarms (0x3001 - 0x3008)
+    EventDef { key: "face_detect", command: 0x3001, event_name: "FaceDetect", label: "人脸侦测" },
+    EventDef { key: "face_capture", command: 0x3002, event_name: "FaceCapture", label: "人脸抓拍" },
+    EventDef { key: "crowd_gathering", command: 0x3003, event_name: "CrowdGathering", label: "人员聚集" },
+    EventDef { key: "loitering", command: 0x3004, event_name: "Loitering", label: "徘徊侦测" },
+    EventDef { key: "person_fall", command: 0x3005, event_name: "PersonFall", label: "人员倒地" },
+    EventDef { key: "running", command: 0x3006, event_name: "Running", label: "快速奔跑" },
+    EventDef { key: "face_compare", command: 0x3007, event_name: "FaceCompare", label: "人脸比对" },
+    EventDef { key: "parking_detect", command: 0x3008, event_name: "ParkingDetect", label: "停车侦测" },
+    // AI behavior / safety / campus / city (0x3020 - 0x3044)
+    EventDef { key: "sleep_on_duty", command: 0x3020, event_name: "SleepOnDuty", label: "睡岗" },
+    EventDef { key: "leave_post", command: 0x3021, event_name: "LeavePost", label: "离岗" },
+    EventDef { key: "smoking", command: 0x3022, event_name: "Smoking", label: "抽烟" },
+    EventDef { key: "phone_usage", command: 0x3023, event_name: "PhoneUsage", label: "玩手机" },
+    EventDef { key: "helmet_missing", command: 0x3024, event_name: "HelmetMissing", label: "未戴安全帽" },
+    EventDef { key: "no_reflective_vest", command: 0x3025, event_name: "NoReflectiveVest", label: "未穿反光衣" },
+    EventDef { key: "smoke_fire", command: 0x3026, event_name: "SmokeFire", label: "烟火检测" },
+    EventDef { key: "person_trip", command: 0x3027, event_name: "PersonTrip", label: "人员绊倒" },
+    EventDef { key: "ebike_elevator", command: 0x3028, event_name: "ElectricVehicleInElevator", label: "电瓶车进电梯" },
+    EventDef { key: "garbage_exposure", command: 0x3029, event_name: "GarbageExposure", label: "垃圾暴露" },
+    EventDef { key: "garbage_overflow", command: 0x302A, event_name: "GarbageOverflow", label: "垃圾满溢" },
+    EventDef { key: "manhole_cover", command: 0x302B, event_name: "ManholeCoverAbnormal", label: "井盖异常" },
+    EventDef { key: "fence_climbing", command: 0x302C, event_name: "FenceClimbing", label: "翻越围栏" },
+    EventDef { key: "bare_soil", command: 0x302D, event_name: "BareSoil", label: "黄土裸露" },
+    EventDef { key: "hole_protection_bar", command: 0x302E, event_name: "HoleProtectionBar", label: "洞口防护栏" },
+    EventDef { key: "pedestrian_intrusion", command: 0x302F, event_name: "PedestrianIntrusion", label: "行人入侵" },
+    EventDef { key: "high_altitude_seatbelt", command: 0x3030, event_name: "HighAltitudeSeatbelt", label: "高空安全带" },
+    EventDef { key: "construction_occupy_road", command: 0x3031, event_name: "ConstructionOccupyRoad", label: "施工占道" },
+    EventDef { key: "emergency_lane_occupancy", command: 0x3032, event_name: "EmergencyLaneOccupancy", label: "应急车道占用" },
+    EventDef { key: "reverse_direction", command: 0x3033, event_name: "ReverseDirection", label: "逆行识别" },
+    EventDef { key: "non_motor_intrusion", command: 0x3034, event_name: "NonMotorVehicleIntrusion", label: "非机动车入侵" },
+    EventDef { key: "road_ponding", command: 0x3035, event_name: "RoadPonding", label: "道路积水" },
+    EventDef { key: "congestion", command: 0x3036, event_name: "Congestion", label: "拥堵识别" },
+    EventDef { key: "illegal_lane_change", command: 0x3037, event_name: "IllegalLaneChange", label: "违法变道" },
+    EventDef { key: "scene_change", command: 0x3038, event_name: "SceneChange", label: "场景变更" },
+    EventDef { key: "open_flame", command: 0x3039, event_name: "OpenFlame", label: "明火识别" },
+    EventDef { key: "climb_detection", command: 0x303A, event_name: "ClimbDetection", label: "攀爬识别" },
+    EventDef { key: "open_flame_leave", command: 0x303B, event_name: "OpenFlameLeave", label: "明火离人" },
+    EventDef { key: "long_time_stay", command: 0x303C, event_name: "LongTimeStay", label: "长时间滞留" },
+    EventDef { key: "channel_occupation", command: 0x303D, event_name: "ChannelOccupation", label: "通道占用" },
+    EventDef { key: "queue_crowding", command: 0x303E, event_name: "QueueCrowding", label: "排队拥堵" },
+    EventDef { key: "social_relationship", command: 0x303F, event_name: "SocialRelationship", label: "社交关系分析" },
+    EventDef { key: "fight_detection", command: 0x3040, event_name: "FightDetection", label: "打架斗殴" },
+    EventDef { key: "fire_equipment_abnormal", command: 0x3041, event_name: "FireEquipmentAbnormal", label: "消防设施异常" },
+    EventDef { key: "mouse_infestation", command: 0x3042, event_name: "MouseInfestation", label: "鼠患识别" },
+    EventDef { key: "kitchen_clothing", command: 0x3043, event_name: "KitchenClothing", label: "后厨穿戴规范" },
+    EventDef { key: "pet_recognition", command: 0x3044, event_name: "PetRecognition", label: "宠物识别" },
+    // AI audio (0x3050 - 0x3052)
+    EventDef { key: "audio_anomaly", command: 0x3050, event_name: "AudioAnomaly", label: "音频异常" },
+    EventDef { key: "audio_sudden_rise", command: 0x3051, event_name: "AudioSuddenRise", label: "声强陡升" },
+    EventDef { key: "audio_sudden_drop", command: 0x3052, event_name: "AudioSuddenDrop", label: "声强突降" },
     // Traffic / plate (0x4000 - 0x40FF)
-    EventDef {
-        key: "plate_recognition",
-        command: 0x4001,
-        event_name: "PlateRecognition",
-        label: "车牌识别",
-    },
-    EventDef {
-        key: "illegal_parking",
-        command: 0x4002,
-        event_name: "IllegalParking",
-        label: "违章停车",
-    },
+    EventDef { key: "plate_recognition", command: 0x4001, event_name: "PlateRecognition", label: "车牌识别" },
+    EventDef { key: "illegal_parking", command: 0x4002, event_name: "IllegalParking", label: "违章停车" },
+    EventDef { key: "traffic_congestion", command: 0x4003, event_name: "TrafficCongestion", label: "交通拥堵" },
     // Device exceptions (0x5000 - 0x50FF)
-    EventDef {
-        key: "disk_full",
-        command: 0x5001,
-        event_name: "DiskFull",
-        label: "硬盘满",
-    },
-    EventDef {
-        key: "disk_error",
-        command: 0x5002,
-        event_name: "DiskError",
-        label: "硬盘坏",
-    },
-    EventDef {
-        key: "net_broken",
-        command: 0x5003,
-        event_name: "NetBroken",
-        label: "网络断开",
-    },
-    EventDef {
-        key: "video_loss",
-        command: 0x5005,
-        event_name: "VideoLoss",
-        label: "视频丢失",
-    },
+    EventDef { key: "disk_full", command: 0x5001, event_name: "DiskFull", label: "硬盘满" },
+    EventDef { key: "disk_error", command: 0x5002, event_name: "DiskError", label: "硬盘坏" },
+    EventDef { key: "net_broken", command: 0x5003, event_name: "NetBroken", label: "网络断开" },
+    EventDef { key: "ip_conflict", command: 0x5004, event_name: "IpConflict", label: "IP冲突" },
+    EventDef { key: "video_loss", command: 0x5005, event_name: "VideoLoss", label: "视频丢失" },
     // Statistics (0x6000 - 0x60FF)
-    EventDef {
-        key: "people_flow",
-        command: 0x6001,
-        event_name: "PeopleFlowStatistics",
-        label: "人流统计",
-    },
-    EventDef {
-        key: "people_density",
-        command: 0x6002,
-        event_name: "PeopleDensityStatistics",
-        label: "人员密度统计",
-    },
+    EventDef { key: "people_flow", command: 0x6001, event_name: "PeopleFlowStatistics", label: "人流统计" },
+    EventDef { key: "people_density", command: 0x6002, event_name: "PeopleDensityStatistics", label: "人员密度统计" },
     // Capture (0x6100 - 0x61FF)
-    EventDef {
-        key: "capture_people",
-        command: 0x6101,
-        event_name: "CapturePeople",
-        label: "行人抓拍",
-    },
-    EventDef {
-        key: "capture_face",
-        command: 0x6102,
-        event_name: "CaptureFace",
-        label: "人脸抓拍",
-    },
-    EventDef {
-        key: "capture_vehicle",
-        command: 0x6103,
-        event_name: "CaptureVehicle",
-        label: "机动车抓拍",
-    },
+    EventDef { key: "capture_people", command: 0x6101, event_name: "CapturePeople", label: "行人抓拍" },
+    EventDef { key: "capture_face", command: 0x6102, event_name: "CaptureFace", label: "人脸抓拍" },
+    EventDef { key: "capture_vehicle", command: 0x6103, event_name: "CaptureVehicle", label: "机动车抓拍" },
+    EventDef { key: "capture_non_motor", command: 0x6104, event_name: "CaptureNonMotor", label: "非机动车抓拍" },
+    EventDef { key: "capture_social", command: 0x6105, event_name: "CaptureSocial", label: "社交关系抓拍" },
     // Channel status notify (0x7001)
-    EventDef {
-        key: "channel_status",
-        command: 0x7001,
-        event_name: "ChannelStatus",
-        label: "通道上下线",
-    },
+    EventDef { key: "channel_status", command: 0x7001, event_name: "ChannelStatus", label: "通道上下线" },
 ];
+
+fn scenario_events(scenario: &str) -> &'static [&'static str] {
+    match scenario.trim().to_ascii_lowercase().as_str() {
+        "security" => &[
+            "motion_detect",
+            "line_crossing",
+            "intrusion",
+            "enter_region",
+            "fence_climbing",
+            "unattended_object",
+        ],
+        "campus" => &[
+            "fight_detection",
+            "climb_detection",
+            "person_fall",
+            "rooftop_stay",
+            "danger_zone_stay",
+            "smoking",
+            "kitchen_unrelated",
+            "kitchen_clothing",
+            "open_flame",
+            "crowd_gathering",
+        ],
+        "traffic" => &[
+            "plate_recognition",
+            "illegal_parking",
+            "traffic_congestion",
+            "reverse_direction",
+            "emergency_lane_occupancy",
+            "capture_vehicle",
+        ],
+        "ai_all" => &[
+            "smoke_fire",
+            "open_flame",
+            "helmet_missing",
+            "no_reflective_vest",
+            "person_fall",
+            "smoking",
+            "phone_usage",
+            "sleep_on_duty",
+            "leave_post",
+            "ebike_elevator",
+            "face_compare",
+            "fight_detection",
+        ],
+        "capture" => &[
+            "capture_face",
+            "capture_people",
+            "capture_vehicle",
+            "capture_non_motor",
+            "face_compare",
+            "people_flow",
+            "people_density",
+        ],
+        _ => &[
+            "motion_detect",
+            "line_crossing",
+            "intrusion",
+            "smoke_fire",
+            "helmet_missing",
+            "plate_recognition",
+            "face_compare",
+            "capture_face",
+            "people_flow",
+        ],
+    }
+}
 
 fn resolve_event(raw: &str) -> Result<(u32, String, String), DriverError> {
     let trimmed = raw.trim();
@@ -449,8 +368,79 @@ struct EventRecord {
     channel: u32,
     delivered_listeners: usize,
     timestamp_ms: u64,
+    has_image: bool,
+    source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_preview: Option<Value>,
+}
+
+#[derive(Clone, Serialize)]
+struct AutoEventStatus {
+    enabled: bool,
+    scenario: String,
+    events: Vec<String>,
+    interval_ms: u64,
+    channel: u32,
+    include_image: bool,
+    max_count: u64,
+    sent_count: u64,
+}
+
+impl Default for AutoEventStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scenario: "security".into(),
+            events: Vec::new(),
+            interval_ms: 3000,
+            channel: 0,
+            include_image: true,
+            max_count: 0,
+            sent_count: 0,
+        }
+    }
+}
+
+struct AutoEventWorker {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl AutoEventWorker {
+    fn abort_and_stop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
+}
+
+struct ReplaySession {
+    session_id: String,
+    #[allow(dead_code)]
+    channel: u32,
+    start_time: String,
+    end_time: String,
+    url: String,
+    speed: f64,
+    paused: bool,
+    seek_time: i32,
+}
+
+struct RecordFrameStreamHandle {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl RecordFrameStreamHandle {
+    fn stop_now(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
 }
 
 struct Session {
@@ -470,6 +460,7 @@ struct ItcContext {
     rtsp_port: u16,
     platform: Arc<RwLock<PlatformSettings>>,
     profile: StreamProfile,
+    traffic: Arc<TrafficMeter>,
     sessions: Mutex<HashMap<String, Session>>,
     nonces: Mutex<HashMap<String, Instant>>,
     channel_online: Mutex<BTreeMap<u32, bool>>,
@@ -480,6 +471,11 @@ struct ItcContext {
     alarm_peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
     event_seq: AtomicU64,
     recent_events: Mutex<VecDeque<EventRecord>>,
+    auto_event_status: Mutex<AutoEventStatus>,
+    auto_event_worker: Mutex<Option<AutoEventWorker>>,
+    replay_sessions: Mutex<HashMap<String, ReplaySession>>,
+    frame_streams: Mutex<HashMap<String, RecordFrameStreamHandle>>,
+    record_status: Mutex<BTreeMap<u32, i32>>,
 }
 
 impl ItcContext {
@@ -643,6 +639,21 @@ impl ItcContext {
         }
     }
 
+    fn channel_replay_url(&self, channel: u16, session_id: Option<&str>) -> String {
+        let host = self.display_host();
+        let ch = channel.clamp(1, self.cfg.channels.max(1));
+        let base = if self.cfg.channels <= 1 {
+            format!("rtsp://{host}:{}/replay", self.rtsp_port)
+        } else {
+            format!("rtsp://{host}:{}/replay/ch{ch}", self.rtsp_port)
+        };
+        if let Some(sid) = session_id {
+            format!("{base}?session={sid}")
+        } else {
+            base
+        }
+    }
+
     fn build_channel_info(&self, channel: u32, online_override: Option<bool>) -> Value {
         let online = online_override.unwrap_or_else(|| {
             *self
@@ -652,6 +663,12 @@ impl ItcContext {
                 .get(&channel)
                 .unwrap_or(&true)
         });
+        let rec_status = *self
+            .record_status
+            .lock()
+            .unwrap()
+            .get(&channel)
+            .unwrap_or(&1);
         let ch_u16 = u16::try_from(channel).unwrap_or(1);
         let url = self.channel_stream_url(ch_u16);
         json!({
@@ -660,7 +677,7 @@ impl ItcContext {
             "Online": if online { 1 } else { 0 },
             "StreamType": 0,
             "HasRecord": 1,
-            "RecordStatus": 1,
+            "RecordStatus": rec_status,
             "DevState": if online { 1 } else { 0 },
             "AppProto": 1,
             "TransProto": 1,
@@ -690,7 +707,7 @@ impl ItcContext {
         })
     }
 
-    fn emit_event(&self, req: &TriggerEventInput) -> Result<EventRecord, DriverError> {
+    fn emit_event(&self, req: &TriggerEventInput, source: &str) -> Result<EventRecord, DriverError> {
         let (cmd, event_name, label) = resolve_event(&req.event_type)?;
         let channel = req.channel.unwrap_or(1);
         if channel == 0 || channel > u32::from(self.cfg.channels) {
@@ -702,6 +719,8 @@ impl ItcContext {
         let ts = now_unix_ms();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let confidence = req.confidence.unwrap_or(0.95).clamp(0.0, 1.0);
+        let include_image = req.include_image.unwrap_or(true);
+        let object_type = req.object_type.unwrap_or(1);
         let mut detail_summary: Option<String> = None;
 
         let payload = if cmd == 0x7001 {
@@ -715,24 +734,30 @@ impl ItcContext {
             json!({
                 "Command": cmd,
                 "Event": event_name,
+                "enqueue_ts": ts,
                 "ChannelInfo": self.build_channel_info(channel, Some(online)),
             })
         } else {
-            let alarm_info = match cmd {
+            let mut alarm_info = match cmd {
                 0x1000..=0x10FF => {
                     let mut ch_flags =
                         vec![0u8; usize::from(self.cfg.channels).max(channel as usize)];
                     if let Some(slot) = ch_flags.get_mut((channel - 1) as usize) {
                         *slot = 1;
                     }
-                    json!({
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "AlarmInputNumber": channel,
                         "AlarmOutputNumber": [1],
                         "AlarmRelateChannel": ch_flags,
                         "Channel": [channel],
                         "TimestampMs": ts,
-                    })
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
                 }
                 0x2000..=0x20FF => {
                     let rule_name = req
@@ -740,31 +765,79 @@ impl ItcContext {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("SimRule-1");
-                    detail_summary = Some(rule_name.to_owned());
-                    json!({
+                        .unwrap_or("警戒区1");
+                    detail_summary = Some(format!("{rule_name} · {:.0}%", confidence * 100.0));
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "RuleID": 1,
                         "RuleType": cmd,
                         "RuleName": rule_name,
                         "TargetID": seq as u32,
-                        "ObjectType": 1,
+                        "ObjectType": object_type,
                         "Confidence": confidence,
                         "Left": 120,
                         "Top": 100,
                         "Right": 420,
                         "Bottom": 480,
                         "TimestampMs": ts,
-                    })
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                        m.insert("TargetImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
+                        m.insert("TargetImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                    }
+                    obj
+                }
+                0x3007 => {
+                    // NET_ALARM_FACE_COMPARE -> NET_AlarmFaceCompareInfo_S
+                    let face_name = req
+                        .face_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("张三");
+                    let lib_name = req
+                        .face_lib_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("重点人员库");
+                    let similarity = req.similarity.unwrap_or(92).min(100);
+                    let compare_result = if similarity >= 60 { 1 } else { 0 };
+                    detail_summary = Some(format!("{face_name} ({lib_name}) {similarity}%"));
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "TimestampMs": ts,
+                        "EventId": seq as i32,
+                        "CompareResult": compare_result,
+                        "Similarity": similarity,
+                        "FaceID": (1000 + (seq % 9000)) as i32,
+                        "FaceName": face_name,
+                        "FaceLibName": lib_name,
+                        "LibFacePath": format!("/faces/lib/{seq}.jpg"),
+                        "CapFacePath": format!("/faces/cap/{seq}.jpg"),
+                        "CapImagePath": format!("/faces/full/{seq}.jpg"),
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("LibFaceImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
+                        m.insert("LibFaceImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                        m.insert("CapFaceImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
+                        m.insert("CapFaceImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
                 }
                 0x3000..=0x3FFF => {
                     let obj_id = format!("sim-obj-{seq}");
                     detail_summary = Some(format!("置信度 {:.0}%", confidence * 100.0));
-                    json!({
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
-                        "ObjectType": 1,
+                        "ObjectType": object_type,
                         "Confidence": confidence,
                         "Left": 140,
                         "Top": 110,
@@ -772,7 +845,14 @@ impl ItcContext {
                         "Bottom": 520,
                         "ObjectID": obj_id,
                         "TimestampMs": ts,
-                    })
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                        m.insert("ImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
+                        m.insert("ImgDataBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                    }
+                    obj
                 }
                 0x4000..=0x40FF => {
                     let plate = req
@@ -781,8 +861,8 @@ impl ItcContext {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("粤A88888");
-                    detail_summary = Some(plate.to_owned());
-                    json!({
+                    detail_summary = Some(format!("{plate} · {:.0}%", confidence * 100.0));
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "PlateNumber": plate,
@@ -791,7 +871,15 @@ impl ItcContext {
                         "Confidence": confidence,
                         "Speed": 36,
                         "LaneNo": 1,
-                    })
+                        "TimestampMs": ts,
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PlateImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
+                        m.insert("PlateImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
                 }
                 0x5000..=0x50FF => {
                     let status = req.status.unwrap_or(1).min(1);
@@ -805,14 +893,15 @@ impl ItcContext {
                         "Channel": channel,
                         "DiskNo": 1,
                         "Status": status,
+                        "TimestampMs": ts,
                     })
                 }
                 0x6000..=0x60FF => {
                     let enter = req.enter_count.unwrap_or(12);
                     let leave = req.leave_count.unwrap_or(8);
                     let current = req.current_people.unwrap_or(enter.saturating_sub(leave));
-                    detail_summary = Some(format!("当前 {current} 人"));
-                    json!({
+                    detail_summary = Some(format!("进 {enter} / 出 {leave} · 当前 {current} 人"));
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "StatisticsType": if cmd == 0x6002 { 2 } else { 1 },
@@ -824,32 +913,116 @@ impl ItcContext {
                         "TotalCount": enter + leave,
                         "CurrentPeopleCount": current,
                         "AverageStayTimeSec": 35,
-                        "TargetCount": 0,
-                        "Targets": [],
-                    })
+                        "TargetCount": 1,
+                        "Targets": [{
+                            "TrackID": seq as u32,
+                            "SnapshotType": 1,
+                            "Direction": 1,
+                            "Confidence": confidence,
+                        }],
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
                 }
                 0x6100..=0x61FF => {
                     let capture_type = (cmd - 0x6100).max(1);
-                    json!({
+                    let plate = req
+                        .plate_number
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("粤A88888");
+                    let extra = match cmd {
+                        0x6102 => {
+                            detail_summary = Some("人脸抓拍 · 青年".into());
+                            json!({
+                                "Male": 1,
+                                "AgeLabel": 2,
+                                "Glasses": 0,
+                                "Beard": 0,
+                                "Mask": 0,
+                                "EmotionLabel": 1,
+                                "FaceExpression": 1,
+                            })
+                        }
+                        0x6103 | 0x6104 => {
+                            detail_summary = Some(format!("车牌 {plate}"));
+                            json!({
+                                "VehicleType": if cmd == 0x6103 { 1 } else { 2 },
+                                "VehicleColor": 1,
+                                "VehicleBrand": "ITC-Sim",
+                                "LicensePlateNumber": plate,
+                            })
+                        }
+                        _ => {
+                            detail_summary = Some("行人目标抓拍".into());
+                            json!({
+                                "Male": 1,
+                                "AgeLabel": 2,
+                                "Bag": 1,
+                                "TopColorLabel": 2,
+                                "BottomColorLabel": 1,
+                            })
+                        }
+                    };
+                    let crops = if include_image {
+                        json!([{
+                            "CropX": 140,
+                            "CropY": 90,
+                            "CropWidth": 96,
+                            "CropHeight": 96,
+                            "TargetType": capture_type,
+                            "ImgBase64": SAMPLE_CROP_JPG_B64,
+                        }])
+                    } else {
+                        json!([])
+                    };
+                    let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "CaptureType": capture_type,
                         "TimestampMs": ts,
                         "PanoramaWidth": 1920,
                         "PanoramaHeight": 1080,
-                        "CropCount": 0,
-                        "Crops": [],
-                    })
+                        "CropCount": if include_image { 1 } else { 0 },
+                        "Crops": crops,
+                        "ExtraInfo": extra,
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
                 }
-                _ => json!({
-                    "AlarmType": cmd,
-                    "Channel": channel,
-                    "TimestampMs": ts,
-                }),
+                _ => {
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "TimestampMs": ts,
+                    });
+                    if include_image && let Some(m) = obj.as_object_mut() {
+                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
+                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    }
+                    obj
+                }
             };
+
+            if let Some(Value::Object(extra_map)) = &req.custom_alarm_info
+                && let Some(alarm_map) = alarm_info.as_object_mut()
+            {
+                for (k, v) in extra_map {
+                    alarm_map.insert(k.clone(), v.clone());
+                }
+            }
+
             json!({
                 "Command": cmd,
                 "Event": event_name,
+                "enqueue_ts": ts,
                 "Alarmer": self.alarmer_json(),
                 "AlarmInfo": alarm_info,
             })
@@ -857,6 +1030,7 @@ impl ItcContext {
 
         let wire_json = serde_json::to_string(&payload).map_err(runtime)?;
         let delivered = self.event_tx.send(wire_json).unwrap_or(0);
+        let preview = compact_preview(&payload);
         let record = EventRecord {
             seq,
             command: cmd,
@@ -866,7 +1040,10 @@ impl ItcContext {
             channel,
             delivered_listeners: delivered,
             timestamp_ms: ts,
+            has_image: include_image && cmd != 0x7001 && !(0x5000..=0x50FF).contains(&cmd),
+            source: source.to_owned(),
             detail: detail_summary,
+            payload_preview: Some(preview),
         };
         let mut recent = self.recent_events.lock().unwrap();
         recent.push_front(record.clone());
@@ -875,18 +1052,196 @@ impl ItcContext {
         }
         Ok(record)
     }
+
+    fn stop_auto_events(&self) -> AutoEventStatus {
+        if let Some(mut worker) = self.auto_event_worker.lock().unwrap().take() {
+            worker.abort_and_stop();
+        }
+        let mut st = self.auto_event_status.lock().unwrap();
+        st.enabled = false;
+        st.clone()
+    }
+
+    fn stop_all_background(&self) {
+        self.stop_auto_events();
+        let mut streams = self.frame_streams.lock().unwrap();
+        for (_, mut handle) in streams.drain() {
+            handle.stop_now();
+        }
+    }
+
+    fn start_auto_events(
+        self: &Arc<Self>,
+        input: StartAutoEventsInput,
+    ) -> Result<AutoEventStatus, DriverError> {
+        let interval_ms = input.interval_ms.unwrap_or(3000).clamp(500, 300_000);
+        let channel = input.channel.unwrap_or(0);
+        if channel > u32::from(self.cfg.channels) {
+            return Err(DriverError::Invalid(format!(
+                "通道号须在 0–{} 之间（0 表示全通道轮询）",
+                self.cfg.channels
+            )));
+        }
+        let scenario = input
+            .scenario
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("security")
+            .to_owned();
+        let events: Vec<String> = if let Some(list) = input.events
+            && !list.is_empty()
+        {
+            for ev in &list {
+                resolve_event(ev)?;
+            }
+            list
+        } else {
+            scenario_events(&scenario)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        };
+        if events.is_empty() {
+            return Err(DriverError::Invalid("事件列表不能为空".into()));
+        }
+        let include_image = input.include_image.unwrap_or(true);
+        let max_count = input.max_count.unwrap_or(0);
+
+        self.stop_auto_events();
+
+        let status = AutoEventStatus {
+            enabled: true,
+            scenario,
+            events: events.clone(),
+            interval_ms,
+            channel,
+            include_image,
+            max_count,
+            sent_count: 0,
+        };
+        *self.auto_event_status.lock().unwrap() = status.clone();
+
+        let ctx = Arc::clone(self);
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_millis(interval_ms));
+            let mut idx: usize = 0;
+            let total_channels = u32::from(ctx.cfg.channels).max(1);
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        let ev_key = &events[idx % events.len()];
+                        let ch = if channel == 0 {
+                            (idx as u32 % total_channels) + 1
+                        } else {
+                            channel
+                        };
+                        let req = TriggerEventInput {
+                            event_type: ev_key.clone(),
+                            channel: Some(ch),
+                            include_image: Some(include_image),
+                            rule_name: Some(format!("自动巡检区-{}", (idx % 3) + 1)),
+                            plate_number: Some(format!("粤A{:05}", 10000 + (idx * 7919) % 89999)),
+                            face_name: Some(format!("访客{}", (idx % 20) + 1)),
+                            face_lib_name: Some("重点人员库".into()),
+                            similarity: Some(85 + (idx as u32 % 14)),
+                            object_type: Some(1),
+                            online: Some(idx % 2 == 0),
+                            status: Some(1),
+                            confidence: Some(0.88 + ((idx % 10) as f64) * 0.01),
+                            enter_count: Some(10 + idx as u32),
+                            leave_count: Some(6 + (idx as u32 / 2)),
+                            current_people: Some(4 + (idx as u32 % 8)),
+                            count: None,
+                            interval_ms: None,
+                            custom_alarm_info: None,
+                        };
+                        let _ = ctx.emit_event(&req, "auto");
+                        idx = idx.wrapping_add(1);
+                        let done = {
+                            let mut st = ctx.auto_event_status.lock().unwrap();
+                            st.sent_count = st.sent_count.saturating_add(1);
+                            if max_count > 0 && st.sent_count >= max_count {
+                                st.enabled = false;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut st = ctx.auto_event_status.lock().unwrap();
+            st.enabled = false;
+        });
+
+        *self.auto_event_worker.lock().unwrap() = Some(AutoEventWorker {
+            stop: Some(stop_tx),
+            task,
+        });
+        Ok(status)
+    }
+
+    fn build_download_payload(&self, duration_secs: i32) -> Vec<u8> {
+        let secs = duration_secs.clamp(2, 30) as usize;
+        let frames_needed = (secs * self.profile.fps as usize).clamp(20, 300);
+        let mut out = Vec::with_capacity(frames_needed * 1024);
+        for i in 0..frames_needed {
+            let (nalus, _) = self.profile.frame_nalus(i);
+            for nalu in nalus {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&nalu);
+            }
+        }
+        out
+    }
 }
 
-#[derive(Deserialize)]
+fn compact_preview(payload: &Value) -> Value {
+    match payload {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k.ends_with("Base64") {
+                    if let Some(s) = v.as_str() {
+                        out.insert(k.clone(), json!(format!("<JPEG base64, {} chars>", s.len())));
+                    }
+                } else {
+                    out.insert(k.clone(), compact_preview(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_preview).collect()),
+        _ => payload.clone(),
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TriggerEventInput {
     event_type: String,
     #[serde(default)]
     channel: Option<u32>,
     #[serde(default)]
+    include_image: Option<bool>,
+    #[serde(default)]
     rule_name: Option<String>,
     #[serde(default)]
     plate_number: Option<String>,
+    #[serde(default)]
+    face_name: Option<String>,
+    #[serde(default)]
+    face_lib_name: Option<String>,
+    #[serde(default)]
+    similarity: Option<u32>,
+    #[serde(default)]
+    object_type: Option<u32>,
     #[serde(default)]
     online: Option<bool>,
     #[serde(default)]
@@ -899,6 +1254,29 @@ struct TriggerEventInput {
     leave_count: Option<u32>,
     #[serde(default)]
     current_people: Option<u32>,
+    #[serde(default)]
+    count: Option<u32>,
+    #[serde(default)]
+    interval_ms: Option<u64>,
+    #[serde(default)]
+    custom_alarm_info: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartAutoEventsInput {
+    #[serde(default)]
+    scenario: Option<String>,
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    interval_ms: Option<u64>,
+    #[serde(default)]
+    channel: Option<u32>,
+    #[serde(default)]
+    include_image: Option<bool>,
+    #[serde(default)]
+    max_count: Option<u64>,
 }
 
 struct ItcInstance {
@@ -914,7 +1292,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             id: "itc_nettv".into(),
             name: "ItcNetTVSDK".into(),
             description:
-                "ITC 自研 NetTVSDK (TVAPI/V1.0) 设备模拟，支持 Digest 登录、心跳保活、RTSP 码流与手动实时告警事件推送。"
+                "ITC 自研 NetTVSDK (TVAPI/V1.0) 设备模拟，支持 Digest 登录、录像查询/回放/下载/帧流、RTSP 码流与手动/批量/自动实时告警事件推送。"
                     .into(),
             config_schema: json!({
                 "type": "object",
@@ -937,7 +1315,7 @@ impl ProtocolDriver for ItcNetTvDriver {
                 ActionDescriptor {
                     id: "trigger_event".into(),
                     description:
-                        "向所有已订阅 AlarmListen 的 ItcNetTVSDK 客户端推送一条模拟告警或状态事件（支持预设名或 0x1001–0x70FF 十六进制命令码）。"
+                        "向所有已订阅 AlarmListen 的 ItcNetTVSDK 客户端推送一条或多条模拟告警/状态事件（支持 70+ 预设类型或 0x1001–0x70FF 命令码，可附带 JPEG 抓拍图与自定义字段）。"
                             .into(),
                     input_schema: json!({
                         "type": "object",
@@ -946,15 +1324,57 @@ impl ProtocolDriver for ItcNetTvDriver {
                         "properties": {
                             "event_type": { "type": "string", "default": "motion_detect" },
                             "channel": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
+                            "include_image": { "type": "boolean", "default": true },
                             "rule_name": { "type": "string", "maxLength": 64 },
                             "plate_number": { "type": "string", "maxLength": 32 },
+                            "face_name": { "type": "string", "maxLength": 64 },
+                            "face_lib_name": { "type": "string", "maxLength": 64 },
+                            "similarity": { "type": "integer", "minimum": 0, "maximum": 100 },
+                            "object_type": { "type": "integer", "minimum": 0, "maximum": 10 },
                             "online": { "type": "boolean" },
                             "status": { "type": "integer", "minimum": 0, "maximum": 1 },
                             "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                             "enter_count": { "type": "integer", "minimum": 0 },
                             "leave_count": { "type": "integer", "minimum": 0 },
-                            "current_people": { "type": "integer", "minimum": 0 }
+                            "current_people": { "type": "integer", "minimum": 0 },
+                            "count": { "type": "integer", "minimum": 1, "maximum": 50, "default": 1 },
+                            "interval_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 },
+                            "custom_alarm_info": { "type": "object" }
                         }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "start_auto_events".into(),
+                    description: "启动后台定时自动事件模拟（支持场景预设、自定义事件池、单/多通道轮询与间隔控制）。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "scenario": { "type": "string", "enum": ["security", "campus", "traffic", "ai_all", "capture", "custom"], "default": "security" },
+                            "events": { "type": "array", "items": { "type": "string" } },
+                            "interval_ms": { "type": "integer", "minimum": 500, "maximum": 300000, "default": 3000 },
+                            "channel": { "type": "integer", "minimum": 0, "maximum": MAX_CHANNELS, "default": 0 },
+                            "include_image": { "type": "boolean", "default": true },
+                            "max_count": { "type": "integer", "minimum": 0, "default": 0 }
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "stop_auto_events".into(),
+                    description: "停止后台定时自动事件模拟。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {}
+                    }),
+                },
+                ActionDescriptor {
+                    id: "clear_event_history".into(),
+                    description: "清空当前设备的模拟事件历史记录。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {}
                     }),
                 },
                 ActionDescriptor {
@@ -994,6 +1414,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             cfg.channels,
             profile.clone(),
             Arc::clone(&self.platform),
+            Arc::clone(&self.traffic),
         )
         .await?;
 
@@ -1016,11 +1437,13 @@ impl ProtocolDriver for ItcNetTvDriver {
             mac_hash[0], mac_hash[1], mac_hash[2], mac_hash[3], mac_hash[4]
         );
         let mut channel_online = BTreeMap::new();
+        let mut record_status = BTreeMap::new();
         for ch in 1..=u32::from(cfg.channels) {
             channel_online.insert(ch, true);
+            record_status.insert(ch, 1);
         }
 
-        let (event_tx, _) = broadcast::channel(128);
+        let (event_tx, _) = broadcast::channel(256);
         let (logout_tx, _) = broadcast::channel(32);
         let ctx = Arc::new(ItcContext {
             name: spec.name,
@@ -1031,6 +1454,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             rtsp_port: rtsp.port,
             platform: Arc::clone(&self.platform),
             profile,
+            traffic: Arc::clone(&self.traffic),
             sessions: Mutex::new(HashMap::new()),
             nonces: Mutex::new(HashMap::new()),
             channel_online: Mutex::new(channel_online),
@@ -1041,6 +1465,11 @@ impl ProtocolDriver for ItcNetTvDriver {
             alarm_peers: Mutex::new(BTreeMap::new()),
             event_seq: AtomicU64::new(0),
             recent_events: Mutex::new(VecDeque::new()),
+            auto_event_status: Mutex::new(AutoEventStatus::default()),
+            auto_event_worker: Mutex::new(None),
+            replay_sessions: Mutex::new(HashMap::new()),
+            frame_streams: Mutex::new(HashMap::new()),
+            record_status: Mutex::new(record_status),
         });
         let serve_ctx = Arc::clone(&ctx);
         let worker = Worker::spawn(move |stop| serve_http(listener, serve_ctx, stop));
@@ -1063,6 +1492,8 @@ impl DeviceInstance for ItcInstance {
             .iter()
             .cloned()
             .collect();
+        let auto_event = self.ctx.auto_event_status.lock().unwrap().clone();
+        let replay_sessions_count = self.ctx.replay_sessions.lock().unwrap().len();
         let mut connections = if stopped {
             Vec::new()
         } else {
@@ -1091,9 +1522,13 @@ impl DeviceInstance for ItcInstance {
                 "mac_address": self.ctx.mac_address,
                 "username": self.ctx.cfg.username,
                 "channels": self.ctx.cfg.channels,
+                "record_enabled": true,
+                "record_days": RECORD_RETENTION_DAYS,
+                "replay_sessions": if stopped { 0 } else { replay_sessions_count },
                 "active_sessions": if stopped { 0 } else { self.ctx.active_session_count() },
                 "alarm_listeners": if stopped { 0 } else { self.ctx.alarm_listeners.load(Ordering::Relaxed) },
                 "events_sent": self.ctx.event_seq.load(Ordering::Relaxed),
+                "auto_event": auto_event,
                 "recent_events": recent_events,
                 "codec": "H264",
                 "media_file": self.ctx.profile.clip.id,
@@ -1112,8 +1547,35 @@ impl DeviceInstance for ItcInstance {
         match action {
             "trigger_event" => {
                 let input = config::<TriggerEventInput>(&params)?;
-                let record = self.ctx.emit_event(&input)?;
-                Ok(json!(record))
+                let count = input.count.unwrap_or(1).clamp(1, 50);
+                let delay_ms = input.interval_ms.unwrap_or(0).min(5000);
+                let source = if count > 1 { "burst" } else { "manual" };
+                let mut last_record = None;
+                for i in 0..count {
+                    if i > 0 && delay_ms > 0 {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    last_record = Some(self.ctx.emit_event(&input, source)?);
+                }
+                let rec = last_record.unwrap();
+                let mut out = json!(rec);
+                if count > 1 && let Some(m) = out.as_object_mut() {
+                    m.insert("burst_count".into(), json!(count));
+                }
+                Ok(out)
+            }
+            "start_auto_events" => {
+                let input = config::<StartAutoEventsInput>(&params)?;
+                let st = self.ctx.start_auto_events(input)?;
+                Ok(json!(st))
+            }
+            "stop_auto_events" => {
+                let st = self.ctx.stop_auto_events();
+                Ok(json!(st))
+            }
+            "clear_event_history" => {
+                self.ctx.recent_events.lock().unwrap().clear();
+                Ok(json!({ "cleared": true }))
             }
             "toggle_channel_status" => {
                 #[derive(Deserialize)]
@@ -1124,18 +1586,29 @@ impl DeviceInstance for ItcInstance {
                     online: bool,
                 }
                 let input = config::<ToggleInput>(&params)?;
-                let record = self.ctx.emit_event(&TriggerEventInput {
-                    event_type: "channel_status".into(),
-                    channel: input.channel,
-                    rule_name: None,
-                    plate_number: None,
-                    online: Some(input.online),
-                    status: None,
-                    confidence: None,
-                    enter_count: None,
-                    leave_count: None,
-                    current_people: None,
-                })?;
+                let record = self.ctx.emit_event(
+                    &TriggerEventInput {
+                        event_type: "channel_status".into(),
+                        channel: input.channel,
+                        include_image: Some(false),
+                        rule_name: None,
+                        plate_number: None,
+                        face_name: None,
+                        face_lib_name: None,
+                        similarity: None,
+                        object_type: None,
+                        online: Some(input.online),
+                        status: None,
+                        confidence: None,
+                        enter_count: None,
+                        leave_count: None,
+                        current_people: None,
+                        count: None,
+                        interval_ms: None,
+                        custom_alarm_info: None,
+                    },
+                    "manual",
+                )?;
                 Ok(json!(record))
             }
             _ => Err(DriverError::Unsupported(action.into())),
@@ -1143,9 +1616,14 @@ impl DeviceInstance for ItcInstance {
     }
 
     async fn stop(&self) -> Result<(), DriverError> {
+        self.ctx.stop_all_background();
         let r1 = self.worker.stop().await;
         let r2 = self.rtsp.stop().await;
         r1.and(r2)
+    }
+
+    async fn stop_stream(&self, call_id: &str) -> Result<bool, DriverError> {
+        Ok(self.rtsp.stop_stream(call_id))
     }
 
     fn resolved_config_patch(&self) -> Option<Value> {
@@ -1189,7 +1667,129 @@ struct ParsedRequest {
     path: String,
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
-    _body: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl ParsedRequest {
+    fn json_body(&self) -> Option<Value> {
+        if self.body.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&self.body).ok()
+        }
+    }
+
+    fn param_str(&self, body: Option<&Value>, keys: &[&str]) -> Option<String> {
+        for key in keys {
+            if let Some(val) = body
+                .and_then(|b| b.get(*key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_owned());
+            }
+            if let Some(val) = self
+                .query
+                .get(*key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_owned());
+            }
+        }
+        None
+    }
+
+    fn param_i32(&self, body: Option<&Value>, keys: &[&str]) -> Option<i32> {
+        for key in keys {
+            if let Some(val) = body.and_then(|b| b.get(*key)) {
+                if let Some(n) = val.as_i64() {
+                    return i32::try_from(n).ok();
+                }
+                if let Some(s) = val.as_str()
+                    && let Ok(n) = s.trim().parse::<i32>()
+                {
+                    return Some(n);
+                }
+            }
+            if let Some(val) = self.query.get(*key)
+                && let Ok(n) = val.trim().parse::<i32>()
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn param_f64(&self, body: Option<&Value>, keys: &[&str]) -> Option<f64> {
+        for key in keys {
+            if let Some(val) = body.and_then(|b| b.get(*key)) {
+                if let Some(n) = val.as_f64() {
+                    return Some(n);
+                }
+                if let Some(s) = val.as_str()
+                    && let Ok(n) = s.trim().parse::<f64>()
+                {
+                    return Some(n);
+                }
+            }
+            if let Some(val) = self.query.get(*key)
+                && let Ok(n) = val.trim().parse::<f64>()
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn param_bool(&self, body: Option<&Value>, keys: &[&str]) -> Option<bool> {
+        for key in keys {
+            if let Some(val) = body.and_then(|b| b.get(*key)) {
+                if let Some(b) = val.as_bool() {
+                    return Some(b);
+                }
+                if let Some(n) = val.as_i64() {
+                    return Some(n != 0);
+                }
+            }
+            if let Some(val) = self.query.get(*key) {
+                if val.eq_ignore_ascii_case("true") || val == "1" {
+                    return Some(true);
+                }
+                if val.eq_ignore_ascii_case("false") || val == "0" {
+                    return Some(false);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
 async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Option<ParsedRequest>> {
@@ -1232,7 +1832,7 @@ async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Opti
     let mut query = HashMap::new();
     for pair in query_str.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(k.to_owned(), v.to_owned());
+        query.insert(percent_decode(k), percent_decode(v));
     }
 
     let mut headers = HashMap::new();
@@ -1262,7 +1862,7 @@ async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Opti
         path: path.to_owned(),
         query,
         headers,
-        _body: body,
+        body,
     }))
 }
 
@@ -1288,6 +1888,31 @@ async fn handle_connection(
             .get("connection")
             .is_some_and(|v| v.eq_ignore_ascii_case("close"));
 
+        // Direct record download endpoint used by NET_clientDownloadRecordFile
+        if req.path.starts_with("/download/sdk-replay/") || req.path.starts_with("/download/replay/")
+        {
+            let start_s = req.param_i32(None, &["startTime", "StartTime"]).unwrap_or(0);
+            let end_s = req
+                .param_i32(None, &["endTime", "EndTime"])
+                .unwrap_or(start_s + 10);
+            let duration = (end_s - start_s).max(5);
+            let payload = ctx.build_download_payload(duration);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nX-Total-Estimate-Bytes: {}\r\nContent-Disposition: attachment; filename=\"record.mp4\"\r\nConnection: {}\r\n\r\n",
+                payload.len(),
+                payload.len(),
+                if close_after { "close" } else { "keep-alive" }
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&payload).await?;
+            stream.flush().await?;
+            ctx.traffic.record(0, payload.len() as u64);
+            if close_after {
+                return Ok(());
+            }
+            continue;
+        }
+
         if req.path == "/TVAPI/V1.0/Event/AlarmListen" {
             let Some(session_id) = req
                 .query
@@ -1310,6 +1935,24 @@ async fn handle_connection(
                 .await;
         }
 
+        if req.path == "/TVAPI/V1.0/RecordFrameStream/Start" {
+            let (code, reason, payload) = handle_record_frame_stream_start(&ctx, peer_addr, &req).await;
+            write_json(&mut stream, code, reason, &payload, &[], close_after).await?;
+            if close_after {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if req.path == "/TVAPI/V1.0/RecordFrameStream/Stop" {
+            let (code, reason, payload) = handle_record_frame_stream_stop(&ctx, peer_addr, &req);
+            write_json(&mut stream, code, reason, &payload, &[], close_after).await?;
+            if close_after {
+                return Ok(());
+            }
+            continue;
+        }
+
         let (status_code, status_text, extra_headers, payload) =
             dispatch_rpc(&ctx, peer_addr, &req);
         write_json(
@@ -1325,6 +1968,581 @@ async fn handle_connection(
             return Ok(());
         }
     }
+}
+
+// ============================================================================
+// Calendar & Simulated Recording Timeline Helpers
+// ============================================================================
+
+fn local_now_secs() -> i64 {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    unix + TZ_OFFSET_SECS
+}
+
+/// Howard Hinnant's civil_from_days: converts days since 1970-01-01 to (year, month, day).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+fn today_ymd_and_sec() -> (i32, u32, u32, i32) {
+    let now = local_now_secs();
+    let days = now.div_euclid(86400);
+    let sec = now.rem_euclid(86400) as i32;
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, sec)
+}
+
+fn parse_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    let date_part = raw.trim().split([' ', 'T']).next()?;
+    let mut parts = date_part.split('-');
+    let y = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    if (1970..=2100).contains(&y) && (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d)
+    {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn parse_hms_to_sec(raw: &str) -> Option<i32> {
+    let time_part = raw.trim().split([' ', 'T']).nth(1).unwrap_or(raw.trim());
+    let mut parts = time_part.split(':');
+    let h = parts.next()?.parse::<i32>().ok()?;
+    let m = parts.next()?.parse::<i32>().ok()?;
+    let s = parts
+        .next()
+        .and_then(|v| v.get(..2).unwrap_or(v).parse::<i32>().ok())
+        .unwrap_or(0);
+    if (0..=23).contains(&h) && (0..=59).contains(&m) && (0..=59).contains(&s) {
+        Some(h * 3600 + m * 60 + s)
+    } else {
+        None
+    }
+}
+
+fn format_hms_compact(sec: i32) -> String {
+    let s = sec.clamp(0, 86399);
+    format!("{:02}{:02}{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+fn format_hms_colon(sec: i32) -> String {
+    let s = sec.clamp(0, 86399);
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// Generate simulated 1-hour recording segments `(start_sec, end_sec)` for a given date.
+fn generate_day_segments(
+    y: i32,
+    m: u32,
+    d: u32,
+    range_start: Option<i32>,
+    range_end: Option<i32>,
+) -> Vec<(i32, i32)> {
+    let (ty, tm, td, now_sec) = today_ymd_and_sec();
+    let today_days = days_from_civil(ty, tm, td);
+    let target_days = days_from_civil(y, m, d);
+    if target_days > today_days || (today_days - target_days) >= RECORD_RETENTION_DAYS {
+        return Vec::new();
+    }
+    let day_limit = if target_days == today_days {
+        now_sec.clamp(60, 86399)
+    } else {
+        86399
+    };
+    let clip_start = range_start.unwrap_or(0).clamp(0, day_limit);
+    let clip_end = range_end.unwrap_or(day_limit).clamp(clip_start, day_limit);
+    if clip_end <= clip_start {
+        return Vec::new();
+    }
+
+    let mut segments = Vec::new();
+    let mut cur = (clip_start / 3600) * 3600;
+    while cur < clip_end {
+        let seg_start = cur.max(clip_start);
+        let seg_end = (cur + 3600).min(clip_end);
+        if seg_end > seg_start {
+            segments.push((seg_start, seg_end));
+        }
+        cur += 3600;
+    }
+    segments
+}
+
+fn generate_event_segments(segments: &[(i32, i32)]) -> (Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>) {
+    let Some(&(first_s, _)) = segments.first() else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let last_e = segments.last().map(|s| s.1).unwrap_or(first_s);
+    let span = last_e - first_s;
+    if span < 60 {
+        return (vec![(first_s, last_e)], Vec::new(), Vec::new());
+    }
+    let p1 = first_s + span / 5;
+    let p2 = first_s + (span * 3) / 5;
+    let v1 = first_s + span / 3;
+    let o1 = first_s + (span * 4) / 5;
+    let mk = |start: i32, dur: i32| (start, (start + dur).min(last_e));
+    (
+        vec![mk(p1, 90), mk(p2, 120)],
+        vec![mk(v1, 75)],
+        vec![mk(o1, 60)],
+    )
+}
+
+fn generate_recorded_dates_for_month(year: i32, month: u32) -> Vec<String> {
+    let (ty, tm, td, _) = today_ymd_and_sec();
+    let today_days = days_from_civil(ty, tm, td);
+    let mut dates = Vec::new();
+    let max_d = days_in_month(year, month);
+    for day in 1..=max_d {
+        let days = days_from_civil(year, month, day);
+        if days <= today_days && (today_days - days) < RECORD_RETENTION_DAYS {
+            dates.push(format!("{year:04}-{month:02}-{day:02}"));
+        }
+    }
+    dates
+}
+
+fn build_replay_record_list_data(ctx: &ItcContext, req: &ParsedRequest) -> Value {
+    let body = req.json_body();
+    let ch = req
+        .param_i32(body.as_ref(), &["Channel", "channel", "ChnId"])
+        .unwrap_or(1)
+        .clamp(1, i32::from(ctx.cfg.channels.max(1)));
+    let filter_by_event = req
+        .param_bool(body.as_ref(), &["FilterByEventType"])
+        .unwrap_or(false);
+    let event_type = req.param_i32(body.as_ref(), &["EventType"]).unwrap_or(0);
+
+    let (ty, tm, td, _) = today_ymd_and_sec();
+    let date_raw = req
+        .param_str(body.as_ref(), &["Date", "date"])
+        .or_else(|| req.param_str(body.as_ref(), &["StartTime", "startTime"]))
+        .unwrap_or_else(|| format!("{ty:04}-{tm:02}-{td:02}"));
+    let (y, m, d) = parse_ymd(&date_raw).unwrap_or((ty, tm, td));
+    let date_str = format!("{y:04}-{m:02}-{d:02}");
+
+    let start_raw = req.param_str(body.as_ref(), &["StartTime", "startTime"]);
+    let end_raw = req.param_str(body.as_ref(), &["EndTime", "endTime"]);
+    let start_sec = start_raw.as_deref().and_then(parse_hms_to_sec);
+    let end_sec = end_raw.as_deref().and_then(parse_hms_to_sec);
+
+    let segments = generate_day_segments(y, m, d, start_sec, end_sec);
+    let (person_ev, vehicle_ev, other_ev) = generate_event_segments(&segments);
+    let to_json_times = |list: &[(i32, i32)]| -> Vec<Value> {
+        list.iter()
+            .map(|&(s, e)| json!({"StartTime": s, "EndTime": e}))
+            .collect()
+    };
+
+    json!({
+        "Channel": ch,
+        "FilterByEventType": filter_by_event,
+        "EventType": event_type,
+        "Date": date_str,
+        "StartTime": start_raw.unwrap_or_else(|| format!("{date_str} 00:00:00")),
+        "EndTime": end_raw.unwrap_or_else(|| format!("{date_str} 23:59:59")),
+        "VideoCount": segments.len(),
+        "VideoTimes": to_json_times(&segments),
+        "PersonEventCount": person_ev.len(),
+        "PersonEventTimes": to_json_times(&person_ev),
+        "VehicleEventCount": vehicle_ev.len(),
+        "VehicleEventTimes": to_json_times(&vehicle_ev),
+        "OtherEventCount": other_ev.len(),
+        "OtherEventTimes": to_json_times(&other_ev),
+    })
+}
+
+fn build_record_find_results(
+    ctx: &ItcContext,
+    req: &ParsedRequest,
+    body: Option<&Value>,
+) -> (Value, Vec<Value>) {
+    let find_obj = body.and_then(|b| b.get("Find")).or(body);
+    let ch = req
+        .param_i32(find_obj, &["ChnId", "Channel", "channel"])
+        .unwrap_or(1)
+        .clamp(1, i32::from(ctx.cfg.channels.max(1)));
+    let find_type = req.param_i32(find_obj, &["Type", "type"]).unwrap_or(0);
+    let year_str = req.param_str(find_obj, &["Year", "year"]).unwrap_or_default();
+    let month_str = req.param_str(find_obj, &["Month", "month"]).unwrap_or_default();
+    let date_str_in = req.param_str(find_obj, &["Date", "date"]).unwrap_or_default();
+    let start_time_in = req
+        .param_str(find_obj, &["StartTime", "startTime"])
+        .unwrap_or_default();
+    let end_time_in = req
+        .param_str(find_obj, &["EndTime", "endTime"])
+        .unwrap_or_default();
+    let filename_in = req
+        .param_str(find_obj, &["Filename", "FileName", "filename"])
+        .unwrap_or_default();
+
+    let find_echo = json!({
+        "ChnId": ch,
+        "Type": find_type,
+        "Year": year_str,
+        "Month": month_str,
+        "Date": date_str_in,
+        "StartTime": start_time_in,
+        "EndTime": end_time_in,
+        "Filename": filename_in,
+    });
+
+    let (ty, tm, td, _) = today_ymd_and_sec();
+
+    // Date-calendar query mode: when Year+Month provided without specific Date/StartTime, or Type == 1
+    if date_str_in.is_empty()
+        && start_time_in.is_empty()
+        && (!year_str.is_empty() || !month_str.is_empty() || find_type == 1)
+    {
+        let qy = year_str.parse::<i32>().unwrap_or(ty);
+        let qm = month_str.parse::<u32>().unwrap_or(tm).clamp(1, 12);
+        let dates = generate_recorded_dates_for_month(qy, qm);
+        let item = json!({
+            "ChnId": ch,
+            "DateCount": dates.len(),
+            "Dates": dates,
+            "Filename": "",
+            "VideoTimeCount": 0,
+            "VideoTimes": [],
+        });
+        return (find_echo, vec![item]);
+    }
+
+    // Determine target date(s)
+    let (y, m, d) = parse_ymd(&date_str_in)
+        .or_else(|| parse_ymd(&start_time_in))
+        .unwrap_or((ty, tm, td));
+    let date_fmt = format!("{y:04}-{m:02}-{d:02}");
+    let date_compact = format!("{y:04}{m:02}{d:02}");
+    let start_sec = parse_hms_to_sec(&start_time_in);
+    let end_sec = parse_hms_to_sec(&end_time_in);
+    let segments = generate_day_segments(y, m, d, start_sec, end_sec);
+
+    let mut results = Vec::with_capacity(segments.len());
+    for (s, e) in segments {
+        let fname = format!(
+            "CH{:02}_{}_{}_{}.mp4",
+            ch,
+            date_compact,
+            format_hms_compact(s),
+            format_hms_compact(e)
+        );
+        if !filename_in.is_empty() && !fname.contains(&filename_in) {
+            continue;
+        }
+        results.push(json!({
+            "ChnId": ch,
+            "DateCount": 1,
+            "Dates": [date_fmt],
+            "Filename": fname,
+            "VideoTimeCount": 1,
+            "VideoTimes": [{"StartTime": s, "EndTime": e}],
+        }));
+    }
+    (find_echo, results)
+}
+
+fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
+    let body = req.json_body();
+    let ch = req
+        .param_i32(body.as_ref(), &["Channel", "channel", "ChnId"])
+        .unwrap_or(1)
+        .clamp(1, i32::from(ctx.cfg.channels.max(1))) as u32;
+    let ctrl_type = req
+        .param_i32(body.as_ref(), &["CtrlType", "ctrlType"])
+        .unwrap_or(1);
+    let speed = req.param_f64(body.as_ref(), &["Speed", "speed"]).unwrap_or(1.0);
+    let seek_time = req
+        .param_i32(body.as_ref(), &["SeekTime", "seekTime"])
+        .unwrap_or(0);
+    let replay_type = req
+        .param_i32(body.as_ref(), &["ReplayType", "replayType"])
+        .unwrap_or(0);
+    let req_sid = req
+        .param_str(body.as_ref(), &["SessionId", "sessionId"])
+        .unwrap_or_default();
+    let start_time = req
+        .param_str(body.as_ref(), &["StartTime", "startTime"])
+        .unwrap_or_default();
+    let end_time = req
+        .param_str(body.as_ref(), &["EndTime", "endTime"])
+        .unwrap_or_default();
+    let user_ip = req
+        .param_str(body.as_ref(), &["UserIp", "userIp"])
+        .unwrap_or_default();
+
+    let mut sessions = ctx.replay_sessions.lock().unwrap();
+    let (sid, url, eff_speed, eff_seek, eff_start, eff_end) = match ctrl_type {
+        1 => {
+            // START
+            let sid = if req_sid.is_empty() {
+                format!("replay-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF)
+            } else {
+                req_sid
+            };
+            let url = ctx.channel_replay_url(ch as u16, Some(&sid));
+            sessions.insert(
+                sid.clone(),
+                ReplaySession {
+                    session_id: sid.clone(),
+                    channel: ch,
+                    start_time: start_time.clone(),
+                    end_time: end_time.clone(),
+                    url: url.clone(),
+                    speed: if speed > 0.0 { speed } else { 1.0 },
+                    paused: false,
+                    seek_time,
+                },
+            );
+            (sid, url, if speed > 0.0 { speed } else { 1.0 }, seek_time, start_time, end_time)
+        }
+        2 => {
+            // STOP
+            let removed = sessions.remove(&req_sid);
+            let url = removed
+                .as_ref()
+                .map(|s| s.url.clone())
+                .unwrap_or_else(|| ctx.channel_replay_url(ch as u16, None));
+            (req_sid, url, 1.0, 0, start_time, end_time)
+        }
+        _ => {
+            if let Some(sess) = sessions.get_mut(&req_sid) {
+                match ctrl_type {
+                    3 => sess.speed = speed.clamp(0.25, 16.0),
+                    4 => sess.paused = true,
+                    5 => sess.seek_time = seek_time,
+                    6 => sess.paused = false,
+                    _ => {}
+                }
+                (
+                    sess.session_id.clone(),
+                    sess.url.clone(),
+                    sess.speed,
+                    sess.seek_time,
+                    sess.start_time.clone(),
+                    sess.end_time.clone(),
+                )
+            } else {
+                let url = ctx.channel_replay_url(ch as u16, (!req_sid.is_empty()).then_some(req_sid.as_str()));
+                (req_sid, url, speed, seek_time, start_time, end_time)
+            }
+        }
+    };
+
+    json!({
+        "Channel": ch,
+        "CtrlType": ctrl_type,
+        "Speed": eff_speed,
+        "SeekTime": eff_seek,
+        "ReplayType": replay_type,
+        "SessionId": sid,
+        "StartTime": eff_start,
+        "EndTime": eff_end,
+        "Url": url,
+        "UserIp": user_ip,
+    })
+}
+
+async fn handle_record_frame_stream_start(
+    ctx: &Arc<ItcContext>,
+    peer_addr: SocketAddr,
+    req: &ParsedRequest,
+) -> (u16, &'static str, Value) {
+    let Some(session_id) = req
+        .query
+        .get("session_id")
+        .filter(|sid| ctx.touch_session(sid, peer_addr))
+    else {
+        return (
+            401,
+            "Unauthorized",
+            json!({"Code": 401, "Message": "Invalid or expired session"}),
+        );
+    };
+    let _ = session_id;
+    let body = req.json_body();
+    let ch = req
+        .param_i32(body.as_ref(), &["channel", "Channel", "uChannel"])
+        .unwrap_or(1)
+        .clamp(1, i32::from(ctx.cfg.channels.max(1)));
+    let listener = match bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(l) => l,
+        Err(err) => {
+            return (
+                500,
+                "Internal Server Error",
+                json!({"Code": 500, "Message": err.to_string()}),
+            );
+        }
+    };
+    let tcp_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let stream_id = format!("rfs-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);
+    let profile = ctx.profile.clone();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let sid_clone = stream_id.clone();
+    let ctx_cleanup = Arc::clone(ctx);
+
+    let task = tokio::spawn(async move {
+        let accepted = tokio::select! {
+            _ = &mut stop_rx => return,
+            res = timeout(Duration::from_secs(15), listener.accept()) => match res {
+                Ok(Ok((sock, _))) => sock,
+                _ => {
+                    ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
+                    return;
+                }
+            }
+        };
+        let mut sock = accepted;
+        let _ = sock.set_nodelay(true);
+        let ssrc: u32 = rand::random();
+        let fps = profile.fps.max(1);
+        let max_frames = (fps as usize * 5).clamp(20, 150);
+        let mut ticker = interval(profile.frame_period());
+        let mut ts: u32 = 0;
+
+        for idx in 0..max_frames {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    let (nalus, is_key) = profile.frame_nalus(idx);
+                    let mut payload = Vec::new();
+                    for nalu in nalus {
+                        payload.extend_from_slice(&[0, 0, 0, 1]);
+                        payload.extend_from_slice(&nalu);
+                    }
+                    let mut flags: u32 = 0x0000_0001; // MARKER
+                    if is_key {
+                        flags |= 0x0000_0002; // KEY_FRAME
+                    }
+                    let header = build_record_frame_header(96, idx as u16, ts, ssrc, payload.len() as u32, flags);
+                    if sock.write_all(&header).await.is_err() || sock.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    ctx_cleanup
+                        .traffic
+                        .record(1, (header.len() + payload.len()) as u64);
+                    ts = ts.wrapping_add(profile.rtp_ticks_per_frame());
+                }
+            }
+        }
+        // Send stream END packet (payloadType=127, flag=STREAM_END 0x4)
+        let end_hdr = build_record_frame_header(127, max_frames as u16, ts, ssrc, 0, 0x0000_0004);
+        let _ = sock.write_all(&end_hdr).await;
+        let _ = sock.flush().await;
+        ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
+    });
+
+    ctx.frame_streams.lock().unwrap().insert(
+        stream_id.clone(),
+        RecordFrameStreamHandle {
+            stop: Some(stop_tx),
+            task,
+        },
+    );
+
+    (
+        200,
+        "OK",
+        json!({
+            "Code": 0,
+            "Message": "OK",
+            "Data": {
+                "streamId": stream_id,
+                "channel": ch,
+                "tcpPort": tcp_port,
+                "mediaType": 1,
+                "codecType": 1,
+                "width": 1920,
+                "height": 1080,
+            }
+        }),
+    )
+}
+
+fn handle_record_frame_stream_stop(
+    ctx: &ItcContext,
+    peer_addr: SocketAddr,
+    req: &ParsedRequest,
+) -> (u16, &'static str, Value) {
+    let Some(_) = req
+        .query
+        .get("session_id")
+        .filter(|sid| ctx.touch_session(sid, peer_addr))
+    else {
+        return (
+            401,
+            "Unauthorized",
+            json!({"Code": 401, "Message": "Invalid or expired session"}),
+        );
+    };
+    let body = req.json_body();
+    if let Some(sid) = req.param_str(body.as_ref(), &["streamId", "StreamId"])
+        && let Some(mut handle) = ctx.frame_streams.lock().unwrap().remove(&sid)
+    {
+        handle.stop_now();
+    }
+    (200, "OK", json!({"Code": 0, "Message": "OK", "Data": {}}))
+}
+
+fn build_record_frame_header(
+    payload_type: u8,
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    payload_len: u32,
+    flags: u32,
+) -> [u8; 20] {
+    // Matches C struct NET_RecordFrameRtpHeader_S (little-endian on x86_64 MSVC/Linux)
+    let mut hdr = [0u8; 20];
+    hdr[0] = 2; // byVersion
+    hdr[1] = payload_type;
+    hdr[2..4].copy_from_slice(&seq.to_le_bytes());
+    hdr[4..8].copy_from_slice(&timestamp.to_le_bytes());
+    hdr[8..12].copy_from_slice(&ssrc.to_le_bytes());
+    hdr[12..16].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[16..20].copy_from_slice(&flags.to_le_bytes());
+    hdr
 }
 
 fn dispatch_rpc(
@@ -1421,8 +2639,10 @@ fn dispatch_rpc(
             let channel: i32 = req
                 .query
                 .get("channel")
+                .or_else(|| req.query.get("ChnId"))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(-1);
+            let ch_clamped = channel.max(1).min(i32::from(ctx.cfg.channels.max(1))) as u32;
             let data = match command {
                 100 => json!({
                     "DevType": ctx.cfg.device_type_code(),
@@ -1441,7 +2661,7 @@ fn dispatch_rpc(
                     "MacAddress": ctx.mac_address,
                 }),
                 122 => {
-                    let ch = u16::try_from(channel.max(1)).unwrap_or(1);
+                    let ch = u16::try_from(ch_clamped).unwrap_or(1);
                     let url = ctx.channel_stream_url(ch);
                     json!({
                         "Channel": ch,
@@ -1449,6 +2669,24 @@ fn dispatch_rpc(
                         "PreviewSubUrl": url,
                     })
                 }
+                123 => {
+                    let ch = u16::try_from(ch_clamped).unwrap_or(1);
+                    let url = ctx.channel_replay_url(ch, None);
+                    let start_time = req
+                        .param_str(None, &["StartTime", "startTime"])
+                        .unwrap_or_default();
+                    let end_time = req
+                        .param_str(None, &["EndTime", "endTime"])
+                        .unwrap_or_default();
+                    json!({
+                        "Channel": ch,
+                        "StartTime": start_time,
+                        "EndTime": end_time,
+                        "Url": url,
+                        "PreviewMainUrl": url,
+                    })
+                }
+                124 => build_replay_record_list_data(ctx, req),
                 300 | 301 => {
                     let channels: Vec<Value> =
                         if channel >= 1 && channel <= i32::from(ctx.cfg.channels) {
@@ -1465,6 +2703,140 @@ fn dispatch_rpc(
                         "Page": 1,
                     })
                 }
+                474 => {
+                    let st = *ctx
+                        .record_status
+                        .lock()
+                        .unwrap()
+                        .get(&ch_clamped)
+                        .unwrap_or(&1);
+                    json!({
+                        "Channel": if channel == 0 { 0 } else { ch_clamped },
+                        "Status": st,
+                    })
+                }
+                475 => {
+                    let day_schedules: Vec<Value> = (1..=7)
+                        .map(|day| {
+                            json!({
+                                "DayOfWeek": day,
+                                "RecordTimeCount": 1,
+                                "RecordTimes": [{
+                                    "StartTime": "00:00:00",
+                                    "EndTime": "23:59:59",
+                                    "RecordType": 1,
+                                }],
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "Channel": if channel == 0 { 0 } else { ch_clamped },
+                        "IsEnable": 1,
+                        "DayScheduleCount": 7,
+                        "DaySchedules": day_schedules,
+                    })
+                }
+                477 => json!({
+                    "Channel": if channel == 0 { 0 } else { ch_clamped },
+                    "LoopWrite": 1,
+                    "PreTime": 5,
+                    "DelayTime": 10,
+                    "StreamType": 0,
+                    "RecordAudio": 1,
+                    "EnRedundancy": 0,
+                    "SaveDays": RECORD_RETENTION_DAYS,
+                    "ExtValid": 1,
+                }),
+                479 => {
+                    let (find_echo, mut results) = build_record_find_results(ctx, req, None);
+                    results.truncate(48);
+                    json!({
+                        "Find": find_echo,
+                        "ResultCount": results.len(),
+                        "Infos": results,
+                    })
+                }
+                523 => json!({
+                    "Status": 1,
+                    "RecordMode": 1,
+                    "Name": ctx.name,
+                    "FileName": format!("{}-live.mp4", ctx.name),
+                    "RecordTime": 3600,
+                }),
+                526 => {
+                    let cur_page = req
+                        .param_i32(None, &["CurPage", "curPage"])
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let page_size = req
+                        .param_i32(None, &["PageSize", "pageSize"])
+                        .unwrap_or(20)
+                        .clamp(1, 256) as usize;
+                    let (ty, tm, td, _) = today_ymd_and_sec();
+                    let segments = generate_day_segments(ty, tm, td, None, None);
+                    let total = segments.len();
+                    let start_idx = (cur_page - 1).saturating_mul(page_size).min(total);
+                    let end_idx = (start_idx + page_size).min(total);
+                    let items: Vec<Value> = segments[start_idx..end_idx]
+                        .iter()
+                        .map(|&(s, e)| {
+                            json!({
+                                "FileName": format!("CH{:02}_{:04}{:02}{:02}_{}_{}.mp4", ch_clamped, ty, tm, td, format_hms_compact(s), format_hms_compact(e)),
+                                "GroupId": 1,
+                                "GroupName": "Default",
+                                "StartTime": format!("{ty:04}-{tm:02}-{td:02} {}", format_hms_colon(s)),
+                                "DurationTime": format_hms_colon(e - s),
+                                "FileSize": ((e - s) as u64) * 128 * 1024,
+                                "FileFormat": 1,
+                                "Damaged": 0,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "CurPage": cur_page,
+                        "PageSize": page_size,
+                        "CurPageSize": items.len(),
+                        "Total": total,
+                        "FileCount": items.len(),
+                        "FileItems": items,
+                    })
+                }
+                581 | 582 => json!({
+                    "Channel": ch_clamped,
+                    "LockStatus": if command == 581 { 1 } else { 0 },
+                }),
+                _ => json!({}),
+            };
+            (
+                200,
+                "OK",
+                vec![],
+                json!({"Code": 0, "Message": "OK", "Data": data}),
+            )
+        }
+        "/TVAPI/V1.0/Device/SetDevConfig" => {
+            let command: i32 = req
+                .query
+                .get("command")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let body = req.json_body();
+            let data = match command {
+                125 => handle_replay_control(ctx, req),
+                473 | 522 => {
+                    let ch = req
+                        .param_i32(body.as_ref(), &["Channel", "ChnId", "channel"])
+                        .unwrap_or(1)
+                        .clamp(1, i32::from(ctx.cfg.channels.max(1))) as u32;
+                    let st = req
+                        .param_i32(body.as_ref(), &["RecordStatus", "Status"])
+                        .unwrap_or(1);
+                    ctx.record_status.lock().unwrap().insert(ch, st);
+                    json!({"Channel": ch, "RecordStatus": st, "Status": st})
+                }
+                581 | 582 => json!({
+                    "LockStatus": if command == 581 { 1 } else { 0 }
+                }),
                 _ => json!({}),
             };
             (
@@ -1475,26 +2847,94 @@ fn dispatch_rpc(
             )
         }
         "/TVAPI/V1.0/Replay/GetUrl" => {
-            let ch: u16 = req
-                .query
-                .get("channel")
-                .or_else(|| req.query.get("ChnId"))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
-            let url = ctx.channel_stream_url(ch.max(1));
+            let body = req.json_body();
+            let ch = req
+                .param_i32(body.as_ref(), &["Channel", "channel", "ChnId"])
+                .unwrap_or(1)
+                .clamp(1, i32::from(ctx.cfg.channels.max(1))) as u16;
+            let start_time = req
+                .param_str(body.as_ref(), &["StartTime", "startTime"])
+                .unwrap_or_default();
+            let end_time = req
+                .param_str(body.as_ref(), &["EndTime", "endTime"])
+                .unwrap_or_default();
+            let url = ctx.channel_replay_url(ch, None);
             (
                 200,
                 "OK",
                 vec![],
-                json!({"Code": 0, "Message": "OK", "Data": {"Url": url, "PreviewMainUrl": url}}),
+                json!({
+                    "Code": 0,
+                    "Message": "OK",
+                    "Data": {
+                        "Channel": ch,
+                        "StartTime": start_time,
+                        "EndTime": end_time,
+                        "Url": url,
+                        "PreviewMainUrl": url,
+                    }
+                }),
             )
         }
-        "/TVAPI/V1.0/Device/SetDevConfig"
-        | "/TVAPI/V1.0/Device/Capability"
-        | "/TVAPI/V1.0/DeviceControl"
-        | "/TVAPI/V1.0/Replay/Control"
-        | "/TVAPI/V1.0/Replay/GetRecordList"
-        | "/TVAPI/V1.0/Record/QueryFiles" => (
+        "/TVAPI/V1.0/Replay/GetRecordList" => {
+            let data = build_replay_record_list_data(ctx, req);
+            (
+                200,
+                "OK",
+                vec![],
+                json!({"Code": 0, "Message": "OK", "Data": data}),
+            )
+        }
+        "/TVAPI/V1.0/Replay/Control" => {
+            let data = handle_replay_control(ctx, req);
+            (
+                200,
+                "OK",
+                vec![],
+                json!({"Code": 0, "Message": "OK", "Data": data}),
+            )
+        }
+        "/TVAPI/V1.0/Record/QueryFiles" => {
+            let body = req.json_body();
+            let page_obj = body.as_ref().and_then(|b| b.get("Page"));
+            let cur_page = req
+                .param_i32(page_obj, &["CurPage", "curPage"])
+                .unwrap_or(1)
+                .max(1) as usize;
+            let page_size = req
+                .param_i32(page_obj, &["PageSize", "pageSize"])
+                .unwrap_or(48)
+                .clamp(1, 100) as usize;
+            let (find_echo, all_results) = build_record_find_results(ctx, req, body.as_ref());
+            let data_total = all_results.len();
+            let page_total = data_total.div_ceil(page_size).max(1);
+            let start = (cur_page - 1).saturating_mul(page_size).min(data_total);
+            let end = (start + page_size).min(data_total);
+            let page_items = all_results[start..end].to_vec();
+            let has_more = end < data_total;
+            (
+                200,
+                "OK",
+                vec![],
+                json!({
+                    "Code": 0,
+                    "Message": "OK",
+                    "Data": {
+                        "Find": find_echo,
+                        "Page": {
+                            "CurPage": cur_page,
+                            "PageSize": page_size,
+                            "DataTotal": data_total,
+                            "PageTotal": page_total,
+                            "HasMore": has_more,
+                        },
+                        "ResultCount": page_items.len(),
+                        "Infos": page_items,
+                    }
+                }),
+            )
+        }
+        "/TVAPI/V1.0/Device/Capability" | "/TVAPI/V1.0/DeviceControl" => (
             200,
             "OK",
             vec![],
@@ -1680,36 +3120,22 @@ mod tests {
     use sim_sdk::DeviceSpec;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    #[tokio::test]
-    async fn itc_nettv_digest_login_and_realtime_alarm_push() {
-        let driver = ItcNetTvDriver {
-            media: Arc::new(MediaLibrary::in_memory()),
-            platform: Arc::new(RwLock::new(PlatformSettings::default())),
-        };
-        let inst = driver
-            .start(DeviceSpec {
-                id: "itc-test-1".into(),
-                name: "SimITC".into(),
-                driver: "itc_nettv".into(),
-                config: json!({
-                    "port": 0,
-                    "rtsp_port": 0,
-                    "device_type": "nvr",
-                    "username": "admin",
-                    "password": "secret",
-                    "channels": 4,
-                    "model": "ITC-NVR-SIM"
-                }),
-            })
-            .await
-            .unwrap();
+    async fn http_json_call(port: u16, method: &str, path: &str, body: Option<&Value>) -> Value {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let payload = body
+            .map(|b| serde_json::to_string(b).unwrap())
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).await.unwrap();
+        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
 
-        let snap = inst.snapshot().await;
-        let port = snap.details["sdk_port"].as_u64().unwrap() as u16;
-        assert_eq!(snap.status, "running");
-        assert_eq!(snap.details["device_type"], "NVR");
-
-        // 1. Unauthenticated login yields 401 Digest challenge
+    async fn digest_login(port: u16, username: &str, password: &str) -> String {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         sock.write_all(
             b"POST /TVAPI/V1.0/Basic/Login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
@@ -1739,17 +3165,16 @@ mod tests {
         let mut discard = vec![0u8; content_len];
         reader.read_exact(&mut discard).await.unwrap();
 
-        // 2. Digest-authenticated login succeeds and returns SessionId
         let params = parse_digest_params(auth_hdr.strip_prefix("Digest ").unwrap());
         let nonce = &params["nonce"];
         let uri = "/TVAPI/V1.0/Basic/Login";
-        let ha1 = md5_hex("admin:ItcNetTV:secret");
+        let ha1 = md5_hex(&format!("{username}:ItcNetTV:{password}"));
         let ha2 = md5_hex(&format!("POST:{uri}"));
         let cnonce = "abc123";
         let nc = "00000001";
         let resp_hash = md5_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"));
         let auth_val = format!(
-            "Digest username=\"admin\", realm=\"ItcNetTV\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm=MD5, qop=auth, nc={nc}, cnonce=\"{cnonce}\", response=\"{resp_hash}\""
+            "Digest username=\"{username}\", realm=\"ItcNetTV\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm=MD5, qop=auth, nc={nc}, cnonce=\"{cnonce}\", response=\"{resp_hash}\""
         );
         let req2 = format!(
             "POST {uri} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1760,15 +3185,48 @@ mod tests {
         sock2.read_to_string(&mut raw).await.unwrap();
         let body_json: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body_json["Code"], 0);
-        let session_id = body_json["Data"]["SessionId"].as_str().unwrap().to_owned();
+        body_json["Data"]["SessionId"].as_str().unwrap().to_owned()
+    }
 
-        // 3. Connect AlarmListen and verify manually triggered event is delivered immediately
+    #[tokio::test]
+    async fn itc_nettv_digest_login_and_realtime_alarm_push() {
+        let driver = ItcNetTvDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let inst = driver
+            .start(DeviceSpec {
+                id: "itc-test-1".into(),
+                name: "SimITC".into(),
+                driver: "itc_nettv".into(),
+                config: json!({
+                    "port": 0,
+                    "rtsp_port": 0,
+                    "device_type": "nvr",
+                    "username": "admin",
+                    "password": "secret",
+                    "channels": 4,
+                    "model": "ITC-NVR-SIM"
+                }),
+            })
+            .await
+            .unwrap();
+
+        let snap = inst.snapshot().await;
+        let port = snap.details["sdk_port"].as_u64().unwrap() as u16;
+        assert_eq!(snap.status, "running");
+        assert_eq!(snap.details["device_type"], "NVR");
+
+        let session_id = digest_login(port, "admin", "secret").await;
+
+        // Connect AlarmListen and verify manually triggered event + JPEG snapshot is delivered
         let mut alarm_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let listen_req = format!(
             "GET /TVAPI/V1.0/Event/AlarmListen?session_id={session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         );
         alarm_sock.write_all(listen_req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         let n = timeout(Duration::from_secs(2), alarm_sock.read(&mut buf))
             .await
             .unwrap()
@@ -1776,30 +3234,93 @@ mod tests {
         let initial = String::from_utf8_lossy(&buf[..n]);
         assert!(initial.contains("multipart/mixed; boundary=boundary"));
 
-        // Wait briefly for heartbeat chunk if separate, then trigger smoke_fire event
         let res = inst
             .action(
                 "trigger_event",
-                json!({ "event_type": "smoke_fire", "channel": 2 }),
+                json!({ "event_type": "smoke_fire", "channel": 2, "include_image": true }),
             )
             .await
             .unwrap();
         assert_eq!(res["command_hex"], "0x3026");
         assert_eq!(res["delivered_listeners"], 1);
+        assert_eq!(res["has_image"], true);
 
         let mut received = String::new();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let n = timeout(Duration::from_secs(2), alarm_sock.read(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
             received.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if received.contains("SmokeFire") {
+            if received.contains("PanoramaImgBase64") && received.contains("SmokeFire") {
                 break;
             }
         }
-        assert!(received.contains("\"Command\":12326") || received.contains("SmokeFire"));
+        assert!(received.contains("SmokeFire"));
+        assert!(received.contains("PanoramaImgBase64"));
         assert!(received.contains("\"Channel\":2"));
+
+        // Verify Replay/GetRecordList, Record/QueryFiles, Replay/Control, and Download
+        let rec_list = http_json_call(
+            port,
+            "POST",
+            &format!("/TVAPI/V1.0/Replay/GetRecordList?session_id={session_id}"),
+            Some(&json!({ "Channel": 2 })),
+        )
+        .await;
+        assert_eq!(rec_list["Code"], 0);
+        assert!(rec_list["Data"]["VideoCount"].as_u64().unwrap() >= 1);
+
+        let query_res = http_json_call(
+            port,
+            "POST",
+            &format!("/TVAPI/V1.0/Record/QueryFiles?session_id={session_id}"),
+            Some(&json!({ "Find": { "ChnId": 2 }, "Page": { "CurPage": 1, "PageSize": 10 } })),
+        )
+        .await;
+        assert_eq!(query_res["Code"], 0);
+        assert!(query_res["Data"]["ResultCount"].as_u64().unwrap() >= 1);
+        assert!(query_res["Data"]["Page"]["DataTotal"].as_u64().unwrap() >= 1);
+
+        let ctrl_res = http_json_call(
+            port,
+            "POST",
+            &format!("/TVAPI/V1.0/Replay/Control?session_id={session_id}"),
+            Some(&json!({ "Channel": 2, "CtrlType": 1 })),
+        )
+        .await;
+        assert_eq!(ctrl_res["Code"], 0);
+        let replay_url = ctrl_res["Data"]["Url"].as_str().unwrap();
+        assert!(replay_url.contains("/replay/ch2"));
+        assert!(!ctrl_res["Data"]["SessionId"].as_str().unwrap().is_empty());
+
+        // Verify download endpoint returns real video bytes
+        let mut dl_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        dl_sock
+            .write_all(b"GET /download/sdk-replay/2026-12-17?id=2&startTime=0&endTime=10&taskId=t1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dl_raw = Vec::new();
+        dl_sock.read_to_end(&mut dl_raw).await.unwrap();
+        let split_pos = dl_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let dl_head = String::from_utf8_lossy(&dl_raw[..split_pos]);
+        assert!(dl_head.contains("200 OK"));
+        assert!(dl_head.contains("X-Total-Estimate-Bytes"));
+        assert!(dl_raw.len() - split_pos - 4 > 1000);
+
+        // Verify auto-event simulator starts and stops cleanly
+        let auto_st = inst
+            .action(
+                "start_auto_events",
+                json!({ "scenario": "campus", "interval_ms": 500, "max_count": 2 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_st["enabled"], true);
+        sleep(Duration::from_millis(650)).await;
+        let stop_st = inst.action("stop_auto_events", json!({})).await.unwrap();
+        assert_eq!(stop_st["enabled"], false);
+        assert!(stop_st["sent_count"].as_u64().unwrap() >= 1);
 
         inst.stop().await.unwrap();
     }

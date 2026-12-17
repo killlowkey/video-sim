@@ -204,6 +204,7 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
         operator(&platform.local_addr().unwrap().to_string()).unwrap(),
         StreamProfile::new(builtin_clip(), None, None),
         Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
     )
     .await
     .unwrap();

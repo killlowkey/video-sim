@@ -129,7 +129,7 @@ export function DeviceModal({
 
   return (
     <Modal title="新建设备" onClose={onClose} busy={busy} size="lg">
-      <form onSubmit={handleSubmit} noValidate>
+      <form className="modal-form" onSubmit={handleSubmit} noValidate>
         <div className="modal-body">
           <div className="field">
             <label>协议</label>

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -265,12 +266,67 @@ impl PlatformSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub fn default_mcp_auth_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_mcp_auth_enabled")]
+    pub auth_enabled: bool,
     #[serde(default)]
     pub token: String,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auth_enabled: true,
+            token: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrafficStats {
+    #[serde(default)]
+    pub total_bytes_sent: u64,
+    #[serde(default)]
+    pub total_frames_sent: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct TrafficMeter {
+    bytes_sent: AtomicU64,
+    frames_sent: AtomicU64,
+}
+
+impl TrafficMeter {
+    pub fn new(initial: TrafficStats) -> Self {
+        Self {
+            bytes_sent: AtomicU64::new(initial.total_bytes_sent),
+            frames_sent: AtomicU64::new(initial.total_frames_sent),
+        }
+    }
+
+    pub fn record(&self, frames: u64, bytes: u64) {
+        if frames > 0 {
+            self.frames_sent.fetch_add(frames, Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn snapshot(&self) -> TrafficStats {
+        TrafficStats {
+            total_bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            total_frames_sent: self.frames_sent.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
