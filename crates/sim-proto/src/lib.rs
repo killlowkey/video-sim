@@ -1,35 +1,45 @@
-//! Initial video simulator drivers. Neither exposes a runtime media URL input.
-//!
-//! `rtsp`: binds `127.0.0.1`, with optional device config `port` (default `0`
-//! for an ephemeral port). Read the `/live` URL from snapshot `details.url`.
-//! It serves the embedded H.264 sample over RTSP/1.0 interleaved TCP only.
-//!
-//! `gb28181`: configure a 20-digit `device_id`, also used as the sole channel ID.
-//! Set `VIDEOSIM_GB_UPSTREAM` to the approved SIP peer's literal IPv4:port and
-//! `VIDEOSIM_GB_PLATFORM_ID` to its 20-digit ID. `VIDEOSIM_GB_DOMAIN` defaults to
-//! the first ten digits of the platform ID; `VIDEOSIM_GB_PASSWORD` is needed for
-//! Digest authentication. SIP uses IPv4 UDP; RTP/PS uses only the configured
-//! upstream IP and a negotiated UDP port >= 1024. An ACK starts a live session;
-//! BYE or a 15-minute session cap ends it. Registration is asynchronous.
-//!
-//! This subset excludes recorded GB playback, audio, ONVIF, and other transports.
+//! Protocol simulator drivers: RTSP, GB/T 28181, and ONVIF Profile S.
 
 mod gb28181;
+mod onvif;
 mod rtsp;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use sim_sdk::{DriverError, ProtocolDriver};
+use sim_media::MediaLibrary;
+use sim_sdk::{DriverError, GbSettings, ProtocolDriver};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-/// Built-in driver implementations. Registration of a driver does not start it.
+pub use gb28181::{gb_settings_from_env, validate_gb_settings};
+
+/// Built-in driver implementations with default in-memory context (used in unit tests).
 pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {
-    vec![Arc::new(rtsp::RtspDriver), Arc::new(gb28181::GbDriver)]
+    drivers_with_context(
+        Arc::new(RwLock::new(gb_settings_from_env())),
+        Arc::new(MediaLibrary::in_memory()),
+    )
+}
+
+/// Built-in driver implementations wired to live global settings and the disk-backed media library.
+pub fn drivers_with_context(
+    gb_settings: Arc<RwLock<GbSettings>>,
+    media: Arc<MediaLibrary>,
+) -> Vec<Arc<dyn ProtocolDriver>> {
+    vec![
+        Arc::new(rtsp::RtspDriver {
+            media: Arc::clone(&media),
+        }),
+        Arc::new(gb28181::GbDriver {
+            settings: gb_settings,
+            media: Arc::clone(&media),
+        }),
+        Arc::new(onvif::OnvifDriver { media }),
+    ]
 }
 
 fn config<T: DeserializeOwned>(value: &serde_json::Value) -> Result<T, DriverError> {
@@ -105,28 +115,43 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bundled_drivers_refuse_per_device_destinations() {
+    fn bundled_drivers_register_and_validate_configs() {
         let drivers = drivers();
         assert_eq!(
             drivers
                 .iter()
                 .map(|d| d.descriptor().id)
                 .collect::<Vec<_>>(),
-            ["rtsp", "gb28181"]
+            ["rtsp", "gb28181", "onvif"]
         );
-        assert!(drivers[0].validate(&json!({"port": 0})).is_ok());
         assert!(
-            drivers[1]
-                .validate(&json!({"device_id": "34020000001320000002"}))
+            drivers[0]
+                .validate(&json!({"port": 0, "fps": 15, "bitrate_kbps": 512}))
                 .is_ok()
         );
-        for field in ["bind", "url", "upstream", "destination"] {
-            assert!(drivers[0].validate(&json!({field: "127.0.0.1"})).is_err());
-            assert!(
-                drivers[1]
-                    .validate(&json!({"device_id": "34020000001320000002", field: "127.0.0.1"}))
-                    .is_err()
-            );
-        }
+        assert!(
+            drivers[1]
+                .validate(&json!({
+                    "device_id": "34020000001320000002",
+                    "channels": 4,
+                    "transport": "tcp",
+                    "upstream": "127.0.0.1:5060",
+                    "platform_id": "34020000002000000001"
+                }))
+                .is_ok()
+        );
+        assert!(
+            drivers[2]
+                .validate(&json!({
+                    "port": 0,
+                    "username": "admin",
+                    "password": "secret",
+                    "channels": 2
+                }))
+                .is_ok()
+        );
+        assert!(drivers[0].validate(&json!({"unknown_field": 1})).is_err());
+        assert!(drivers[1].validate(&json!({"device_id": "123"})).is_err());
+        assert!(drivers[2].validate(&json!({"channels": 99})).is_err());
     }
 }

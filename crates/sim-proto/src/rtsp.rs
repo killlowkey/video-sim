@@ -1,16 +1,15 @@
-//! Loopback-only RTSP/1.0 server for the embedded H.264 stream. No forwarding,
-//! URLs in device config, or server-initiated media connections.
+//! RTSP/1.0 server supporting embedded and uploaded H.264 streams with configurable FPS and bitrate.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_media::{
-    FRAME_PERIOD, RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RTP_TICKS_PER_FRAME, RtpPacketizer, h264_fmtp,
-    sample,
+    BUILTIN_ID, MediaLibrary, RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RtpPacketizer, StreamProfile,
 };
 use sim_sdk::{
     DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, ProtocolDriver, RuntimeSnapshot,
@@ -24,25 +23,95 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::{Worker, config, runtime};
 
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 32;
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 8192;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(65);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER";
 
-pub(crate) struct RtspDriver;
+pub(crate) struct RtspDriver {
+    pub(crate) media: Arc<MediaLibrary>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     port: u16,
+    #[serde(default)]
+    media_file: Option<String>,
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
+}
+
+impl Config {
+    fn parse(value: &Value) -> Result<Self, DriverError> {
+        let cfg = config::<Self>(value)?;
+        if let Some(fps) = cfg.fps
+            && !(1..=60).contains(&fps)
+        {
+            return Err(DriverError::Invalid("帧率 (fps) 须在 1–60 之间".into()));
+        }
+        if let Some(bitrate) = cfg.bitrate_kbps
+            && bitrate > 16384
+        {
+            return Err(DriverError::Invalid(
+                "目标码率 (bitrate_kbps) 不能超过 16384".into(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
+
+pub(crate) struct RtspServer {
+    pub(crate) worker: Worker,
+    pub(crate) port: u16,
+    pub(crate) url: String,
+    pub(crate) profile: StreamProfile,
+}
+
+impl RtspServer {
+    pub(crate) async fn stop(&self) -> Result<(), DriverError> {
+        self.worker.stop().await
+    }
+
+    pub(crate) async fn finished(&self) -> bool {
+        self.worker.finished().await
+    }
+}
+
+pub(crate) async fn spawn_rtsp(
+    bind_ip: Ipv4Addr,
+    port: u16,
+    channels: u16,
+    profile: StreamProfile,
+) -> Result<RtspServer, DriverError> {
+    let addr = SocketAddrV4::new(bind_ip, port);
+    let listener = TcpListener::bind(addr).await.map_err(runtime)?;
+    let bound_port = listener.local_addr().map_err(runtime)?.port();
+    let display_ip = if bind_ip.is_unspecified() {
+        Ipv4Addr::LOCALHOST
+    } else {
+        bind_ip
+    };
+    let url = format!("rtsp://{display_ip}:{bound_port}/live");
+    let base = url.clone();
+    let serve_profile = profile.clone();
+    let worker =
+        Worker::spawn(move |stop| serve(listener, base, channels.max(1), serve_profile, stop));
+    Ok(RtspServer {
+        worker,
+        port: bound_port,
+        url,
+        profile,
+    })
 }
 
 struct RtspInstance {
-    worker: Worker,
-    url: String,
+    server: RtspServer,
 }
 
 #[async_trait]
@@ -51,28 +120,34 @@ impl ProtocolDriver for RtspDriver {
         DriverDescriptor {
             id: "rtsp".into(),
             name: "RTSP".into(),
-            description: "Loopback RTSP with an embedded H.264 live stream (TCP interleaved)."
-                .into(),
+            description: "RTSP 1.0 H.264 实时推流服务，支持自定义推流文件、帧率与码率。".into(),
             config_schema: json!({
-                "type": "object", "additionalProperties": false,
-                "properties": { "port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 } }
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
+                    "media_file": { "type": "string", "default": BUILTIN_ID },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                }
             }),
             actions: vec![],
         }
     }
 
     fn validate(&self, value: &Value) -> Result<(), DriverError> {
-        config::<Config>(value).map(|_| ())
+        Config::parse(value).map(|_| ())
     }
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
-        let settings = config::<Config>(&spec.config)?;
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, settings.port);
-        let listener = TcpListener::bind(addr).await.map_err(runtime)?;
-        let url = format!("rtsp://{}/live", listener.local_addr().map_err(runtime)?);
-        let base = url.clone();
-        let worker = Worker::spawn(move |stop| serve(listener, base, stop));
-        Ok(Box::new(RtspInstance { worker, url }))
+        let settings = Config::parse(&spec.config)?;
+        let clip = self
+            .media
+            .resolve(settings.media_file.as_deref())
+            .map_err(DriverError::Invalid)?;
+        let profile = StreamProfile::new(clip, settings.fps, settings.bitrate_kbps);
+        let server = spawn_rtsp(Ipv4Addr::LOCALHOST, settings.port, 1, profile).await?;
+        Ok(Box::new(RtspInstance { server }))
     }
 }
 
@@ -80,13 +155,20 @@ impl ProtocolDriver for RtspDriver {
 impl DeviceInstance for RtspInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
-            status: if self.worker.finished().await {
+            status: if self.server.finished().await {
                 "stopped"
             } else {
                 "running"
             }
             .into(),
-            details: json!({"url": self.url, "transport": "tcp-interleaved", "codec": "H264"}),
+            details: json!({
+                "url": self.server.url,
+                "transport": "tcp-interleaved",
+                "codec": "H264",
+                "media_file": self.server.profile.clip.id,
+                "fps": self.server.profile.fps,
+                "bitrate_kbps": self.server.profile.effective_bitrate_kbps()
+            }),
         }
     }
 
@@ -95,13 +177,15 @@ impl DeviceInstance for RtspInstance {
     }
 
     async fn stop(&self) -> Result<(), DriverError> {
-        self.worker.stop().await
+        self.server.stop().await
     }
 }
 
 async fn serve(
     listener: TcpListener,
     url: String,
+    channels: u16,
+    profile: StreamProfile,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), DriverError> {
     let mut clients = JoinSet::new();
@@ -113,7 +197,8 @@ async fn serve(
                 let (stream, _) = accepted.map_err(runtime)?;
                 if clients.len() < MAX_CLIENTS {
                     let base = url.clone();
-                    clients.spawn(async move { let _ = client(stream, &base).await; });
+                    let prof = profile.clone();
+                    clients.spawn(async move { let _ = client(stream, &base, channels, prof).await; });
                 }
             }
         }
@@ -131,7 +216,6 @@ struct Request {
 
 async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> io::Result<Request> {
     loop {
-        // Interleaved client RTCP is bounded and discarded; it never influences the send target.
         if reader.fill_buf().await?.first() != Some(&b'$') {
             break;
         }
@@ -224,11 +308,30 @@ fn path(target: &str) -> &str {
         .strip_prefix("rtsp://")
         .and_then(|uri| uri.split_once('/'))
     {
-        // Slice out the slash too. Host is never used to route anything.
         &target[target.len() - part.len() - 1..]
     } else {
         target
     }
+}
+
+fn match_stream_path(target: &str, channels: u16) -> (bool, bool) {
+    let clean = target.split('?').next().unwrap_or(target);
+    if matches!(clean, "/live" | "/live/") {
+        return (true, false);
+    }
+    if clean == "/live/trackID=0" {
+        return (false, true);
+    }
+    if let Some(rest) = clean.strip_prefix("/live/ch") {
+        if let Some(num) = rest.strip_suffix("/trackID=0") {
+            let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
+            return (false, valid);
+        }
+        let num = rest.trim_end_matches('/');
+        let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
+        return (valid, false);
+    }
+    (false, false)
 }
 
 fn channels(transport: &str) -> Option<(u8, u8)> {
@@ -269,6 +372,7 @@ struct Stream {
     channels: (u8, u8),
     session: String,
     packetizer: RtpPacketizer,
+    profile: StreamProfile,
     timestamp: u32,
     index: usize,
     packets: u32,
@@ -277,11 +381,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(channels: (u8, u8)) -> Self {
+    fn new(channels: (u8, u8), profile: StreamProfile) -> Self {
         Self {
             channels,
             session: format!("{:016x}", rand::random::<u64>()),
             packetizer: RtpPacketizer::new(rand::random(), rand::random()),
+            profile,
             timestamp: rand::random(),
             index: 0,
             packets: 0,
@@ -299,20 +404,21 @@ impl Stream {
 
     fn advance(&mut self, out: &mut Vec<u8>) {
         let index = self.index;
-        for packet in self
-            .packetizer
-            .h264(&sample()[index % sample().len()], self.timestamp)
-        {
+        let (nalus, _) = self.profile.frame_nalus(index);
+        for packet in self.packetizer.h264_nalus(&nalus, self.timestamp) {
             interleave(out, self.channels.0, &packet);
             self.packets = self.packets.wrapping_add(1);
             self.octets = self
                 .octets
                 .wrapping_add((packet.len() - RTP_HEADER_LEN) as u32);
         }
-        if index.is_multiple_of(usize::try_from(sim_media::FPS).unwrap() * 5) {
+        let report_stride = usize::try_from(self.profile.fps).unwrap_or(10).max(1) * 5;
+        if index.is_multiple_of(report_stride) {
             interleave(out, self.channels.1, &self.sender_report());
         }
-        self.timestamp = self.timestamp.wrapping_add(RTP_TICKS_PER_FRAME);
+        self.timestamp = self
+            .timestamp
+            .wrapping_add(self.profile.rtp_ticks_per_frame());
         self.index = index.wrapping_add(1);
     }
 
@@ -330,9 +436,9 @@ impl Stream {
             self.packets,
             self.octets,
         ];
-        let mut report = vec![0x80, 200, 0, 6]; // Sender Report
+        let mut report = vec![0x80, 200, 0, 6];
         report.extend(words.into_iter().flat_map(u32::to_be_bytes));
-        report.extend([0x81, 202, 0, 4]); // SDES, one 16-byte chunk
+        report.extend([0x81, 202, 0, 4]);
         report.extend(self.packetizer.ssrc.to_be_bytes());
         report.extend(b"\x01\x08videosim\x00\x00");
         report
@@ -345,14 +451,20 @@ fn interleave(out: &mut Vec<u8>, channel: u8, packet: &[u8]) {
     out.extend_from_slice(packet);
 }
 
-async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
+async fn client(
+    stream: TcpStream,
+    base: &str,
+    channel_count: u16,
+    profile: StreamProfile,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let mut stream: Option<Stream> = None;
-    let mut ticker = interval(FRAME_PERIOD);
+    let mut active_stream: Option<Stream> = None;
+    let mut ticker = interval(profile.frame_period());
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut out = Vec::new();
+    let mut content_base = format!("{base}/");
     loop {
         let request = {
             let request = timeout(CLIENT_TIMEOUT, read_request(&mut reader));
@@ -360,9 +472,9 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
             loop {
                 tokio::select! {
                     result = &mut request => break result??,
-                    _ = ticker.tick(), if stream.as_ref().is_some_and(|s| s.playing) => {
+                    _ = ticker.tick(), if active_stream.as_ref().is_some_and(|s| s.playing) => {
                         out.clear();
-                        stream.as_mut().unwrap().advance(&mut out);
+                        active_stream.as_mut().unwrap().advance(&mut out);
                         write(&mut writer, &out).await?;
                     }
                 }
@@ -370,9 +482,8 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
         };
         let cseq = request.seq;
         let target = path(&request.target);
-        let aggregate = matches!(target, "/live" | "/live/");
-        let track = target == "/live/trackID=0";
-        let session = stream.as_mut().filter(|s| s.matches(&request));
+        let (aggregate, track) = match_stream_path(target, channel_count);
+        let session = active_stream.as_mut().filter(|s| s.matches(&request));
         match request.method.as_str() {
             "OPTIONS" if aggregate || track || target == "*" => {
                 respond(
@@ -388,15 +499,22 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
                 respond(&mut writer, cseq, "404 Not Found", "", "").await?;
             }
             "DESCRIBE" if aggregate => {
+                let req_base = if request.target.starts_with("rtsp://") {
+                    format!("{}/", request.target.trim_end_matches('/'))
+                } else {
+                    format!("{base}/")
+                };
+                content_base = req_base;
+                let bitrate = profile.effective_bitrate_kbps();
                 let sdp = format!(
-                    "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Video-Sim\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} H264/90000\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=control:trackID=0\r\n",
-                    h264_fmtp()
+                    "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Video-Sim\r\nc=IN IP4 127.0.0.1\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} H264/90000\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n",
+                    profile.clip.fmtp, profile.fps
                 );
                 respond(
                     &mut writer,
                     cseq,
                     "200 OK",
-                    &format!("Content-Type: application/sdp\r\nContent-Base: {base}/\r\n"),
+                    &format!("Content-Type: application/sdp\r\nContent-Base: {content_base}\r\n"),
                     &sdp,
                 )
                 .await?;
@@ -410,7 +528,7 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
                     respond(&mut writer, cseq, "461 Unsupported Transport", "", "").await?;
                     continue;
                 };
-                if stream.is_some() {
+                if active_stream.is_some() {
                     respond(
                         &mut writer,
                         cseq,
@@ -425,7 +543,7 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 }
-                let new = Stream::new(pair);
+                let new = Stream::new(pair, profile.clone());
                 let (rtp, rtcp) = pair;
                 let transport = format!(
                     "Transport: RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp};ssrc={:08X}\r\nSession: {};timeout={}\r\n",
@@ -434,7 +552,7 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
                     CLIENT_TIMEOUT.as_secs()
                 );
                 respond(&mut writer, cseq, "200 OK", &transport, "").await?;
-                stream = Some(new);
+                active_stream = Some(new);
             }
             "PLAY" if aggregate => {
                 let Some(session) = session else {
@@ -442,7 +560,7 @@ async fn client(stream: TcpStream, base: &str) -> io::Result<()> {
                     continue;
                 };
                 let info = format!(
-                    "Session: {}\r\nRange: npt=0.000-\r\nRTP-Info: url={base}/trackID=0;seq={};rtptime={}\r\n",
+                    "Session: {}\r\nRange: npt=0.000-\r\nRTP-Info: url={content_base}trackID=0;seq={};rtptime={}\r\n",
                     session.session,
                     session.packetizer.next_sequence(),
                     session.timestamp

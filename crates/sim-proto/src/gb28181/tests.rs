@@ -2,6 +2,7 @@ use super::*;
 use gb28181_rs::ps::parse_ps_to_nal_units;
 use gb28181_rs::sip::parse_digest_auth;
 use md5::{Digest, Md5};
+use sim_media::{builtin_clip, sample};
 
 const PLATFORM: &str = "34020000002000000099";
 const DEVICE: &str = "34020000001320000099";
@@ -15,6 +16,7 @@ fn operator(addr: &str) -> Result<Operator, DriverError> {
         Some(PLATFORM.into()),
         None,
         Some(PASSWORD.into()),
+        Some("udp".into()),
     )
 }
 
@@ -32,7 +34,41 @@ fn requires_literal_ipv4_operator_upstream() {
         assert!(operator(value).is_err(), "accepted {value}");
     }
     assert_eq!(operator("127.0.0.1:5060").unwrap().domain, REALM);
-    assert!(Operator::parse(None, None, None, None).is_err());
+    assert!(Operator::parse(None, None, None, None, None).is_err());
+}
+
+#[test]
+fn multi_channel_and_override_resolution() {
+    let ids = build_channel_ids(DEVICE, 3);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], DEVICE);
+    assert_eq!(ids[1], "34020000001320000100");
+    assert_eq!(ids[2], "34020000001320000101");
+
+    let global = GbSettings {
+        upstream: "127.0.0.1:5060".into(),
+        platform_id: PLATFORM.into(),
+        domain: REALM.into(),
+        password: "global-pass".into(),
+        transport: "udp".into(),
+    };
+    let cfg = Config {
+        device_id: DEVICE.into(),
+        channels: 4,
+        transport: Some("tcp".into()),
+        upstream: Some("127.0.0.1:5061".into()),
+        platform_id: None,
+        domain: None,
+        password: Some("dev-pass".into()),
+        media_file: None,
+        fps: None,
+        bitrate_kbps: None,
+    };
+    let resolved = Operator::resolve(&cfg, &global).unwrap();
+    assert_eq!(resolved.upstream.port(), 5061);
+    assert_eq!(resolved.platform_id, PLATFORM);
+    assert_eq!(resolved.password.as_deref(), Some("dev-pass"));
+    assert_eq!(resolved.transport, SipTransport::Tcp);
 }
 
 fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str) -> String {
@@ -92,9 +128,19 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
     let instance = start(
         Config {
             device_id: DEVICE.into(),
+            channels: 1,
+            transport: Some("udp".into()),
+            upstream: None,
+            platform_id: None,
+            domain: None,
+            password: None,
+            media_file: None,
+            fps: None,
+            bitrate_kbps: None,
         },
         "相机&<test>".into(),
         operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        StreamProfile::new(builtin_clip(), None, None),
     )
     .await
     .unwrap();

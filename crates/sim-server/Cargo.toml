@@ -10,7 +10,9 @@ sim-sdk = { path = "../sim-sdk" }
 sim-db = { path = "../sim-db" }
 sim-engine = { path = "../sim-engine" }
 sim-mcp = { path = "../sim-mcp" }
+sim-media = { path = "../sim-media" }
 sim-proto = { path = "../sim-proto" }
+serde.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

@@ -15,11 +15,12 @@ use axum::{
 use clap::{Parser, Subcommand};
 use sim_db::Repository;
 use sim_engine::Engine;
-use sim_sdk::{DriverRegistry, TemplateDriver};
+use sim_media::MediaLibrary;
+use sim_sdk::{DriverRegistry, GbSettings, TemplateDriver};
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -87,20 +88,37 @@ async fn main() -> anyhow::Result<()> {
         cli.host.is_loopback(),
         "control plane must bind to loopback"
     );
-    if let Some(parent) = cli.db.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+    let media_dir = if let Some(parent) = cli.db.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).context("create database directory")?;
-    }
+        parent.join("media")
+    } else {
+        PathBuf::from("media")
+    };
+    let media = Arc::new(MediaLibrary::open(media_dir).map_err(|msg| anyhow::anyhow!(msg))?);
+    let repo = Repository::open(&cli.db).await?;
+    let initial_gb = match repo.get_setting(api::GB_SETTINGS_KEY).await? {
+        Some(value) => serde_json::from_value::<GbSettings>(value)
+            .unwrap_or_else(|_| sim_proto::gb_settings_from_env()),
+        None => sim_proto::gb_settings_from_env(),
+    };
+    let gb_settings = Arc::new(RwLock::new(initial_gb));
+
     let mut registry = DriverRegistry::default();
     registry.register(Arc::new(TemplateDriver))?;
-    for driver in sim_proto::drivers() {
+    for driver in sim_proto::drivers_with_context(Arc::clone(&gb_settings), Arc::clone(&media)) {
         registry.register(driver)?;
     }
-    let engine = Arc::new(Engine::new(registry, Repository::open(&cli.db).await?));
+    let engine = Arc::new(Engine::new(registry, repo));
     let listener = TcpListener::bind(SocketAddrV4::new(cli.host, cli.port)).await?;
     let address = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let app = app(
-        engine.clone(),
+        api::ApiState {
+            engine: Arc::clone(&engine),
+            gb_settings,
+            media,
+        },
         token.as_deref(),
         cancel.clone(),
         address.ip().to_string(),
@@ -136,14 +154,15 @@ struct LocalHttp {
 }
 
 fn app(
-    engine: Arc<Engine>,
+    state: api::ApiState,
     token: Option<&str>,
     cancel: CancellationToken,
     host: String,
     port: u16,
 ) -> Router {
     let enabled = token.is_some();
-    let mut app = api::routes(Arc::clone(&engine)).route(
+    let engine = Arc::clone(&state.engine);
+    let mut app = api::routes(state).route(
         "/api/v1/mcp/info",
         axum::routing::get(move || async move {
             axum::Json(serde_json::json!({"enabled": enabled, "endpoint": "/mcp"}))
@@ -153,7 +172,7 @@ fn app(
         app = app.merge(sim_mcp::http_routes(engine, token, cancel, &host));
     }
     app.fallback(assets::serve)
-        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(
             LocalHttp { host, port },
             local_request,

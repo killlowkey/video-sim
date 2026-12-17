@@ -1,6 +1,6 @@
 use sea_orm::{
-    ActiveModelTrait, ConnectOptions, Database, DatabaseConnection, DbErr, EntityTrait,
-    IntoActiveModel,
+    ActiveModelTrait, ActiveValue::Set, ConnectOptions, Database, DatabaseConnection, DbErr,
+    EntityTrait, IntoActiveModel,
 };
 use sea_orm_migration::prelude::*;
 use sim_core::{CreateDevice, DeviceSpec};
@@ -24,11 +24,27 @@ mod device {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod setting {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "app_settings")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub key: String,
+        pub value: Json,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(CreateDevices)]
+        vec![Box::new(CreateDevices), Box::new(CreateSettings)]
     }
 }
 
@@ -68,6 +84,40 @@ impl MigrationTrait for CreateDevices {
     }
 }
 
+struct CreateSettings;
+impl MigrationName for CreateSettings {
+    fn name(&self) -> &str {
+        "m20261217_000002_create_settings"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateSettings {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(setting::Entity)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(setting::Column::Key)
+                            .string()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(setting::Column::Value).json().not_null())
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(setting::Entity).to_owned())
+            .await
+    }
+}
+
 impl From<device::Model> for DeviceSpec {
     fn from(row: device::Model) -> Self {
         Self {
@@ -84,7 +134,6 @@ pub struct Repository(DatabaseConnection);
 
 impl Repository {
     pub async fn open(path: &Path) -> Result<Self, DbErr> {
-        // Use a SQLite filename, not an interpolated URL (which would treat '?' and '#' as syntax).
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -146,11 +195,50 @@ impl Repository {
         .into())
     }
 
+    pub async fn update(
+        &self,
+        id: &str,
+        name: String,
+        config: sea_orm::JsonValue,
+    ) -> Result<Option<DeviceSpec>, DbErr> {
+        let Some(existing) = device::Entity::find_by_id(id).one(&self.0).await? else {
+            return Ok(None);
+        };
+        let mut active: device::ActiveModel = existing.into();
+        active.name = Set(name);
+        active.config = Set(config);
+        Ok(Some(active.update(&self.0).await?.into()))
+    }
+
     pub async fn delete(&self, id: &str) -> Result<bool, DbErr> {
         Ok(device::Entity::delete_by_id(id)
             .exec(&self.0)
             .await?
             .rows_affected
             != 0)
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<sea_orm::JsonValue>, DbErr> {
+        Ok(setting::Entity::find_by_id(key)
+            .one(&self.0)
+            .await?
+            .map(|row| row.value))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: sea_orm::JsonValue) -> Result<(), DbErr> {
+        if let Some(existing) = setting::Entity::find_by_id(key).one(&self.0).await? {
+            let mut active: setting::ActiveModel = existing.into();
+            active.value = Set(value);
+            active.update(&self.0).await?;
+        } else {
+            setting::Model {
+                key: key.to_owned(),
+                value,
+            }
+            .into_active_model()
+            .insert(&self.0)
+            .await?;
+        }
+        Ok(())
     }
 }

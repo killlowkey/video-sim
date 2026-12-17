@@ -1,0 +1,536 @@
+import { type Device, type Driver, type GbSettings, isObject, type JsonObject } from './api'
+
+export type FieldKind = 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'object' | 'media'
+
+export interface SchemaField {
+  key: string
+  label: string
+  kind: FieldKind
+  required: boolean
+  placeholder?: string
+  hint?: string
+  defaultValue?: unknown
+  enumValues?: string[]
+  minimum?: number
+  maximum?: number
+  minLength?: number
+  maxLength?: number
+  pattern?: string
+  secret?: boolean
+  mono?: boolean
+  section?: 'primary' | 'gb_override' | 'media'
+  children?: SchemaField[]
+}
+
+export type FormValues = Record<string, unknown>
+export type FormErrors = Record<string, string>
+
+interface FieldMeta {
+  label: string
+  placeholder?: string
+  hint?: string
+  mono?: boolean
+  secret?: boolean
+  section?: 'primary' | 'gb_override' | 'media'
+}
+
+const FIELD_META: Record<string, FieldMeta> = {
+  device_id: {
+    label: '国标设备编码',
+    placeholder: '34020000001320000001',
+    hint: '20 位数字编码',
+    mono: true,
+    section: 'primary',
+  },
+  channels: {
+    label: '通道数量',
+    placeholder: '1',
+    mono: true,
+    section: 'primary',
+  },
+  transport: {
+    label: '连接协议',
+    section: 'primary',
+  },
+  port: {
+    label: '监听端口',
+    placeholder: '留空自动分配',
+    mono: true,
+    section: 'primary',
+  },
+  rtsp_port: {
+    label: 'RTSP 流端口',
+    placeholder: '留空自动分配',
+    mono: true,
+    section: 'primary',
+  },
+  upstream: {
+    label: '上级国标地址',
+    placeholder: '192.168.1.10:5060',
+    mono: true,
+    section: 'gb_override',
+  },
+  platform_id: {
+    label: '上级平台编码',
+    placeholder: '34020000002000000001',
+    mono: true,
+    section: 'gb_override',
+  },
+  domain: {
+    label: 'SIP 域',
+    placeholder: '留空取平台编码前 10 位',
+    mono: true,
+    section: 'gb_override',
+  },
+  password: {
+    label: '认证密码',
+    placeholder: '请输入密码',
+    secret: true,
+  },
+  username: {
+    label: '用户名',
+    placeholder: 'admin',
+    section: 'primary',
+  },
+  manufacturer: {
+    label: '厂商',
+    placeholder: 'VideoSim',
+    section: 'primary',
+  },
+  model: {
+    label: '设备型号',
+    placeholder: 'IPC-ONVIF-S',
+    section: 'primary',
+  },
+  ptz_enabled: {
+    label: '启用云台控制 (PTZ)',
+    section: 'primary',
+  },
+  media_file: {
+    label: '推流文件',
+    section: 'media',
+  },
+  fps: {
+    label: '帧率 (FPS)',
+    placeholder: '默认按文件帧率',
+    mono: true,
+    section: 'media',
+  },
+  bitrate_kbps: {
+    label: '目标码率 (kbps)',
+    placeholder: '留空按原码率',
+    mono: true,
+    section: 'media',
+  },
+  url: { label: '播放地址', mono: true },
+  rtsp_url: { label: 'RTSP 播放地址', mono: true },
+  xaddr: { label: 'ONVIF 服务地址', mono: true },
+  local_sip: { label: '本地 SIP', mono: true },
+  registration: { label: '注册状态' },
+  streaming: { label: '实时推流' },
+  active_streams: { label: '活跃推流数', mono: true },
+  codec: { label: '视频编码' },
+  ptz: { label: '云台位置', mono: true },
+  label: { label: '设备标签', placeholder: '可选，最多 80 字' },
+  pings: { label: 'Ping 次数', mono: true },
+  uptime_ms: { label: '运行时长', mono: true },
+  pan: { label: '水平位置 (-1~1)', mono: true },
+  tilt: { label: '垂直位置 (-1~1)', mono: true },
+  zoom: { label: '变倍 (0~1)', mono: true },
+  preset: { label: '预置位名称', placeholder: 'Preset_1' },
+}
+
+export interface ProtocolVisual {
+  label: string
+  tone: 'gb' | 'rtsp' | 'onvif' | 'sdk'
+  defaultNamePrefix: string
+}
+
+export function protocolMeta(driverId: string, driver?: Driver): ProtocolVisual {
+  const id = driverId.toLowerCase()
+  if (id === 'gb28181' || id.includes('gb')) {
+    return { label: 'GB28181', tone: 'gb', defaultNamePrefix: '国标摄像机' }
+  }
+  if (id === 'onvif' || id.includes('onvif')) {
+    return { label: 'ONVIF', tone: 'onvif', defaultNamePrefix: 'ONVIF 摄像机' }
+  }
+  if (id === 'rtsp' || id.includes('rtsp')) {
+    return { label: 'RTSP', tone: 'rtsp', defaultNamePrefix: 'RTSP 摄像机' }
+  }
+  if (id === 'custom_sdk') {
+    return { label: '自研 SDK', tone: 'sdk', defaultNamePrefix: 'SDK 设备' }
+  }
+  return {
+    label: driver?.name || driverId,
+    tone: 'sdk',
+    defaultNamePrefix: driver?.name || '模拟设备',
+  }
+}
+
+export function fieldLabel(key: string): string {
+  return FIELD_META[key]?.label ?? key
+}
+
+function primarySchemaType(raw: unknown): string {
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) {
+    const nonNull = raw.find(item => typeof item === 'string' && item !== 'null')
+    if (typeof nonNull === 'string') return nonNull
+  }
+  return 'string'
+}
+
+export function parseSchemaFields(
+  schema: unknown,
+  driverId?: string,
+  gbGlobal?: GbSettings,
+): SchemaField[] {
+  if (!isObject(schema) || !isObject(schema.properties)) return []
+  const requiredSet = new Set(
+    Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [],
+  )
+
+  return Object.entries(schema.properties).map(([key, rawProp]): SchemaField => {
+    const prop = isObject(rawProp) ? rawProp : {}
+    const meta = FIELD_META[key]
+    const enumValues = Array.isArray(prop.enum) ? prop.enum.map(String) : undefined
+    const rawType = primarySchemaType(prop.type)
+
+    let kind: FieldKind = 'string'
+    if (key === 'media_file') {
+      kind = 'media'
+    } else if (enumValues?.length) {
+      kind = 'enum'
+    } else if (rawType === 'integer') {
+      kind = 'integer'
+    } else if (rawType === 'number') {
+      kind = 'number'
+    } else if (rawType === 'boolean') {
+      kind = 'boolean'
+    } else if (rawType === 'object' && isObject(prop.properties)) {
+      kind = 'object'
+    }
+
+    const title = typeof prop.title === 'string' && prop.title.trim() ? prop.title.trim() : undefined
+    const description = typeof prop.description === 'string' && prop.description.trim() ? prop.description.trim() : undefined
+    const secret = meta?.secret ?? /pass|secret|token/i.test(key)
+    const mono = meta?.mono ?? (kind === 'integer' || kind === 'number' || /(^|_)(id|port|ip|host|url|addr|uri)$/i.test(key))
+
+    let section = meta?.section ?? 'primary'
+    if (driverId === 'gb28181' && key === 'password') {
+      section = 'gb_override'
+    }
+
+    let placeholder = meta?.placeholder ?? (prop.default !== undefined ? String(prop.default) : undefined)
+    if (driverId === 'gb28181' && gbGlobal) {
+      if (key === 'upstream' && gbGlobal.upstream) placeholder = `跟随全局 (${gbGlobal.upstream})`
+      if (key === 'platform_id' && gbGlobal.platform_id) placeholder = `跟随全局 (${gbGlobal.platform_id})`
+      if (key === 'domain' && gbGlobal.domain) placeholder = `跟随全局 (${gbGlobal.domain})`
+      if (key === 'password' && gbGlobal.password) placeholder = '留空跟随全局密码'
+    }
+    if (driverId === 'onvif' && key === 'port') {
+      placeholder = '留空自动分配（如 8000）'
+    }
+
+    return {
+      key,
+      label: driverId === 'onvif' && key === 'port' ? 'ONVIF 端口' : (meta?.label ?? title ?? key),
+      kind,
+      required: requiredSet.has(key),
+      placeholder,
+      hint: meta?.hint ?? description,
+      defaultValue: prop.default,
+      enumValues,
+      minimum: typeof prop.minimum === 'number' ? prop.minimum : undefined,
+      maximum: typeof prop.maximum === 'number' ? prop.maximum : undefined,
+      minLength: typeof prop.minLength === 'number' ? prop.minLength : undefined,
+      maxLength: typeof prop.maxLength === 'number' ? prop.maxLength : undefined,
+      pattern: typeof prop.pattern === 'string' ? prop.pattern : undefined,
+      secret,
+      mono,
+      section,
+      children: kind === 'object' ? parseSchemaFields(prop, driverId, gbGlobal) : undefined,
+    }
+  })
+}
+
+export function generateGbDeviceId(existingIds: Iterable<string> = []): string {
+  const taken = new Set(existingIds)
+  for (let i = 1; i <= 9999; i++) {
+    const candidate = `3402000000132${String(i).padStart(7, '0')}`
+    if (!taken.has(candidate)) return candidate
+  }
+  const tail = String(Math.floor(1_000_000 + Math.random() * 9_000_000))
+  return `3402000000132${tail}`
+}
+
+export function initialFormValues(fields: SchemaField[], existingGbIds: string[] = []): FormValues {
+  const values: FormValues = {}
+  for (const field of fields) {
+    if (field.kind === 'object' && field.children) {
+      values[field.key] = initialFormValues(field.children, existingGbIds)
+    } else if (field.kind === 'boolean') {
+      values[field.key] = typeof field.defaultValue === 'boolean' ? field.defaultValue : false
+    } else if (field.kind === 'media') {
+      values[field.key] = typeof field.defaultValue === 'string' ? field.defaultValue : 'builtin'
+    } else if (field.kind === 'enum') {
+      values[field.key] = field.defaultValue !== undefined
+        ? String(field.defaultValue)
+        : field.required && field.enumValues?.[0]
+          ? field.enumValues[0]
+          : ''
+    } else if (field.key === 'device_id' && field.pattern === '^[0-9]{20}$') {
+      values[field.key] = generateGbDeviceId(existingGbIds)
+    } else if ((field.key === 'port' || field.key === 'rtsp_port') && field.defaultValue === 0) {
+      values[field.key] = ''
+    } else if (field.defaultValue !== undefined) {
+      values[field.key] = String(field.defaultValue)
+    } else {
+      values[field.key] = ''
+    }
+  }
+  return values
+}
+
+export function formValuesFromConfig(fields: SchemaField[], config: JsonObject): FormValues {
+  const values = initialFormValues(fields)
+  for (const field of fields) {
+    if (!(field.key in config)) continue
+    const val = config[field.key]
+    if (val === undefined || val === null) continue
+    if (field.kind === 'boolean') {
+      values[field.key] = Boolean(val)
+    } else if ((field.key === 'port' || field.key === 'rtsp_port') && val === 0) {
+      values[field.key] = ''
+    } else if (field.kind === 'object' && field.children && isObject(val)) {
+      values[field.key] = formValuesFromConfig(field.children, val)
+    } else {
+      values[field.key] = String(val)
+    }
+  }
+  return values
+}
+
+export function buildSchemaPayload(
+  fields: SchemaField[],
+  values: FormValues,
+  prefix = '',
+): { payload: JsonObject; errors: FormErrors } {
+  const payload: JsonObject = {}
+  const errors: FormErrors = {}
+
+  for (const field of fields) {
+    const path = prefix ? `${prefix}.${field.key}` : field.key
+    const raw = values[field.key]
+
+    if (field.kind === 'object' && field.children) {
+      const nested = buildSchemaPayload(field.children, isObject(raw) ? raw : {}, path)
+      Object.assign(errors, nested.errors)
+      if (Object.keys(nested.payload).length > 0 || field.required) {
+        payload[field.key] = nested.payload
+      }
+      continue
+    }
+
+    if (field.kind === 'boolean') {
+      if (typeof raw === 'boolean') payload[field.key] = raw
+      continue
+    }
+
+    const text = typeof raw === 'string' ? raw.trim() : raw == null ? '' : String(raw).trim()
+
+    if (!text) {
+      if (field.required) {
+        errors[path] = `请填写${field.label}`
+      }
+      continue
+    }
+
+    if (field.kind === 'integer' || field.kind === 'number') {
+      const parsed = Number(text)
+      if (!Number.isFinite(parsed) || (field.kind === 'integer' && !Number.isInteger(parsed))) {
+        errors[path] = field.kind === 'integer' ? '请输入有效整数' : '请输入有效数字'
+        continue
+      }
+      if (field.minimum !== undefined && parsed < field.minimum) {
+        errors[path] = `不能小于 ${field.minimum}`
+        continue
+      }
+      if (field.maximum !== undefined && parsed > field.maximum) {
+        errors[path] = `不能大于 ${field.maximum}`
+        continue
+      }
+      payload[field.key] = parsed
+      continue
+    }
+
+    if (field.minLength !== undefined && text.length < field.minLength) {
+      errors[path] = `至少需要 ${field.minLength} 个字符`
+      continue
+    }
+    if (field.maxLength !== undefined && text.length > field.maxLength) {
+      errors[path] = `最多 ${field.maxLength} 个字符`
+      continue
+    }
+    if (field.pattern) {
+      try {
+        if (!new RegExp(field.pattern).test(text)) {
+          if (field.pattern === '^[0-9]{20}$') {
+            errors[path] = '必须是 20 位纯数字'
+          } else if (field.pattern === '^[0-9]{10}$') {
+            errors[path] = '必须是 10 位纯数字'
+          } else {
+            errors[path] = '格式不符合要求'
+          }
+          continue
+        }
+      } catch {
+        // ignore
+      }
+    }
+    payload[field.key] = text
+  }
+
+  return { payload, errors }
+}
+
+export function suggestDeviceName(driverId: string, existingCount: number, driver?: Driver): string {
+  const { defaultNamePrefix } = protocolMeta(driverId, driver)
+  return `${defaultNamePrefix}-${String(existingCount + 1).padStart(2, '0')}`
+}
+
+export interface DisplayEntry {
+  key: string
+  label: string
+  value: string
+  mono?: boolean
+  copyable?: boolean
+  tone?: 'good' | 'info' | 'muted'
+}
+
+export function formatUptime(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000))
+  if (totalSec < 60) return `${totalSec} 秒`
+  const min = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  if (min < 60) return `${min} 分 ${sec} 秒`
+  const hr = Math.floor(min / 60)
+  return `${hr} 小时 ${min % 60} 分`
+}
+
+function formatRegistration(value: string): { text: string; tone: 'good' | 'info' | 'muted' } {
+  switch (value) {
+    case 'registered': return { text: '已注册', tone: 'good' }
+    case 'registering': return { text: '注册中', tone: 'info' }
+    case 'retrying': return { text: '等待重试', tone: 'info' }
+    case 'stopped': return { text: '已停止', tone: 'muted' }
+    default: return { text: value, tone: 'muted' }
+  }
+}
+
+function formatTransport(value: string): string {
+  switch (value) {
+    case 'tcp-interleaved': return 'TCP 交织'
+    case 'udp': return 'UDP'
+    case 'tcp': return 'TCP'
+    default: return value
+  }
+}
+
+export function formatDetailEntries(details: unknown): DisplayEntry[] {
+  if (!isObject(details)) return []
+  const entries: DisplayEntry[] = []
+  for (const [key, value] of Object.entries(details)) {
+    if (value === undefined || value === null || value === '') continue
+    if (key === 'registered') continue
+
+    if (key === 'registration' && typeof value === 'string') {
+      const reg = formatRegistration(value)
+      entries.push({ key, label: '注册状态', value: reg.text, tone: reg.tone })
+      continue
+    }
+    if (key === 'streaming' && typeof value === 'boolean') {
+      entries.push({ key, label: '推流状态', value: value ? '推流中' : '空闲', tone: value ? 'good' : 'muted' })
+      continue
+    }
+    if (key === 'transport' && typeof value === 'string') {
+      entries.push({ key, label: '连接协议', value: formatTransport(value) })
+      continue
+    }
+    if (key === 'media_file' && typeof value === 'string') {
+      entries.push({ key, label: '推流文件', value: value === 'builtin' ? '内置测试流' : value })
+      continue
+    }
+    if (key === 'fps' && typeof value === 'number') {
+      entries.push({ key, label: '帧率', value: `${value} fps`, mono: true })
+      continue
+    }
+    if (key === 'bitrate_kbps' && typeof value === 'number') {
+      entries.push({ key, label: '码率', value: `${value} kbps`, mono: true })
+      continue
+    }
+    if (key === 'uptime_ms' && typeof value === 'number') {
+      entries.push({ key, label: '运行时长', value: formatUptime(value), mono: true })
+      continue
+    }
+    if (typeof value === 'boolean') {
+      entries.push({ key, label: fieldLabel(key), value: value ? '是' : '否' })
+      continue
+    }
+    const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
+    const copyable = ['url', 'rtsp_url', 'xaddr', 'device_id', 'local_sip', 'upstream', 'platform_id'].includes(key)
+      || /^(rtsp|http|https|sip):\/\//i.test(text)
+    entries.push({
+      key,
+      label: fieldLabel(key),
+      value: text,
+      mono: copyable || FIELD_META[key]?.mono,
+      copyable,
+    })
+  }
+  return entries
+}
+
+export function formatConfigEntries(config: JsonObject): DisplayEntry[] {
+  const entries: DisplayEntry[] = []
+  for (const [key, value] of Object.entries(config)) {
+    if (value === undefined || value === null || value === '') continue
+    if ((key === 'port' || key === 'rtsp_port') && value === 0) {
+      entries.push({ key, label: fieldLabel(key), value: '自动分配' })
+      continue
+    }
+    if (key === 'media_file') {
+      entries.push({ key, label: '推流文件', value: value === 'builtin' ? '内置测试流' : String(value) })
+      continue
+    }
+    if (key === 'fps') {
+      entries.push({ key, label: '帧率', value: `${String(value)} fps`, mono: true })
+      continue
+    }
+    if (key === 'bitrate_kbps') {
+      entries.push({ key, label: '目标码率', value: value === 0 ? '原码率' : `${String(value)} kbps`, mono: true })
+      continue
+    }
+    if (key === 'transport' && typeof value === 'string') {
+      entries.push({ key, label: '连接协议', value: value.toUpperCase() })
+      continue
+    }
+    const isSecret = FIELD_META[key]?.secret ?? /pass|secret|token/i.test(key)
+    const text = isSecret ? '••••••••' : typeof value === 'boolean' ? (value ? '是' : '否') : typeof value === 'object' ? JSON.stringify(value) : String(value)
+    const copyable = !isSecret && ['device_id', 'upstream', 'platform_id', 'url', 'rtsp_url', 'xaddr'].includes(key)
+    entries.push({
+      key,
+      label: fieldLabel(key),
+      value: text,
+      mono: !isSecret && (copyable || FIELD_META[key]?.mono),
+      copyable,
+    })
+  }
+  return entries
+}
+
+export function collectGbIds(devices: Device[]): string[] {
+  return devices
+    .map(d => (typeof d.config?.device_id === 'string' ? d.config.device_id : ''))
+    .filter(Boolean)
+}

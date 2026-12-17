@@ -1,10 +1,11 @@
-//! Initial GB28181 device profile. Use gb28181-rs for SIP/SDP, Digest, and
-//! MPEG-PS, with an app-owned UDP socket to pin signaling and media peers.
+//! GB/T 28181 device simulator supporting global or per-device upstream SIP settings,
+//! multi-channel catalog & live streaming, UDP/TCP transport, and custom media/bitrate profiles.
 
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use gb28181_rs::charset::decode_wire_body;
@@ -16,12 +17,13 @@ use gb28181_rs::sip::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sim_media::{FRAME_PERIOD, RTP_TICKS_PER_FRAME, RtpPacketizer, sample};
+use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
 use sim_sdk::{
-    DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, ProtocolDriver, RuntimeSnapshot,
-    async_trait,
+    DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, GbSettings, ProtocolDriver,
+    RuntimeSnapshot, async_trait,
 };
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
@@ -34,30 +36,189 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(30);
 const ACK_WINDOW: Duration = Duration::from_secs(8);
 const PLAY_WINDOW: Duration = Duration::from_secs(15 * 60);
 const SEND_WINDOW: Duration = Duration::from_millis(250);
-const MAX_SIP: usize = 8192;
+const CONNECT_WINDOW: Duration = Duration::from_secs(4);
+const MAX_SIP: usize = 16384;
+const MAX_CHANNELS: u16 = 64;
 
-pub(crate) struct GbDriver;
+pub(crate) struct GbDriver {
+    pub(crate) settings: Arc<RwLock<GbSettings>>,
+    pub(crate) media: Arc<MediaLibrary>,
+}
 
-#[derive(Deserialize)]
+fn default_channels() -> u16 {
+    1
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    device_id: String,
+pub(crate) struct Config {
+    pub(crate) device_id: String,
+    #[serde(default = "default_channels")]
+    pub(crate) channels: u16,
+    #[serde(default)]
+    pub(crate) transport: Option<String>,
+    #[serde(default)]
+    pub(crate) upstream: Option<String>,
+    #[serde(default)]
+    pub(crate) platform_id: Option<String>,
+    #[serde(default)]
+    pub(crate) domain: Option<String>,
+    #[serde(default)]
+    pub(crate) password: Option<String>,
+    #[serde(default)]
+    pub(crate) media_file: Option<String>,
+    #[serde(default)]
+    pub(crate) fps: Option<u32>,
+    #[serde(default)]
+    pub(crate) bitrate_kbps: Option<u32>,
 }
 
 impl Config {
     fn parse(value: &Value) -> Result<Self, DriverError> {
-        let config = config::<Self>(value)?;
-        if !digits(&config.device_id, 20) {
+        let cfg = config::<Self>(value)?;
+        if !digits(&cfg.device_id, 20) {
             return Err(DriverError::Invalid(
-                "device_id must contain exactly 20 ASCII digits".into(),
+                "国标设备编码 (device_id) 必须是 20 位纯数字".into(),
             ));
         }
-        Ok(config)
+        if !(1..=MAX_CHANNELS).contains(&cfg.channels) {
+            return Err(DriverError::Invalid(format!(
+                "通道数量须在 1–{MAX_CHANNELS} 之间"
+            )));
+        }
+        if let Some(t) = non_empty(cfg.transport.as_deref()) {
+            parse_transport(t)?;
+        }
+        if let Some(up) = non_empty(cfg.upstream.as_deref()) {
+            parse_ipv4_upstream(up)?;
+        }
+        if let Some(pid) = non_empty(cfg.platform_id.as_deref())
+            && !digits(pid, 20)
+        {
+            return Err(DriverError::Invalid(
+                "上级平台编码必须是 20 位纯数字".into(),
+            ));
+        }
+        if let Some(dom) = non_empty(cfg.domain.as_deref())
+            && !digits(dom, 10)
+        {
+            return Err(DriverError::Invalid("SIP 域必须是 10 位纯数字".into()));
+        }
+        if let Some(fps) = cfg.fps
+            && !(1..=60).contains(&fps)
+        {
+            return Err(DriverError::Invalid("帧率 (fps) 须在 1–60 之间".into()));
+        }
+        if let Some(bitrate) = cfg.bitrate_kbps
+            && bitrate > 16384
+        {
+            return Err(DriverError::Invalid(
+                "目标码率 (bitrate_kbps) 不能超过 16384".into(),
+            ));
+        }
+        Ok(cfg)
     }
+
+    fn channel_ids(&self) -> Vec<String> {
+        build_channel_ids(&self.device_id, self.channels)
+    }
+}
+
+pub(crate) fn build_channel_ids(device_id: &str, channels: u16) -> Vec<String> {
+    if channels <= 1 {
+        return vec![device_id.to_owned()];
+    }
+    let prefix = &device_id[..10];
+    let base_seq: u64 = device_id[13..].parse().unwrap_or(1);
+    (0..u64::from(channels))
+        .map(|offset| {
+            let seq = (base_seq + offset) % 10_000_000;
+            format!("{prefix}132{seq:07}")
+        })
+        .collect()
+}
+
+pub fn validate_gb_settings(settings: &GbSettings) -> Result<(), String> {
+    if let Some(up) = non_empty(Some(settings.upstream.as_str())) {
+        parse_ipv4_upstream(up).map_err(|e| e.to_string())?;
+    }
+    if let Some(pid) = non_empty(Some(settings.platform_id.as_str()))
+        && !digits(pid, 20)
+    {
+        return Err("上级平台编码必须是 20 位纯数字".into());
+    }
+    if let Some(dom) = non_empty(Some(settings.domain.as_str()))
+        && !digits(dom, 10)
+    {
+        return Err("SIP 域必须是 10 位纯数字".into());
+    }
+    if let Some(t) = non_empty(Some(settings.transport.as_str())) {
+        parse_transport(t).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn gb_settings_from_env() -> GbSettings {
+    GbSettings {
+        upstream: env::var("VIDEOSIM_GB_UPSTREAM").unwrap_or_default(),
+        platform_id: env::var("VIDEOSIM_GB_PLATFORM_ID").unwrap_or_default(),
+        domain: env::var("VIDEOSIM_GB_DOMAIN").unwrap_or_default(),
+        password: env::var("VIDEOSIM_GB_PASSWORD").unwrap_or_default(),
+        transport: env::var("VIDEOSIM_GB_TRANSPORT")
+            .ok()
+            .filter(|v| matches!(v.to_ascii_lowercase().as_str(), "udp" | "tcp"))
+            .unwrap_or_else(|| "udp".into()),
+    }
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn digits(value: &str, count: usize) -> bool {
     value.len() == count && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_ipv4_upstream(raw: &str) -> Result<SocketAddrV4, DriverError> {
+    raw.parse::<SocketAddrV4>()
+        .ok()
+        .filter(|addr| {
+            let first = addr.ip().octets()[0];
+            addr.port() != 0 && first != 0 && first < 224
+        })
+        .ok_or_else(|| {
+            DriverError::Invalid("上级国标地址必须是单播 IPv4:端口（例如 127.0.0.1:5060）".into())
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SipTransport {
+    Udp,
+    Tcp,
+}
+
+impl SipTransport {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+
+    fn via_proto(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+        }
+    }
+}
+
+fn parse_transport(raw: &str) -> Result<SipTransport, DriverError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "udp" | "" => Ok(SipTransport::Udp),
+        "tcp" => Ok(SipTransport::Tcp),
+        _ => Err(DriverError::Invalid("连接协议仅支持 udp 或 tcp".into())),
+    }
 }
 
 struct Operator {
@@ -65,23 +226,41 @@ struct Operator {
     platform_id: String,
     domain: String,
     password: Option<String>,
+    transport: SipTransport,
 }
 
 impl Operator {
-    fn from_env() -> Result<Self, DriverError> {
-        let lookup = |key: &str| match env::var(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(env::VarError::NotPresent) => Ok(None),
-            Err(env::VarError::NotUnicode(_)) => {
-                Err(runtime(format!("{key} must be valid Unicode")))
-            }
+    fn resolve(cfg: &Config, global: &GbSettings) -> Result<Self, DriverError> {
+        let env_fallback = gb_settings_from_env();
+        let pick = |dev: Option<&str>, glob: &str, env_val: &str| -> Option<String> {
+            non_empty(dev)
+                .or_else(|| non_empty(Some(glob)))
+                .or_else(|| non_empty(Some(env_val)))
+                .map(str::to_owned)
         };
-        Self::parse(
-            lookup("VIDEOSIM_GB_UPSTREAM")?,
-            lookup("VIDEOSIM_GB_PLATFORM_ID")?,
-            lookup("VIDEOSIM_GB_DOMAIN")?,
-            lookup("VIDEOSIM_GB_PASSWORD")?,
-        )
+
+        let upstream = pick(
+            cfg.upstream.as_deref(),
+            &global.upstream,
+            &env_fallback.upstream,
+        );
+        let platform_id = pick(
+            cfg.platform_id.as_deref(),
+            &global.platform_id,
+            &env_fallback.platform_id,
+        );
+        let domain = pick(cfg.domain.as_deref(), &global.domain, &env_fallback.domain);
+        let password = pick(
+            cfg.password.as_deref(),
+            &global.password,
+            &env_fallback.password,
+        );
+        let transport_raw = pick(
+            cfg.transport.as_deref(),
+            &global.transport,
+            &env_fallback.transport,
+        );
+        Self::parse(upstream, platform_id, domain, password, transport_raw)
     }
 
     fn parse(
@@ -89,30 +268,28 @@ impl Operator {
         platform_id: Option<String>,
         domain: Option<String>,
         password: Option<String>,
+        transport: Option<String>,
     ) -> Result<Self, DriverError> {
-        let upstream: SocketAddrV4 = upstream
-            .and_then(|s| s.parse().ok())
-            .filter(|addr: &SocketAddrV4| {
-                let first = addr.ip().octets()[0];
-                addr.port() != 0 && first != 0 && first < 224
-            })
+        let upstream = upstream
             .ok_or_else(|| {
-                runtime("VIDEOSIM_GB_UPSTREAM must be an operator-supplied unicast IPv4:port")
-            })?;
+                runtime("尚未配置上级国标地址，请在顶部「国标设置」或设备配置中填写 IPv4:端口")
+            })
+            .and_then(|s| parse_ipv4_upstream(&s).map_err(|e| runtime(e.to_string())))?;
         let platform_id = platform_id.filter(|s| digits(s, 20)).ok_or_else(|| {
-            runtime("VIDEOSIM_GB_PLATFORM_ID must contain exactly 20 ASCII digits")
+            runtime("尚未配置 20 位上级平台编码，请在「国标设置」或设备配置中填写")
         })?;
         let domain = domain.unwrap_or_else(|| platform_id[..10].to_owned());
         if !digits(&domain, 10) {
-            return Err(runtime(
-                "VIDEOSIM_GB_DOMAIN must contain exactly 10 ASCII digits",
-            ));
+            return Err(runtime("SIP 域必须是 10 位纯数字"));
         }
+        let transport = parse_transport(transport.as_deref().unwrap_or("udp"))
+            .map_err(|e| runtime(e.to_string()))?;
         Ok(Self {
             upstream,
             platform_id,
             domain,
             password: password.filter(|s| !s.is_empty()),
+            transport,
         })
     }
 }
@@ -120,7 +297,7 @@ impl Operator {
 #[derive(Clone, Copy)]
 struct Status {
     registered: bool,
-    streaming: bool,
+    active_streams: usize,
     registration: &'static str,
 }
 
@@ -128,18 +305,39 @@ struct GbInstance {
     worker: Worker,
     status: Arc<Mutex<Status>>,
     device_id: String,
+    channels: Vec<String>,
+    upstream: SocketAddrV4,
+    platform_id: String,
+    transport: SipTransport,
     local: SocketAddrV4,
+    profile: StreamProfile,
 }
 
 #[async_trait]
 impl ProtocolDriver for GbDriver {
     fn descriptor(&self) -> DriverDescriptor {
         DriverDescriptor {
-            id: "gb28181".into(), name: "GB28181".into(),
-            description: "Single-channel UDP GB28181 live device with embedded H.264 PS/RTP. Upstream SIP address and credentials are operator settings.".into(),
+            id: "gb28181".into(),
+            name: "GB28181".into(),
+            description:
+                "GB/T 28181 设备模拟，支持全局或单设备上级平台、多通道、UDP/TCP 连接与自定义码流。"
+                    .into(),
             config_schema: json!({
-                "type": "object", "additionalProperties": false, "required": ["device_id"],
-                "properties": { "device_id": { "type": "string", "pattern": "^[0-9]{20}$" } }
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["device_id"],
+                "properties": {
+                    "device_id": { "type": "string", "pattern": "^[0-9]{20}$" },
+                    "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
+                    "transport": { "type": "string", "enum": ["udp", "tcp"] },
+                    "upstream": { "type": "string" },
+                    "platform_id": { "type": "string", "pattern": "^[0-9]{20}$" },
+                    "domain": { "type": "string", "pattern": "^[0-9]{10}$" },
+                    "password": { "type": "string" },
+                    "media_file": { "type": "string", "default": BUILTIN_ID },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                }
             }),
             actions: vec![],
         }
@@ -151,34 +349,154 @@ impl ProtocolDriver for GbDriver {
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let cfg = Config::parse(&spec.config)?;
-        Ok(Box::new(
-            start(cfg, spec.name, Operator::from_env()?).await?,
-        ))
+        let global = self.settings.read().unwrap().clone();
+        let operator = Operator::resolve(&cfg, &global)?;
+        let clip = self
+            .media
+            .resolve(cfg.media_file.as_deref())
+            .map_err(DriverError::Invalid)?;
+        let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
+        Ok(Box::new(start(cfg, spec.name, operator, profile).await?))
     }
 }
 
-async fn start(cfg: Config, name: String, operator: Operator) -> Result<GbInstance, DriverError> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-        .await
-        .map_err(runtime)?;
-    // The only SIP peer is configured by the operator, and the kernel rejects
-    // datagrams from other addresses and ports even before they reach parsing.
-    socket.connect(operator.upstream).await.map_err(runtime)?;
-    let std::net::SocketAddr::V4(local) = socket.local_addr().map_err(runtime)? else {
-        return Err(runtime("expected an IPv4 SIP socket"));
-    };
+enum SipLink {
+    Udp { socket: UdpSocket, buf: Vec<u8> },
+    Tcp { stream: TcpStream, buf: Vec<u8> },
+}
+
+impl SipLink {
+    async fn connect(operator: &Operator) -> Result<(Self, SocketAddrV4), DriverError> {
+        match operator.transport {
+            SipTransport::Udp => {
+                let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    .await
+                    .map_err(runtime)?;
+                socket.connect(operator.upstream).await.map_err(runtime)?;
+                let std::net::SocketAddr::V4(local) = socket.local_addr().map_err(runtime)? else {
+                    return Err(runtime("expected an IPv4 SIP socket"));
+                };
+                Ok((
+                    Self::Udp {
+                        socket,
+                        buf: vec![0; 65_535],
+                    },
+                    local,
+                ))
+            }
+            SipTransport::Tcp => {
+                let stream = timeout(CONNECT_WINDOW, TcpStream::connect(operator.upstream))
+                    .await
+                    .map_err(|_| runtime("连接国标 TCP 上级超时"))?
+                    .map_err(runtime)?;
+                let _ = stream.set_nodelay(true);
+                let std::net::SocketAddr::V4(local) = stream.local_addr().map_err(runtime)? else {
+                    return Err(runtime("expected an IPv4 SIP TCP socket"));
+                };
+                Ok((
+                    Self::Tcp {
+                        stream,
+                        buf: Vec::with_capacity(4096),
+                    },
+                    local,
+                ))
+            }
+        }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Udp { socket, .. } => {
+                timeout(SEND_WINDOW, socket.send(bytes)).await??;
+                Ok(())
+            }
+            Self::Tcp { stream, .. } => {
+                timeout(SEND_WINDOW, stream.write_all(bytes)).await??;
+                Ok(())
+            }
+        }
+    }
+
+    async fn recv_message(&mut self) -> io::Result<Option<SipMessage>> {
+        match self {
+            Self::Udp { socket, buf } => {
+                let n = socket.recv(buf).await?;
+                if n > MAX_SIP {
+                    return Ok(None);
+                }
+                Ok(parse_sip(&buf[..n]))
+            }
+            Self::Tcp { stream, buf } => loop {
+                if let Some(msg) = extract_tcp_sip(buf) {
+                    return Ok(Some(msg));
+                }
+                if buf.len() > MAX_SIP * 2 {
+                    buf.clear();
+                }
+                let mut tmp = [0u8; 4096];
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "SIP TCP peer closed connection",
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            },
+        }
+    }
+}
+
+fn extract_tcp_sip(buf: &mut Vec<u8>) -> Option<SipMessage> {
+    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let header_str = std::str::from_utf8(&buf[..sep]).ok()?;
+    let content_len = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if content_len > MAX_SIP {
+        buf.clear();
+        return None;
+    }
+    if buf.len() < sep + content_len {
+        return None;
+    }
+    let frame: Vec<u8> = buf.drain(..sep + content_len).collect();
+    parse_sip(&frame)
+}
+
+async fn start(
+    cfg: Config,
+    name: String,
+    operator: Operator,
+    profile: StreamProfile,
+) -> Result<GbInstance, DriverError> {
+    let (link, local) = SipLink::connect(&operator).await?;
     let status = Arc::new(Mutex::new(Status {
         registered: false,
-        streaming: false,
+        active_streams: 0,
         registration: "registering",
     }));
     let device_id = cfg.device_id.clone();
+    let channels = cfg.channel_ids();
+    let upstream = operator.upstream;
+    let platform_id = operator.platform_id.clone();
+    let transport = operator.transport;
     let endpoint = Endpoint {
-        socket,
+        link,
         local,
         operator,
         cfg,
+        channels: channels.clone(),
         name,
+        profile: profile.clone(),
         status: status.clone(),
         call_id: format!("{:016x}@{}", rand::random::<u64>(), local.ip()),
         from_tag: random_tag(),
@@ -189,14 +507,19 @@ async fn start(cfg: Config, name: String, operator: Operator) -> Result<GbInstan
         heartbeat_at: Instant::now(),
         heartbeat: None,
         missed_heartbeats: 0,
-        stream: None,
+        streams: HashMap::new(),
     };
     let worker = Worker::spawn(move |stop| endpoint.run(stop));
     Ok(GbInstance {
         worker,
         status,
         device_id,
+        channels,
+        upstream,
+        platform_id,
+        transport,
         local,
+        profile,
     })
 }
 
@@ -215,10 +538,20 @@ impl DeviceInstance for GbInstance {
             }
             .into(),
             details: json!({
-                "device_id": self.device_id, "local_sip": self.local.to_string(),
+                "device_id": self.device_id,
+                "channels": self.channels.len(),
+                "upstream": self.upstream.to_string(),
+                "platform_id": self.platform_id,
+                "local_sip": self.local.to_string(),
                 "registration": if stopped { "stopped" } else { state.registration },
-                "registered": !stopped && state.registered, "streaming": !stopped && state.streaming,
-                "transport": "udp", "codec": "H264/PS"
+                "registered": !stopped && state.registered,
+                "streaming": !stopped && state.active_streams > 0,
+                "active_streams": if stopped { 0 } else { state.active_streams },
+                "transport": self.transport.as_str(),
+                "codec": "H264/PS",
+                "media_file": self.profile.clip.id,
+                "fps": self.profile.fps,
+                "bitrate_kbps": self.profile.effective_bitrate_kbps()
             }),
         }
     }
@@ -266,11 +599,13 @@ struct Registration {
 }
 
 struct Endpoint {
-    socket: UdpSocket,
+    link: SipLink,
     local: SocketAddrV4,
     operator: Operator,
     cfg: Config,
+    channels: Vec<String>,
     name: String,
+    profile: StreamProfile,
     status: Arc<Mutex<Status>>,
     call_id: String,
     from_tag: String,
@@ -281,49 +616,57 @@ struct Endpoint {
     heartbeat_at: Instant,
     heartbeat: Option<Transaction>,
     missed_heartbeats: u8,
-    stream: Option<Stream>,
+    streams: HashMap<String, Stream>,
 }
 
 impl Endpoint {
     async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<(), DriverError> {
-        let mut buf = vec![0; 65_535];
-        let mut tick = interval(FRAME_PERIOD);
+        let mut tick = interval(self.profile.frame_period());
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
-                result = self.socket.recv(&mut buf) => {
+                result = self.link.recv_message() => {
                     match result {
-                        Ok(n) if n <= MAX_SIP => {
-                            if let Some(message) = parse_sip(&buf[..n]) { self.handle(message).await; }
-                        }
-                        Ok(_) => {},
+                        Ok(Some(message)) => self.handle(message).await,
+                        Ok(None) => {},
                         Err(_) => {
-                            // A connected UDP socket may report ICMP port-unreachable.
-                            // Keep registration attempts bounded even if the platform is offline.
-                            tokio::time::sleep(FRAME_PERIOD).await;
+                            if self.operator.transport == SipTransport::Tcp {
+                                self.retry_registration();
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                if let Ok((new_link, new_local)) = SipLink::connect(&self.operator).await {
+                                    self.link = new_link;
+                                    self.local = new_local;
+                                }
+                            } else {
+                                tokio::time::sleep(self.profile.frame_period()).await;
+                            }
                         }
                     }
                 }
                 _ = tick.tick() => self.tick().await,
             }
         }
-        self.stream = None;
+        self.streams.clear();
         if self.registered {
-            let _ = timeout(Duration::from_secs(1), self.deregister(&mut buf)).await;
+            let _ = timeout(Duration::from_secs(1), self.deregister()).await;
         }
         Ok(())
+    }
+
+    fn active_stream_count(&self) -> usize {
+        self.streams.values().filter(|s| s.acked).count()
     }
 
     fn set_status(&self, registration: &'static str) {
         let mut status = self.status.lock().unwrap();
         status.registered = self.registered;
-        status.streaming = self.stream.as_ref().is_some_and(|s| s.acked);
+        status.active_streams = self.active_stream_count();
         status.registration = registration;
     }
 
     fn update_stream_status(&self) {
-        self.status.lock().unwrap().streaming = self.stream.as_ref().is_some_and(|s| s.acked);
+        self.status.lock().unwrap().active_streams = self.active_stream_count();
     }
 
     fn next_cseq(&mut self) -> u32 {
@@ -369,17 +712,26 @@ impl Endpoint {
                 self.heartbeat_at = now + HEARTBEAT_PERIOD;
             }
         }
-        if let Some(stream) = self.stream.as_mut()
-            && (now >= stream.deadline || (stream.acked && stream.frame().await.is_err()))
-        {
-            self.stream = None;
+
+        let mut dead = Vec::new();
+        for (call_id, stream) in &mut self.streams {
+            if now >= stream.deadline
+                || (stream.acked && stream.frame(&self.profile).await.is_err())
+            {
+                dead.push(call_id.clone());
+            }
+        }
+        if !dead.is_empty() {
+            for id in dead {
+                self.streams.remove(&id);
+            }
             self.update_stream_status();
         }
     }
 
     fn retry_registration(&mut self) {
         self.registered = false;
-        self.stream = None;
+        self.streams.clear();
         self.reg_pending = None;
         self.heartbeat = None;
         self.missed_heartbeats = 0;
@@ -422,8 +774,14 @@ impl Endpoint {
             "video-sim/0.1",
         );
         let aor = format!("<sip:{}@{}>", self.cfg.device_id, self.operator.domain);
-        if let Some((_, to)) = message.headers.iter_mut().find(|(key, _)| key == "To") {
-            *to = aor;
+        for (key, value) in &mut message.headers {
+            if key == "To" {
+                *value = aor.clone();
+            } else if key == "Via" && self.operator.transport == SipTransport::Tcp {
+                *value = value.replacen("SIP/2.0/UDP", "SIP/2.0/TCP", 1);
+            } else if key == "Contact" && self.operator.transport == SipTransport::Tcp {
+                *value = format!("<sip:{}@{};transport=tcp>", self.cfg.device_id, self.local);
+            }
         }
         message
     }
@@ -441,20 +799,17 @@ impl Endpoint {
         }
     }
 
-    async fn deregister(&mut self, buf: &mut [u8]) -> io::Result<()> {
+    async fn deregister(&mut self) -> io::Result<()> {
         let message = self.register_message(0, None);
         self.send(&message).await?;
         let tx = Transaction::new(&message);
         loop {
-            let n = self.socket.recv(buf).await?;
-            if n > MAX_SIP {
-                continue;
-            }
-            let Some(response) =
-                parse_sip(&buf[..n]).filter(|r| tx.matches(r) && r.method.is_none())
-            else {
+            let Some(response) = self.link.recv_message().await? else {
                 continue;
             };
+            if !(tx.matches(&response) && response.method.is_none()) {
+                continue;
+            }
             if response.status_code == Some(SipStatusCode::Unauthorized)
                 && self.operator.password.is_some()
                 && let Some(auth) = supported_challenge(&response)
@@ -466,22 +821,29 @@ impl Endpoint {
         }
     }
 
+    fn owns_uri(&self, uri: &str) -> Option<String> {
+        let id = uri
+            .strip_prefix("sip:")
+            .and_then(|s| s.split_once('@'))
+            .map(|(id, _)| id)?;
+        if id == self.cfg.device_id || self.channels.iter().any(|ch| ch == id) {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    }
+
     async fn handle(&mut self, message: SipMessage) {
         let Some(method) = message.method else {
             self.handle_response(message).await;
             return;
         };
-        // Only our exact device AOR or Contact may be addressed. A SIP header
-        // or request URI can never determine a network destination.
-        let to_device = |uri: &str| {
-            uri.strip_prefix("sip:")
-                .and_then(|s| s.split_once('@'))
-                .is_some_and(|(id, _)| id == self.cfg.device_id)
+        let Some(target_id) = message.uri.as_deref().and_then(|u| self.owns_uri(u)) else {
+            return;
         };
-        if !message.uri.as_deref().is_some_and(to_device)
-            || ["Via", "From", "To", "Call-ID", "CSeq"]
-                .iter()
-                .any(|h| message.get_header(h).is_none_or(str::is_empty))
+        if ["Via", "From", "To", "Call-ID", "CSeq"]
+            .iter()
+            .any(|h| message.get_header(h).is_none_or(str::is_empty))
         {
             return;
         }
@@ -498,9 +860,10 @@ impl Endpoint {
                 }
             }
             SipMethod::Message => self.query(&message).await,
-            SipMethod::Invite => self.invite(&message, cseq).await,
+            SipMethod::Invite => self.invite(&message, cseq, &target_id).await,
             SipMethod::Ack => {
-                if let Some(stream) = self.stream.as_mut()
+                if let Some(call_id) = message.get_header("Call-ID")
+                    && let Some(stream) = self.streams.get_mut(call_id)
                     && stream.matches(&message)
                     && stream.invite_cseq == cseq
                     && !stream.acked
@@ -511,12 +874,13 @@ impl Endpoint {
                 }
             }
             SipMethod::Bye => {
+                let call_id = message.get_header("Call-ID").unwrap_or_default().to_owned();
                 let matched = self
-                    .stream
-                    .as_ref()
+                    .streams
+                    .get(&call_id)
                     .is_some_and(|s| s.matches(&message) && s.acked && cseq > s.invite_cseq);
                 if matched {
-                    self.stream = None;
+                    self.streams.remove(&call_id);
                     self.update_stream_status();
                 }
                 let status = if matched {
@@ -608,14 +972,31 @@ impl Endpoint {
         };
         let id = &self.cfg.device_id;
         let name = xml_name(&self.name);
+        let channel_count = self.channels.len();
         let data = match command.as_str() {
-            "Catalog" => format!(
-                "<SumNum>1</SumNum><DeviceList Num=\"1\"><Item><DeviceID>{id}</DeviceID><Name>{name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><Status>ON</Status></Item></DeviceList>",
-                &id[..6]
-            ),
+            "Catalog" => {
+                let mut items = String::new();
+                for (idx, ch_id) in self.channels.iter().enumerate() {
+                    let ch_name = if channel_count == 1 {
+                        name.clone()
+                    } else {
+                        format!("{name}-CH{:02}", idx + 1)
+                    };
+                    items.push_str(&format!(
+                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><Status>ON</Status></Item>",
+                        &ch_id[..6]
+                    ));
+                }
+                format!(
+                    "<SumNum>{channel_count}</SumNum><DeviceList Num=\"{channel_count}\">{items}</DeviceList>"
+                )
+            }
             "DeviceInfo" => format!(
-                "<Result>OK</Result><DeviceName>{name}</DeviceName><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Firmware>0.1</Firmware><Channel>1</Channel>"
+                "<Result>OK</Result><DeviceName>{name}</DeviceName><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Firmware>0.1</Firmware><Channel>{channel_count}</Channel>"
             ),
+            "DeviceStatus" => {
+                "<Result>OK</Result><Online>ONLINE</Online><Status>OK</Status>".into()
+            }
             _ => {
                 let _ = self.send(&reply(message, "501 Not Implemented")).await;
                 return;
@@ -640,7 +1021,11 @@ impl Endpoint {
         let headers = [
             (
                 "Via",
-                format!("SIP/2.0/UDP {local};rport;branch={}", random_branch()),
+                format!(
+                    "SIP/2.0/{} {local};rport;branch={}",
+                    self.operator.transport.via_proto(),
+                    random_branch()
+                ),
             ),
             ("From", format!("<sip:{id}@{domain}>;tag={}", random_tag())),
             ("To", format!("<{uri}>")),
@@ -667,17 +1052,22 @@ impl Endpoint {
         }
     }
 
-    async fn invite(&mut self, message: &SipMessage, cseq: u32) {
-        if let Some(stream) = self.stream.as_ref() {
-            if stream.invite.matches(message) {
-                let _ = self.send(&stream.response).await;
+    async fn invite(&mut self, message: &SipMessage, cseq: u32, target_id: &str) {
+        let call_id = message.get_header("Call-ID").unwrap_or_default().to_owned();
+        if let Some(existing) = self.streams.get(&call_id) {
+            if existing.invite.matches(message) {
+                let _ = self.send(&existing.response.clone()).await;
             } else {
                 let _ = self.send(&reply(message, "486 Busy Here")).await;
             }
             return;
         }
+        if self.streams.len() >= self.channels.len() {
+            let _ = self.send(&reply(message, "486 Busy Here")).await;
+            return;
+        }
         let offered = media_offer(message, self.operator.upstream);
-        let Some((destination, ssrc)) = offered else {
+        let Some((destination, ssrc, is_tcp_media)) = offered else {
             let _ = self.send(&reply(message, "488 Not Acceptable Here")).await;
             return;
         };
@@ -698,31 +1088,52 @@ impl Endpoint {
         let Some(invite) = transaction(message) else {
             return;
         };
-        let media = async {
-            let media = UdpSocket::bind(SocketAddrV4::new(*self.local.ip(), 0)).await?;
-            media.connect(destination).await?;
-            Ok::<_, io::Error>(media)
-        }
-        .await;
-        let Ok(socket) = media else {
-            let _ = self
-                .send(&reply(message, "500 Server Internal Error"))
-                .await;
-            return;
+
+        let (media_sink, port, media_proto, extra_sdp) = if is_tcp_media {
+            let Ok(Ok(tcp)) = timeout(CONNECT_WINDOW, TcpStream::connect(destination)).await else {
+                let _ = self
+                    .send(&reply(message, "500 Server Internal Error"))
+                    .await;
+                return;
+            };
+            let _ = tcp.set_nodelay(true);
+            let Ok(local_addr) = tcp.local_addr() else {
+                return;
+            };
+            (
+                MediaSink::Tcp(tcp),
+                local_addr.port(),
+                "TCP/RTP/AVP",
+                "a=setup:active\r\na=connection:new\r\n",
+            )
+        } else {
+            let media = async {
+                let media = UdpSocket::bind(SocketAddrV4::new(*self.local.ip(), 0)).await?;
+                media.connect(destination).await?;
+                Ok::<_, io::Error>(media)
+            }
+            .await;
+            let Ok(socket) = media else {
+                let _ = self
+                    .send(&reply(message, "500 Server Internal Error"))
+                    .await;
+                return;
+            };
+            let Ok(media_addr) = socket.local_addr() else {
+                return;
+            };
+            (MediaSink::Udp(socket), media_addr.port(), "RTP/AVP", "")
         };
-        let Ok(media_addr) = socket.local_addr() else {
-            return;
-        };
-        let id = &self.cfg.device_id;
+
         let ip = self.local.ip();
-        let port = media_addr.port();
         let tag = rand::random::<u32>();
+        let bitrate = self.profile.effective_bitrate_kbps();
         let sdp = format!(
-            "v=0\r\no={id} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\ny={ssrc:010}\r\n"
+            "v=0\r\no={target_id} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nb=AS:{bitrate}\r\nt=0 0\r\nm=video {port} {media_proto} 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{extra_sdp}y={ssrc:010}\r\n"
         );
         let response = build_invite_response(
             message,
-            id,
+            target_id,
             &sdp,
             tag,
             cseq,
@@ -730,29 +1141,48 @@ impl Endpoint {
             self.local.port(),
         );
         if self.send(&response).await.is_ok() {
-            self.stream = Some(Stream {
-                invite,
-                invite_cseq: cseq,
-                from_tag: from_tag.to_owned(),
-                to_tag: tag.to_string(),
-                response,
-                socket,
-                packetizer: RtpPacketizer::new(rand::random(), ssrc),
-                acked: false,
-                deadline: Instant::now() + ACK_WINDOW,
-                index: 0,
-                timestamp: 0,
-            });
+            self.streams.insert(
+                call_id,
+                Stream {
+                    invite,
+                    invite_cseq: cseq,
+                    from_tag: from_tag.to_owned(),
+                    to_tag: tag.to_string(),
+                    response,
+                    sink: media_sink,
+                    packetizer: RtpPacketizer::new(rand::random(), ssrc),
+                    acked: false,
+                    deadline: Instant::now() + ACK_WINDOW,
+                    index: 0,
+                    timestamp: 0,
+                },
+            );
         }
     }
 
-    async fn send(&self, message: &SipMessage) -> io::Result<()> {
-        timeout(
-            SEND_WINDOW,
-            self.socket.send(message.serialize().as_bytes()),
-        )
-        .await??;
-        Ok(())
+    async fn send(&mut self, message: &SipMessage) -> io::Result<()> {
+        self.link.send(message.serialize().as_bytes()).await
+    }
+}
+
+enum MediaSink {
+    Udp(UdpSocket),
+    Tcp(TcpStream),
+}
+
+impl MediaSink {
+    async fn send_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Udp(socket) => {
+                socket.send(packet).await?;
+                Ok(())
+            }
+            Self::Tcp(stream) => {
+                let len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
+                stream.write_all(&len.to_be_bytes()).await?;
+                stream.write_all(&packet[..usize::from(len)]).await
+            }
+        }
     }
 }
 
@@ -762,7 +1192,7 @@ struct Stream {
     from_tag: String,
     to_tag: String,
     response: SipMessage,
-    socket: UdpSocket,
+    sink: MediaSink,
     packetizer: RtpPacketizer,
     acked: bool,
     deadline: Instant,
@@ -779,24 +1209,20 @@ impl Stream {
                 == Some(self.to_tag.as_str())
     }
 
-    async fn frame(&mut self) -> io::Result<()> {
-        let unit = &sample()[self.index];
-        let ps = mux_h264_to_ps(
-            &unit.nalus,
-            unit.is_key_frame,
-            self.timestamp,
-            self.timestamp,
-        );
+    async fn frame(&mut self, profile: &StreamProfile) -> io::Result<()> {
+        let (nalus, is_key_frame) = profile.frame_nalus(self.index);
+        let slices: Vec<&[u8]> = nalus.iter().map(Vec::as_slice).collect();
+        let ps = mux_h264_to_ps(&slices, is_key_frame, self.timestamp, self.timestamp);
         let packets = self.packetizer.program_stream(&ps, self.timestamp as u32);
         timeout(SEND_WINDOW, async {
             for packet in packets {
-                self.socket.send(&packet).await?;
+                self.sink.send_packet(&packet).await?;
             }
             Ok::<_, io::Error>(())
         })
         .await??;
-        self.index = (self.index + 1) % sample().len();
-        self.timestamp += u64::from(RTP_TICKS_PER_FRAME);
+        self.index = (self.index + 1) % profile.clip.units.len();
+        self.timestamp += u64::from(profile.rtp_ticks_per_frame());
         Ok(())
     }
 }
@@ -897,7 +1323,7 @@ fn supported_challenge(message: &SipMessage) -> Option<DigestAuthParams> {
     Some(auth)
 }
 
-fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAddrV4, u32)> {
+fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAddrV4, u32, bool)> {
     if !message
         .get_header("Content-Type")?
         .split(';')
@@ -931,8 +1357,9 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAd
         return None;
     }
     let media = &offer.media[0];
+    let is_tcp = media.proto.eq_ignore_ascii_case("TCP/RTP/AVP");
     if media.media_type != "video"
-        || !media.proto.eq_ignore_ascii_case("RTP/AVP")
+        || (!media.proto.eq_ignore_ascii_case("RTP/AVP") && !is_tcp)
         || !media.payload_types.contains(&96)
         || media.port < 1024
         || media.attributes.iter().any(|(k, v)| {
@@ -944,7 +1371,11 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAd
     {
         return None;
     }
-    Some((SocketAddrV4::new(*upstream.ip(), media.port), offer.ssrc?))
+    Some((
+        SocketAddrV4::new(*upstream.ip(), media.port),
+        offer.ssrc?,
+        is_tcp,
+    ))
 }
 
 fn query_fields(body: &str, id: &str) -> Option<(String, u32)> {

@@ -26,6 +26,39 @@ export interface DeviceState {
   details: unknown
 }
 
+export interface DeviceWithState extends Device {
+  state: DeviceState
+}
+
+export interface PagedDevices {
+  items: DeviceWithState[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
+  counts_by_driver: Record<string, number>
+  total_all: number
+  running_count: number
+}
+
+export interface GbSettings {
+  upstream: string
+  platform_id: string
+  domain: string
+  password: string
+  transport: 'udp' | 'tcp' | string
+}
+
+export interface MediaFileInfo {
+  id: string
+  name: string
+  builtin: boolean
+  size_bytes: number
+  frames: number
+  native_fps: number
+  natural_bitrate_kbps: number
+}
+
 export interface Health {
   status: string
 }
@@ -37,19 +70,23 @@ export interface McpInfo {
 
 export type Readout<T> = { data: T; error?: never } | { error: string; data?: never }
 
-async function request<T>(path: string, method = 'GET', body?: JsonObject, signal?: AbortSignal): Promise<T> {
+export type StatusTone = 'good' | 'info' | 'warning' | 'muted'
+
+async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/api/v1${path}`, {
       method,
-      headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+      headers: body === undefined
+        ? { Accept: 'application/json' }
+        : { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
       cache: 'no-store',
     })
   } catch (error) {
     if (signal?.aborted) throw error
-    throw new Error('无法连接仿真服务，请检查服务是否已启动。')
+    throw new Error('无法连接本地仿真服务，请确认服务已启动')
   }
 
   const text = await response.text()
@@ -57,13 +94,41 @@ async function request<T>(path: string, method = 'GET', body?: JsonObject, signa
   try {
     value = text ? JSON.parse(text) : undefined
   } catch {
-    if (response.ok) throw new Error('服务返回的内容不是有效 JSON。')
+    if (response.ok) throw new Error('服务返回格式异常')
+  }
+
+  if (!response.ok) {
+    const raw = isObject(value) && typeof value.error === 'string' ? value.error : undefined
+    throw new Error(raw || `请求失败 (${response.status})`)
+  }
+  return value as T
+}
+
+async function uploadBinary<T>(path: string, file: File): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`/api/v1${path}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'X-Filename': encodeURIComponent(file.name),
+      },
+      body: file,
+      cache: 'no-store',
+    })
+  } catch {
+    throw new Error('上传失败，无法连接本地仿真服务')
+  }
+  const text = await response.text()
+  let value: unknown
+  try {
+    value = text ? JSON.parse(text) : undefined
+  } catch {
+    // ignore
   }
   if (!response.ok) {
-    const message = isObject(value) && typeof value.error === 'string' ? value.error : undefined
-    throw new Error(message || (response.status >= 500
-      ? `仿真服务暂不可用（HTTP ${response.status}）。`
-      : `请求失败（HTTP ${response.status}）。`))
+    const raw = isObject(value) && typeof value.error === 'string' ? value.error : undefined
+    throw new Error(raw || `上传失败 (${response.status})`)
   }
   return value as T
 }
@@ -76,13 +141,31 @@ export const api = {
   health: (signal?: AbortSignal) => request<Health>('/health', 'GET', undefined, signal),
   mcpInfo: (signal?: AbortSignal) => request<McpInfo>('/mcp/info', 'GET', undefined, signal),
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
-  devices: (signal?: AbortSignal) => request<Device[] | null>('/devices', 'GET', undefined, signal),
+  devicesPaged: (
+    params: { page: number; pageSize: number; driver?: string; q?: string },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('page', String(params.page))
+    qs.set('page_size', String(params.pageSize))
+    if (params.driver) qs.set('driver', params.driver)
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    return request<PagedDevices>(`/devices?${qs.toString()}`, 'GET', undefined, signal)
+  },
   state: (id: string, signal?: AbortSignal) => request<DeviceState>(`${devicePath(id)}/state`, 'GET', undefined, signal),
-  create: (device: { name: string; driver: string; config: JsonObject }) => request<unknown>('/devices', 'POST', device),
-  start: (id: string) => request<unknown>(`${devicePath(id)}/start`, 'POST'),
-  stop: (id: string) => request<unknown>(`${devicePath(id)}/stop`, 'POST'),
-  remove: (id: string) => request<unknown>(devicePath(id), 'DELETE'),
-  action: (id: string, action: string, input: JsonObject) => request<unknown>(`${devicePath(id)}/actions/${encodeURIComponent(action)}`, 'POST', input),
+  create: (device: { name: string; driver: string; config: JsonObject }) => request<Device>('/devices', 'POST', device),
+  update: (id: string, patch: { name?: string; config?: JsonObject }) => request<Device>(devicePath(id), 'PUT', patch),
+  start: (id: string) => request<DeviceState>(`${devicePath(id)}/start`, 'POST'),
+  stop: (id: string) => request<DeviceState>(`${devicePath(id)}/stop`, 'POST'),
+  remove: (id: string) => request<void>(devicePath(id), 'DELETE'),
+  action: (id: string, action: string, input: JsonObject) =>
+    request<unknown>(`${devicePath(id)}/actions/${encodeURIComponent(action)}`, 'POST', input),
+  gbSettings: (signal?: AbortSignal) => request<GbSettings>('/settings/gb28181', 'GET', undefined, signal),
+  saveGbSettings: (settings: GbSettings) => request<GbSettings>('/settings/gb28181', 'PUT', settings),
+  media: (signal?: AbortSignal) => request<MediaFileInfo[]>('/media', 'GET', undefined, signal),
+  uploadMedia: (file: File) =>
+    uploadBinary<MediaFileInfo>(`/media?filename=${encodeURIComponent(file.name)}`, file),
+  deleteMedia: (id: string) => request<void>(`/media/${encodeURIComponent(id)}`, 'DELETE'),
 }
 
 export function isObject(value: unknown): value is JsonObject {
@@ -90,35 +173,41 @@ export function isObject(value: unknown): value is JsonObject {
 }
 
 export function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : '请求失败，请重试。'
-}
-
-export function parseObject(text: string): JsonObject {
-  let value: unknown
-  try {
-    value = JSON.parse(text)
-  } catch {
-    throw new Error('请输入有效的 JSON，例如 {}。')
-  }
-  if (!isObject(value)) throw new Error('请求体必须是 JSON 对象，不能是数组、null 或单个值。')
-  return value
+  return error instanceof Error ? error.message : '操作失败，请重试'
 }
 
 export function jsonText(value: unknown) {
   return JSON.stringify(value ?? null, null, 2)
 }
 
-export function deviceStatus(readout?: Readout<DeviceState>): { label: string; tone: string } {
-  if (!readout) return { label: '等待读取', tone: 'muted' }
-  if (readout.error) return { label: '读取失败', tone: 'warning' }
-  const raw = readout.data?.status || ''
-  switch (raw.toLowerCase()) {
-    case 'running': return { label: '运行中', tone: 'good' }
-    case 'stopped': return { label: '已停止', tone: 'muted' }
-    case 'created': return { label: '已创建', tone: 'muted' }
-    case 'starting': return { label: '启动中', tone: 'info' }
-    case 'stopping': return { label: '停止中', tone: 'info' }
-    case 'error': case 'failed': return { label: '异常', tone: 'warning' }
-    default: return { label: raw || '未返回状态', tone: 'muted' }
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function deviceStatus(readout?: Readout<DeviceState>): { label: string; tone: StatusTone; live: boolean; busy: boolean } {
+  if (!readout) return { label: '读取中', tone: 'muted', live: false, busy: false }
+  if (readout.error || !readout.data) return { label: '异常', tone: 'warning', live: false, busy: false }
+  const raw = (readout.data.status || '').toLowerCase()
+  const details = isObject(readout.data.details) ? readout.data.details : undefined
+
+  if (raw === 'running') {
+    if (details?.streaming === true) {
+      return { label: '推流中', tone: 'good', live: true, busy: false }
+    }
+    if (details?.registered === true) {
+      return { label: '已注册', tone: 'good', live: true, busy: false }
+    }
+    return { label: '运行中', tone: 'good', live: true, busy: false }
   }
+  if (raw === 'starting') {
+    const reg = typeof details?.registration === 'string' ? details.registration : ''
+    if (reg === 'retrying') return { label: '重试注册', tone: 'info', live: false, busy: true }
+    if (reg === 'registering') return { label: '注册中', tone: 'info', live: false, busy: true }
+    return { label: '启动中', tone: 'info', live: false, busy: true }
+  }
+  if (raw === 'stopping') return { label: '停止中', tone: 'info', live: false, busy: true }
+  if (raw === 'error' || raw === 'failed') return { label: '异常', tone: 'warning', live: false, busy: false }
+  return { label: '已停止', tone: 'muted', live: false, busy: false }
 }

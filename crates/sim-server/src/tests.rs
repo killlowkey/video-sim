@@ -17,16 +17,25 @@ fn request(method: Method, uri: &str, value: Option<Value>) -> Request {
 }
 
 async fn body(response: Response) -> Value {
-    serde_json::from_slice(&to_bytes(response.into_body(), 32 * 1024).await.unwrap()).unwrap()
+    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
 }
 
 #[tokio::test]
 async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
+    let gb_settings = Arc::new(RwLock::new(GbSettings::default()));
+    let media = Arc::new(MediaLibrary::in_memory());
     let mut registry = DriverRegistry::default();
     registry.register(Arc::new(TemplateDriver))?;
+    for driver in sim_proto::drivers_with_context(Arc::clone(&gb_settings), Arc::clone(&media)) {
+        registry.register(driver)?;
+    }
     let engine = Arc::new(Engine::new(registry, Repository::in_memory().await?));
     let app = app(
-        engine,
+        api::ApiState {
+            engine,
+            gb_settings,
+            media,
+        },
         None,
         CancellationToken::new(),
         "127.0.0.1".into(),
@@ -60,6 +69,92 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         .headers_mut()
         .insert(header::HOST, "foreign.invalid:8080".parse()?);
     assert_eq!(app.clone().oneshot(bad_host).await?.status(), 403);
+
+    // Save global GB28181 settings via REST API
+    let gb_res = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/settings/gb28181",
+            Some(json!({
+                "upstream": "127.0.0.1:5060",
+                "platform_id": "34020000002000000001",
+                "domain": "3402000000",
+                "password": "secret",
+                "transport": "tcp"
+            })),
+        ))
+        .await?;
+    assert_eq!(gb_res.status(), 200);
+    assert_eq!(body(gb_res).await["transport"], "tcp");
+
+    // Upload an Annex-B H.264 file (>0 bytes) to /api/v1/media
+    let sample_bytes = include_bytes!("../../sim-media/assets/sample.h264");
+    let upload_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/media?filename=demo.h264")
+        .header(header::HOST, "127.0.0.1:8080")
+        .body(Body::from(sample_bytes.as_slice()))
+        .unwrap();
+    let up_res = app.clone().oneshot(upload_req).await?;
+    assert_eq!(up_res.status(), 201);
+    assert_eq!(body(up_res).await["frames"], 20);
+
+    // Create ONVIF device using uploaded file & custom bitrate
+    let onvif_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            path,
+            Some(json!({
+                "name": "ONVIF测试球机",
+                "driver": "onvif",
+                "config": {
+                    "channels": 2,
+                    "media_file": "demo.h264",
+                    "fps": 15,
+                    "bitrate_kbps": 1024
+                }
+            })),
+        ))
+        .await?;
+    assert_eq!(onvif_res.status(), 201);
+    let onvif_dev = body(onvif_res).await;
+    let onvif_id = onvif_dev["id"].as_str().unwrap().to_owned();
+
+    let started = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("{path}/{onvif_id}/start"),
+            None,
+        ))
+        .await?;
+    assert_eq!(started.status(), 200);
+    let snap = body(started).await;
+    assert_eq!(snap["status"], "running");
+    assert_eq!(snap["details"]["media_file"], "demo.h264");
+    assert_eq!(snap["details"]["fps"], 15);
+
+    // Paginated list returns items + counts + live states
+    let paged_res = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/api/v1/devices?page=1&page_size=10",
+            None,
+        ))
+        .await?;
+    assert_eq!(paged_res.status(), 200);
+    let paged = body(paged_res).await;
+    assert_eq!(paged["total"], 1);
+    assert_eq!(paged["running_count"], 1);
+
+    let _ = app
+        .clone()
+        .oneshot(request(Method::DELETE, &format!("{path}/{onvif_id}"), None))
+        .await?;
+
     let response = app
         .clone()
         .oneshot(request(Method::POST, path, Some(input)))

@@ -1,15 +1,20 @@
-//! Embedded, locally generated H.264 test pattern and RTP packetization.
+//! Embedded and user-supplied H.264 streams, rate control, and RTP packetization.
 //!
-//! The sample is 320×180 constrained baseline, 10 fps, 20 access units,
-//! starting with two closed GOPs. Generated at development time with:
-//! `ffmpeg -f lavfi -i testsrc2=size=320x180:rate=10 -frames:v 20 -pix_fmt yuv420p -c:v libx264 -profile:v baseline -preset veryfast -tune zerolatency -x264-params keyint=10:min-keyint=10:scenecut=0:aud=1:repeat-headers=1 -f h264 assets/sample.h264`
+//! The embedded sample is 320×180 constrained baseline, 10 fps, 20 access units,
+//! starting with two closed GOPs.
 
-use std::sync::OnceLock;
+mod mp4;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 const SAMPLE: &[u8] = include_bytes!("../assets/sample.h264");
+pub const BUILTIN_ID: &str = "builtin";
 pub const FPS: u32 = 10;
 pub const FRAME_PERIOD: Duration = Duration::from_millis(1000 / FPS as u64);
 pub const RTP_TICKS_PER_FRAME: u32 = 90_000 / FPS;
@@ -17,10 +22,93 @@ pub const RTP_PAYLOAD_TYPE: u8 = 96;
 pub const RTP_HEADER_LEN: usize = 12;
 // 1212 byte RTP datagrams fit a typical 1500-byte MTU with UDP/IP headers.
 const MAX_PAYLOAD: usize = 1200;
+const MAX_FILLER_BYTES: usize = 256 * 1024;
 
 pub struct AccessUnit {
     pub nalus: Vec<&'static [u8]>,
     pub is_key_frame: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OwnedAccessUnit {
+    pub nalus: Vec<Vec<u8>>,
+    pub is_key_frame: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaClip {
+    pub id: String,
+    pub name: String,
+    pub units: Vec<OwnedAccessUnit>,
+    pub native_fps: u32,
+    pub fmtp: String,
+    pub natural_bitrate_kbps: u32,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaEntry {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub size_bytes: u64,
+    pub frames: usize,
+    pub native_fps: u32,
+    pub natural_bitrate_kbps: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamProfile {
+    pub clip: Arc<MediaClip>,
+    pub fps: u32,
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl StreamProfile {
+    pub fn new(clip: Arc<MediaClip>, fps: Option<u32>, bitrate_kbps: Option<u32>) -> Self {
+        let fps = fps.unwrap_or(clip.native_fps).clamp(1, 60);
+        let bitrate_kbps = bitrate_kbps.filter(|&b| b > 0);
+        Self {
+            clip,
+            fps,
+            bitrate_kbps,
+        }
+    }
+
+    pub fn frame_period(&self) -> Duration {
+        Duration::from_micros(1_000_000 / u64::from(self.fps))
+    }
+
+    pub fn rtp_ticks_per_frame(&self) -> u32 {
+        (90_000 / self.fps).max(1)
+    }
+
+    pub fn effective_bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps
+            .unwrap_or(self.clip.natural_bitrate_kbps)
+            .max(1)
+    }
+
+    /// Returns NAL units for the given frame index, appending a standard H.264 Filler Data
+    /// NAL unit (type 12) when a higher target bitrate is configured.
+    pub fn frame_nalus(&self, index: usize) -> (Vec<Vec<u8>>, bool) {
+        let unit = &self.clip.units[index % self.clip.units.len()];
+        let mut nalus = unit.nalus.clone();
+        if let Some(target_kbps) = self.bitrate_kbps {
+            let target_bytes = (u64::from(target_kbps) * 1000 / 8 / u64::from(self.fps)) as usize;
+            let current_bytes: usize = nalus.iter().map(|n| n.len() + 4).sum();
+            if target_bytes > current_bytes + 8 {
+                let pad = (target_bytes - current_bytes).min(MAX_FILLER_BYTES);
+                let mut filler = vec![0xff; pad];
+                filler[0] = 0x0c; // H.264 Filler Data NAL (nal_unit_type = 12)
+                if let Some(last) = filler.last_mut() {
+                    *last = 0x80; // rbsp_trailing_bits
+                }
+                nalus.push(filler);
+            }
+        }
+        (nalus, unit.is_key_frame)
+    }
 }
 
 /// The closed-GOP sample can restart at index zero without a discontinuity in RTP time.
@@ -44,7 +132,30 @@ pub fn sample() -> &'static [AccessUnit] {
     })
 }
 
-fn annex_b_nalus(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn builtin_clip() -> Arc<MediaClip> {
+    static CLIP: OnceLock<Arc<MediaClip>> = OnceLock::new();
+    Arc::clone(CLIP.get_or_init(|| {
+        let units: Vec<OwnedAccessUnit> = sample()
+            .iter()
+            .map(|u| OwnedAccessUnit {
+                nalus: u.nalus.iter().map(|n| n.to_vec()).collect(),
+                is_key_frame: u.is_key_frame,
+            })
+            .collect();
+        let natural_bitrate_kbps = estimate_bitrate_kbps(&units, FPS);
+        Arc::new(MediaClip {
+            id: BUILTIN_ID.into(),
+            name: "内置测试流 (H.264 320×180)".into(),
+            units,
+            native_fps: FPS,
+            fmtp: h264_fmtp().to_owned(),
+            natural_bitrate_kbps,
+            size_bytes: SAMPLE.len() as u64,
+        })
+    }))
+}
+
+fn annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     // Recognize both the 3- and 4-byte prefixes and exclude Annex B trailing zeros.
     let starts: Vec<_> = data
         .windows(3)
@@ -66,8 +177,333 @@ fn annex_b_nalus(data: &[u8]) -> impl Iterator<Item = &[u8]> {
             }
             (start < end).then(|| &data[start..end])
         })
-        .collect::<Vec<_>>()
-        .into_iter()
+        .collect()
+}
+
+fn format_fmtp(sps: &[u8], pps: &[u8]) -> String {
+    let (p0, p1, p2) = if sps.len() >= 4 {
+        (sps[1], sps[2], sps[3])
+    } else {
+        (0x42, 0xe0, 0x1e)
+    };
+    format!(
+        "packetization-mode=1;profile-level-id={p0:02X}{p1:02X}{p2:02X};sprop-parameter-sets={},{}",
+        STANDARD.encode(sps),
+        STANDARD.encode(pps)
+    )
+}
+
+fn estimate_bitrate_kbps(units: &[OwnedAccessUnit], fps: u32) -> u32 {
+    if units.is_empty() {
+        return 0;
+    }
+    let total_bytes: u64 = units
+        .iter()
+        .flat_map(|u| u.nalus.iter())
+        .map(|n| (n.len() + 4) as u64)
+        .sum();
+    let kbps = (total_bytes * 8 * u64::from(fps)) / (units.len() as u64 * 1000);
+    (kbps as u32).max(1)
+}
+
+pub fn parse_media_bytes(id: String, name: String, data: &[u8]) -> Result<MediaClip, String> {
+    if data.is_empty() {
+        return Err("媒体文件为空".into());
+    }
+    if mp4::looks_like_mp4(data) {
+        let extracted = mp4::extract_h264(data)?;
+        let fmtp = format_fmtp(&extracted.sps, &extracted.pps);
+        let natural_bitrate_kbps = estimate_bitrate_kbps(&extracted.units, extracted.native_fps);
+        return Ok(MediaClip {
+            id,
+            name,
+            units: extracted.units,
+            native_fps: extracted.native_fps,
+            fmtp,
+            natural_bitrate_kbps,
+            size_bytes: data.len() as u64,
+        });
+    }
+    parse_annex_b(id, name, data)
+}
+
+fn parse_annex_b(id: String, name: String, data: &[u8]) -> Result<MediaClip, String> {
+    let nalus = annex_b_nalus(data);
+    if nalus.is_empty() {
+        return Err(
+            "未检测到有效的 H.264 码流（请上传 .h264/.264 或 H.264 编码的 .mp4 文件）".into(),
+        );
+    }
+    let has_aud = nalus.iter().any(|n| n[0] & 31 == 9);
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut units: Vec<OwnedAccessUnit> = Vec::new();
+    let mut current: Vec<Vec<u8>> = Vec::new();
+    let mut current_has_vcl = false;
+    let mut current_is_key = false;
+
+    for nalu in nalus {
+        let nalu_type = nalu[0] & 31;
+        if nalu_type == 7 && sps.is_none() {
+            sps = Some(nalu.to_vec());
+        } else if nalu_type == 8 && pps.is_none() {
+            pps = Some(nalu.to_vec());
+        }
+
+        let starts_new = if has_aud {
+            nalu_type == 9 && !current.is_empty()
+        } else {
+            matches!(nalu_type, 1 | 5 | 6..=8) && current_has_vcl
+        };
+
+        if starts_new && current_has_vcl {
+            units.push(OwnedAccessUnit {
+                nalus: std::mem::take(&mut current),
+                is_key_frame: current_is_key,
+            });
+            current_has_vcl = false;
+            current_is_key = false;
+        }
+
+        if matches!(nalu_type, 1 | 5) {
+            current_has_vcl = true;
+            current_is_key |= nalu_type == 5;
+        }
+        current.push(nalu.to_vec());
+    }
+
+    if current_has_vcl {
+        units.push(OwnedAccessUnit {
+            nalus: current,
+            is_key_frame: current_is_key,
+        });
+    }
+
+    let sps = sps.ok_or_else(|| "H.264 码流缺少 SPS 参数集".to_owned())?;
+    let pps = pps.ok_or_else(|| "H.264 码流缺少 PPS 参数集".to_owned())?;
+    if units.is_empty() {
+        return Err("H.264 码流中未找到视频帧".into());
+    }
+
+    // Ensure keyframes carry SPS/PPS so clients joining mid-loop can decode immediately.
+    for unit in &mut units {
+        if unit.is_key_frame {
+            let has_sps = unit.nalus.iter().any(|n| n[0] & 31 == 7);
+            let has_pps = unit.nalus.iter().any(|n| n[0] & 31 == 8);
+            if !has_pps {
+                unit.nalus.insert(0, pps.clone());
+            }
+            if !has_sps {
+                unit.nalus.insert(0, sps.clone());
+            }
+        }
+    }
+
+    let native_fps = 25;
+    let fmtp = format_fmtp(&sps, &pps);
+    let natural_bitrate_kbps = estimate_bitrate_kbps(&units, native_fps);
+
+    Ok(MediaClip {
+        id,
+        name,
+        units,
+        native_fps,
+        fmtp,
+        natural_bitrate_kbps,
+        size_bytes: data.len() as u64,
+    })
+}
+
+/// Disk-backed media library with in-memory parsed clip cache.
+pub struct MediaLibrary {
+    dir: Option<PathBuf>,
+    cache: RwLock<HashMap<String, Arc<MediaClip>>>,
+}
+
+impl MediaLibrary {
+    pub fn open(dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建媒体目录: {e}"))?;
+        let lib = Self {
+            dir: Some(dir),
+            cache: RwLock::new(HashMap::new()),
+        };
+        lib.scan_existing();
+        Ok(lib)
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            dir: None,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn scan_existing(&self) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(clip) =
+                    parse_media_bytes(file_name.to_owned(), file_name.to_owned(), &bytes)
+            {
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert(file_name.to_owned(), Arc::new(clip));
+            }
+        }
+    }
+
+    pub fn list(&self) -> Vec<MediaEntry> {
+        let builtin = builtin_clip();
+        let mut items = vec![MediaEntry {
+            id: builtin.id.clone(),
+            name: builtin.name.clone(),
+            builtin: true,
+            size_bytes: builtin.size_bytes,
+            frames: builtin.units.len(),
+            native_fps: builtin.native_fps,
+            natural_bitrate_kbps: builtin.natural_bitrate_kbps,
+        }];
+        let mut custom: Vec<MediaEntry> = self
+            .cache
+            .read()
+            .unwrap()
+            .values()
+            .map(|clip| MediaEntry {
+                id: clip.id.clone(),
+                name: clip.name.clone(),
+                builtin: false,
+                size_bytes: clip.size_bytes,
+                frames: clip.units.len(),
+                native_fps: clip.native_fps,
+                natural_bitrate_kbps: clip.natural_bitrate_kbps,
+            })
+            .collect();
+        custom.sort_by(|a, b| a.name.cmp(&b.name));
+        items.extend(custom);
+        items
+    }
+
+    pub fn save(&self, raw_filename: &str, bytes: &[u8]) -> Result<MediaEntry, String> {
+        let safe_name = sanitize_filename(raw_filename)?;
+        let clip = Arc::new(parse_media_bytes(
+            safe_name.clone(),
+            safe_name.clone(),
+            bytes,
+        )?);
+        if let Some(dir) = &self.dir {
+            fs::write(dir.join(&safe_name), bytes).map_err(|e| format!("保存媒体文件失败: {e}"))?;
+        }
+        let entry = MediaEntry {
+            id: clip.id.clone(),
+            name: clip.name.clone(),
+            builtin: false,
+            size_bytes: clip.size_bytes,
+            frames: clip.units.len(),
+            native_fps: clip.native_fps,
+            natural_bitrate_kbps: clip.natural_bitrate_kbps,
+        };
+        self.cache.write().unwrap().insert(safe_name, clip);
+        Ok(entry)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
+        if id == BUILTIN_ID {
+            return Err("内置测试流不可删除".into());
+        }
+        let safe = sanitize_filename(id)?;
+        let existed = self.cache.write().unwrap().remove(&safe).is_some();
+        if let Some(dir) = &self.dir {
+            let path = dir.join(&safe);
+            if path.exists() {
+                fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
+                return Ok(true);
+            }
+        }
+        Ok(existed)
+    }
+
+    pub fn resolve(&self, media_file: Option<&str>) -> Result<Arc<MediaClip>, String> {
+        let Some(name) = media_file.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(builtin_clip());
+        };
+        if name == BUILTIN_ID {
+            return Ok(builtin_clip());
+        }
+        if let Some(cached) = self.cache.read().unwrap().get(name) {
+            return Ok(Arc::clone(cached));
+        }
+        // Also allow loading from an existing local path if the operator passed a path.
+        if let Some(dir) = &self.dir {
+            let safe = sanitize_filename(name);
+            if let Ok(safe_name) = safe {
+                let candidate = dir.join(&safe_name);
+                if candidate.is_file() {
+                    let bytes =
+                        fs::read(&candidate).map_err(|e| format!("读取媒体文件失败: {e}"))?;
+                    let clip = Arc::new(parse_media_bytes(
+                        safe_name.clone(),
+                        safe_name.clone(),
+                        &bytes,
+                    )?);
+                    self.cache
+                        .write()
+                        .unwrap()
+                        .insert(safe_name, Arc::clone(&clip));
+                    return Ok(clip);
+                }
+            }
+        }
+        let path = Path::new(name);
+        if path.is_file() {
+            let bytes = fs::read(path).map_err(|e| format!("读取媒体文件失败: {e}"))?;
+            let display = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name)
+                .to_owned();
+            return Ok(Arc::new(parse_media_bytes(
+                name.to_owned(),
+                display,
+                &bytes,
+            )?));
+        }
+        Err(format!("找不到推流文件: {name}"))
+    }
+}
+
+fn sanitize_filename(raw: &str) -> Result<String, String> {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    if base.is_empty()
+        || base.len() > 120
+        || base == "."
+        || base == ".."
+        || base.contains(['/', '\\', '\0'])
+        || base.chars().any(char::is_control)
+    {
+        return Err("无效的媒体文件名".into());
+    }
+    let lower = base.to_ascii_lowercase();
+    if !lower.ends_with(".h264") && !lower.ends_with(".264") && !lower.ends_with(".mp4") {
+        return Err("仅支持 .h264、.264 或 .mp4 文件".into());
+    }
+    Ok(base.to_owned())
 }
 
 /// RFC 6184 H.264 format parameters for the embedded sample.
@@ -84,14 +520,7 @@ pub fn h264_fmtp() -> &'static str {
         };
         let sps = param_set(7);
         let pps = param_set(8);
-        format!(
-            "packetization-mode=1;profile-level-id={:02X}{:02X}{:02X};sprop-parameter-sets={},{}",
-            sps[1],
-            sps[2],
-            sps[3],
-            STANDARD.encode(sps),
-            STANDARD.encode(pps)
-        )
+        format_fmtp(sps, pps)
     })
 }
 
@@ -123,9 +552,17 @@ impl RtpPacketizer {
 
     /// RFC 6184 single NAL and FU-A packets. The RTP marker ends an access unit.
     pub fn h264(&mut self, unit: &AccessUnit, timestamp: u32) -> Vec<Vec<u8>> {
+        self.h264_nalus(&unit.nalus, timestamp)
+    }
+
+    pub fn h264_nalus<T: AsRef<[u8]>>(&mut self, nalus: &[T], timestamp: u32) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
-        for (i, &nalu) in unit.nalus.iter().enumerate() {
-            let last = i + 1 == unit.nalus.len();
+        for (i, nalu) in nalus.iter().enumerate() {
+            let nalu = nalu.as_ref();
+            if nalu.is_empty() {
+                continue;
+            }
+            let last = i + 1 == nalus.len();
             if nalu.len() <= MAX_PAYLOAD {
                 packets.push(self.packet(timestamp, last, &[], nalu));
                 continue;
@@ -231,5 +668,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             data
         );
+    }
+
+    #[test]
+    fn media_library_parses_annex_b_and_pads_target_bitrate() {
+        let lib = MediaLibrary::in_memory();
+        let entry = lib.save("clip.h264", SAMPLE).unwrap();
+        assert_eq!(entry.frames, 20);
+        let clip = lib.resolve(Some("clip.h264")).unwrap();
+        let profile = StreamProfile::new(clip, Some(20), Some(2000));
+        assert_eq!(profile.frame_period(), Duration::from_millis(50));
+        let (nalus, is_key) = profile.frame_nalus(0);
+        assert!(is_key);
+        assert!(nalus.iter().any(|n| n[0] == 0x0c));
+        assert!(lib.delete("clip.h264").unwrap());
     }
 }
