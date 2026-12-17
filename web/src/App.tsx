@@ -53,6 +53,7 @@ function driverRank(id: string): number {
   if (id === 'gb28181') return 0
   if (id === 'onvif') return 1
   if (id === 'rtsp') return 2
+  if (id === 'itc_nettv') return 3
   if (id === 'custom_sdk') return 99
   return 10
 }
@@ -74,6 +75,7 @@ function pageButtons(current: number, total: number): Array<number | 'ellipsis'>
 function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state?: Readout<DeviceState>; gbGlobal?: GbSettings }) {
   const details = isObject(state?.data?.details) ? state.data.details : undefined
   const xaddr = typeof details?.xaddr === 'string' ? details.xaddr : undefined
+  const sdkUrl = typeof details?.sdk_url === 'string' ? details.sdk_url : undefined
   const url = typeof details?.url === 'string' ? details.url : undefined
 
   if (xaddr) {
@@ -82,6 +84,21 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
         <CopyChip value={xaddr} />
         {typeof details?.channels === 'number' && details.channels > 1 && (
           <span className="sub-tag">{details.channels}通道</span>
+        )}
+      </div>
+    )
+  }
+
+  if (sdkUrl) {
+    const listeners = typeof details?.alarm_listeners === 'number' ? details.alarm_listeners : 0
+    return (
+      <div className="endpoint-cell">
+        <CopyChip value={sdkUrl} />
+        {typeof details?.channels === 'number' && details.channels > 1 && (
+          <span className="sub-tag">{details.channels}通道</span>
+        )}
+        {listeners > 0 && (
+          <span className="sub-tag">监听 {listeners}</span>
         )}
       </div>
     )
@@ -117,7 +134,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
     )
   }
 
-  if (device.driver === 'onvif') {
+  if (device.driver === 'onvif' || device.driver === 'itc_nettv') {
     const port = device.config?.port
     const ch = typeof device.config?.channels === 'number' ? device.config.channels : 1
     return (

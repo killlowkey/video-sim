@@ -1055,6 +1055,150 @@ code, .mono {
   opacity: 0.75;
 }
 
+/* ItcNetTVSDK Event Simulator */
+.event-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.event-param {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.event-param input,
+.event-param select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  width: 112px;
+}
+
+.event-param select {
+  width: auto;
+}
+
+.event-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.event-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.event-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.event-btn-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.event-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, transform 0.08s;
+}
+
+.event-trigger-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface-subtle);
+}
+
+.event-trigger-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.event-trigger-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.event-code {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.custom-event-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.custom-event-row input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.event-history {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.event-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.event-history-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+
+.event-history-label {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.event-history-meta {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
 .form-disclosure {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);

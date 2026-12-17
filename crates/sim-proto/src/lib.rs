@@ -1,6 +1,7 @@
-//! Protocol simulator drivers: RTSP, GB/T 28181, and ONVIF Profile S.
+//! Protocol simulator drivers: RTSP, GB/T 28181, ONVIF Profile S, and ItcNetTVSDK.
 
 mod gb28181;
+mod itc_nettv;
 mod onvif;
 mod rtsp;
 
@@ -38,7 +39,10 @@ pub fn drivers_with_context(
             settings: gb_settings,
             media: Arc::clone(&media),
         }),
-        Arc::new(onvif::OnvifDriver { media }),
+        Arc::new(onvif::OnvifDriver {
+            media: Arc::clone(&media),
+        }),
+        Arc::new(itc_nettv::ItcNetTvDriver { media }),
     ]
 }
 
@@ -122,7 +126,7 @@ mod tests {
                 .iter()
                 .map(|d| d.descriptor().id)
                 .collect::<Vec<_>>(),
-            ["rtsp", "gb28181", "onvif"]
+            ["rtsp", "gb28181", "onvif", "itc_nettv"]
         );
         assert!(
             drivers[0]

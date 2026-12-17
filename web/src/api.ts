@@ -88,6 +88,18 @@ export interface GbChannelPresets {
   presets: GbPresetEntry[]
 }
 
+export interface ItcEventRecord {
+  seq: number
+  command: number
+  command_hex: string
+  event: string
+  label: string
+  channel: number
+  delivered_listeners: number
+  timestamp_ms: number
+  detail?: string
+}
+
 export interface GbSettings {
   upstream_host: string
   upstream_port: number

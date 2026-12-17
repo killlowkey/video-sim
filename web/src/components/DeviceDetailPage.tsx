@@ -1,5 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ChevronDown, LoaderCircle, Pencil, Play, Save, Square, Trash2, Zap } from 'lucide-react'
+import { ArrowLeft, BellRing, ChevronDown, LoaderCircle, Pencil, Play, Save, Square, Trash2, Zap } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
@@ -11,6 +11,7 @@ import {
   formatBytes,
   type GbSettings,
   isObject,
+  type ItcEventRecord,
   jsonText,
   type MediaFileInfo,
   type Readout,
@@ -28,6 +29,7 @@ import {
   initialFormValues,
   parseGbPresets,
   parseGbStreams,
+  parseItcEvents,
   parseSchemaFields,
 } from '../schema'
 import { SchemaForm } from './SchemaForm'
@@ -226,6 +228,7 @@ export function DeviceDetailPage({
   const detailObj = isObject(details) ? details : undefined
 
   const xaddr = typeof detailObj?.xaddr === 'string' ? detailObj.xaddr : undefined
+  const sdkUrl = typeof detailObj?.sdk_url === 'string' ? detailObj.sdk_url : undefined
   const streamUrl = typeof detailObj?.url === 'string'
     ? detailObj.url
     : typeof detailObj?.rtsp_url === 'string'
@@ -239,10 +242,17 @@ export function DeviceDetailPage({
     : []
   const activeGbStreams = parseGbStreams(details)
   const gbPresets = parseGbPresets(details)
+  const itcEvents = parseItcEvents(details)
+  const itcListeners = typeof detailObj?.alarm_listeners === 'number' ? detailObj.alarm_listeners : 0
+  const itcChannels = typeof detailObj?.channels === 'number'
+    ? detailObj.channels
+    : typeof device.config?.channels === 'number'
+      ? device.config.channels
+      : 1
   const mediaLabel = formatMediaName(detailObj?.media_file ?? device.config?.media_file)
 
   const detailEntries = formatDetailEntries(details).filter(
-    e => !['url', 'rtsp_url', 'xaddr', 'channel_ids', 'stream_urls'].includes(e.key),
+    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls'].includes(e.key),
   )
   const configEntries = formatConfigEntries(device.config)
   const actions = driver?.actions ?? []
@@ -445,10 +455,28 @@ export function DeviceDetailPage({
             </section>
           )}
 
-          {(xaddr || streamUrl) && (
+          {device.driver === 'itc_nettv' && (
+            <ItcEventSimulator
+              deviceId={device.id}
+              running={isRunningOrStarting}
+              channels={itcChannels}
+              listeners={itcListeners}
+              recentEvents={itcEvents}
+              onNotify={onNotify}
+              onTriggered={() => loadDevice(true)}
+            />
+          )}
+
+          {(xaddr || sdkUrl || streamUrl) && (
             <section className="detail-card">
               <h2>接入地址</h2>
               <div className="detail-card-body">
+                {sdkUrl && (
+                  <div className="field">
+                    <label>ItcNetTVSDK 地址</label>
+                    <CopyChip value={sdkUrl} prominent />
+                  </div>
+                )}
                 {xaddr && (
                   <div className="field">
                     <label>ONVIF 服务地址</label>
@@ -618,6 +646,275 @@ export function DeviceDetailPage({
         </div>
       </div>
     </main>
+  )
+}
+
+interface ItcEventPreset {
+  key: string
+  label: string
+  code: string
+  extra?: Record<string, unknown>
+}
+
+const ITC_EVENT_GROUPS: Array<{ title: string; items: ItcEventPreset[] }> = [
+  {
+    title: '常规告警',
+    items: [
+      { key: 'motion_detect', label: '移动侦测', code: '0x1001' },
+      { key: 'occlusion', label: '视频遮挡', code: '0x1002' },
+      { key: 'audio', label: '声音报警', code: '0x1004' },
+      { key: 'alarm_input', label: 'IO 报警输入', code: '0x1005' },
+      { key: 'pir', label: 'PIR 红外', code: '0x1008' },
+    ],
+  },
+  {
+    title: '周界规则',
+    items: [
+      { key: 'line_crossing', label: '越界侦测', code: '0x2001' },
+      { key: 'intrusion', label: '区域入侵', code: '0x2002' },
+      { key: 'enter_region', label: '进入区域', code: '0x2003' },
+      { key: 'leave_region', label: '离开区域', code: '0x2004' },
+      { key: 'unattended_object', label: '物品遗留', code: '0x2006' },
+      { key: 'key_area_stay', label: '重点区域滞留', code: '0x2007' },
+      { key: 'kitchen_unrelated', label: '后厨无关人员', code: '0x200A' },
+    ],
+  },
+  {
+    title: 'AI 行为分析',
+    items: [
+      { key: 'smoke_fire', label: '烟火检测', code: '0x3026' },
+      { key: 'open_flame', label: '明火识别', code: '0x3039' },
+      { key: 'helmet_missing', label: '未戴安全帽', code: '0x3024' },
+      { key: 'person_fall', label: '人员倒地', code: '0x3005' },
+      { key: 'smoking', label: '抽烟', code: '0x3022' },
+      { key: 'phone_usage', label: '玩手机', code: '0x3023' },
+      { key: 'sleep_on_duty', label: '睡岗', code: '0x3020' },
+      { key: 'leave_post', label: '离岗', code: '0x3021' },
+      { key: 'fight_detection', label: '打架斗殴', code: '0x3040' },
+      { key: 'ebike_elevator', label: '电瓶车进电梯', code: '0x3028' },
+      { key: 'kitchen_clothing', label: '后厨穿戴规范', code: '0x3043' },
+    ],
+  },
+  {
+    title: '车牌 / 抓拍 / 统计',
+    items: [
+      { key: 'plate_recognition', label: '车牌识别', code: '0x4001' },
+      { key: 'illegal_parking', label: '违章停车', code: '0x4002' },
+      { key: 'capture_face', label: '人脸抓拍', code: '0x6102' },
+      { key: 'capture_people', label: '行人抓拍', code: '0x6101' },
+      { key: 'people_flow', label: '人流统计', code: '0x6001' },
+    ],
+  },
+  {
+    title: '设备异常 / 通道状态',
+    items: [
+      { key: 'disk_full', label: '硬盘满', code: '0x5001' },
+      { key: 'disk_error', label: '硬盘坏', code: '0x5002' },
+      { key: 'video_loss', label: '视频丢失', code: '0x5005' },
+      { key: 'channel_status', label: '通道上线', code: '0x7001', extra: { online: true } },
+      { key: 'channel_status', label: '通道离线', code: '0x7001', extra: { online: false } },
+    ],
+  },
+]
+
+function formatEventTime(tsMs: number): string {
+  try {
+    return new Date(tsMs).toLocaleTimeString('zh-CN', { hour12: false })
+  } catch {
+    return String(tsMs)
+  }
+}
+
+function ItcEventSimulator({
+  deviceId,
+  running,
+  channels,
+  listeners,
+  recentEvents,
+  onNotify,
+  onTriggered,
+}: {
+  deviceId: string
+  running: boolean
+  channels: number
+  listeners: number
+  recentEvents: ItcEventRecord[]
+  onNotify: (text: string, tone?: 'success' | 'error') => void
+  onTriggered: () => void
+}) {
+  const [channel, setChannel] = useState(1)
+  const [plateNumber, setPlateNumber] = useState('粤A88888')
+  const [ruleName, setRuleName] = useState('警戒区1')
+  const [customCode, setCustomCode] = useState('')
+  const [firingKey, setFiringKey] = useState('')
+
+  useEffect(() => {
+    if (channel > channels) setChannel(1)
+  }, [channel, channels])
+
+  async function fire(eventType: string, label: string, extra: Record<string, unknown> = {}) {
+    if (!running || firingKey) return
+    const key = `${eventType}:${label}`
+    setFiringKey(key)
+    try {
+      const payload: Record<string, unknown> = {
+        event_type: eventType,
+        channel,
+        ...extra,
+      }
+      if (eventType === 'plate_recognition' || eventType === 'illegal_parking') {
+        if (plateNumber.trim()) payload.plate_number = plateNumber.trim()
+      }
+      if (
+        ['line_crossing', 'intrusion', 'enter_region', 'leave_region', 'unattended_object', 'key_area_stay', 'kitchen_unrelated'].includes(eventType)
+        && ruleName.trim()
+      ) {
+        payload.rule_name = ruleName.trim()
+      }
+      const res = await api.action(deviceId, 'trigger_event', payload)
+      const rec = isObject(res) ? res : undefined
+      const delivered = typeof rec?.delivered_listeners === 'number' ? rec.delivered_listeners : 0
+      const hex = typeof rec?.command_hex === 'string' ? rec.command_hex : eventType
+      onNotify(
+        delivered > 0
+          ? `已推送 ${label} (${hex})，送达 ${delivered} 个 SDK 监听端`
+          : `已触发 ${label} (${hex})（当前无 SDK 监听连接）`,
+      )
+      onTriggered()
+    } catch (err) {
+      onNotify(errorMessage(err), 'error')
+    } finally {
+      setFiringKey('')
+    }
+  }
+
+  return (
+    <section className="detail-card">
+      <div className="detail-card-head">
+        <h2>
+          <BellRing size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+          模拟事件上报
+        </h2>
+        <StatusBadge
+          tone={listeners > 0 ? 'good' : 'muted'}
+          label={listeners > 0 ? `${listeners} 个监听连接` : '等待 SDK 订阅'}
+        />
+      </div>
+      <div className="detail-card-body">
+        {!running && (
+          <p className="empty-inline">请先启动设备，再点击下方事件按钮向已连接的 ItcNetTVSDK 客户端推送模拟告警。</p>
+        )}
+
+        <div className="event-toolbar">
+          {channels > 1 && (
+            <label className="event-param">
+              <span>通道</span>
+              <select
+                value={channel}
+                disabled={!running}
+                onChange={e => setChannel(Number(e.target.value))}
+              >
+                {Array.from({ length: channels }, (_, i) => i + 1).map(ch => (
+                  <option key={ch} value={ch}>CH{String(ch).padStart(2, '0')}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label className="event-param">
+            <span>规则名</span>
+            <input
+              type="text"
+              maxLength={64}
+              value={ruleName}
+              disabled={!running}
+              onChange={e => setRuleName(e.target.value)}
+            />
+          </label>
+          <label className="event-param">
+            <span>车牌号</span>
+            <input
+              type="text"
+              maxLength={32}
+              value={plateNumber}
+              disabled={!running}
+              onChange={e => setPlateNumber(e.target.value)}
+            />
+          </label>
+        </div>
+
+        <div className="event-groups">
+          {ITC_EVENT_GROUPS.map(group => (
+            <div key={group.title} className="event-group">
+              <div className="event-group-title">{group.title}</div>
+              <div className="event-btn-grid">
+                {group.items.map(item => {
+                  const k = `${item.key}:${item.label}`
+                  const busy = firingKey === k
+                  return (
+                    <button
+                      key={k}
+                      type="button"
+                      className="event-trigger-btn"
+                      disabled={!running || Boolean(firingKey)}
+                      onClick={() => void fire(item.key, item.label, item.extra)}
+                    >
+                      <span>{busy ? '推送中…' : item.label}</span>
+                      <span className="event-code mono">{item.code}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <form
+          className="custom-event-row"
+          onSubmit={e => {
+            e.preventDefault()
+            if (customCode.trim()) {
+              void fire(customCode.trim(), customCode.trim())
+            }
+          }}
+        >
+          <input
+            type="text"
+            className="mono"
+            placeholder="自定义事件码（如 0x3042 或 mouse_infestation）"
+            value={customCode}
+            disabled={!running || Boolean(firingKey)}
+            onChange={e => setCustomCode(e.target.value)}
+          />
+          <button
+            type="submit"
+            className="btn secondary sm"
+            disabled={!running || Boolean(firingKey) || !customCode.trim()}
+          >
+            <Zap size={13} />
+            <span>推送自定义</span>
+          </button>
+        </form>
+
+        {recentEvents.length > 0 && (
+          <div className="event-history">
+            <div className="event-group-title">最近推送记录 ({recentEvents.length})</div>
+            <div className="event-history-list">
+              {recentEvents.slice(0, 8).map(ev => (
+                <div key={ev.seq} className="event-history-row">
+                  <span className="event-code mono">{ev.command_hex}</span>
+                  <span className="event-history-label">{ev.label}</span>
+                  {ev.detail && <span className="sub-tag">{ev.detail}</span>}
+                  <span className="sub-tag mono">CH{String(ev.channel).padStart(2, '0')}</span>
+                  <span className="event-history-meta mono">
+                    送达 {ev.delivered_listeners} · {formatEventTime(ev.timestamp_ms)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
   )
 }
 

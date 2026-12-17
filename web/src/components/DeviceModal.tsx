@@ -37,6 +37,7 @@ function driverRank(id: string): number {
   if (id === 'gb28181') return 0
   if (id === 'onvif') return 1
   if (id === 'rtsp') return 2
+  if (id === 'itc_nettv') return 3
   if (id === 'custom_sdk') return 99
   return 10
 }

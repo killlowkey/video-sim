@@ -7,6 +7,7 @@ import {
   type GbSettings,
   type GbStreamInfo,
   isObject,
+  type ItcEventRecord,
   type JsonObject,
 } from './api'
 
@@ -165,6 +166,23 @@ const FIELD_META: Record<string, FieldMeta> = {
   name: { label: '预置位名称', placeholder: 'Preset_1' },
   channel_id: { label: '通道编码（可选）', placeholder: '留空默认首通道', mono: true },
   active_preset: { label: '当前预置位', mono: true },
+  device_type: { label: '设备类型', section: 'primary' },
+  serial_number: { label: '设备序列号', placeholder: '留空自动生成', mono: true, section: 'primary' },
+  sdk_url: { label: 'ItcNetTVSDK 地址', mono: true },
+  mac_address: { label: 'MAC 地址', mono: true },
+  active_sessions: { label: '在线会话数', mono: true },
+  alarm_listeners: { label: '告警监听连接', mono: true },
+  events_sent: { label: '已模拟事件数', mono: true },
+  event_type: { label: '事件类型 / 命令码', placeholder: 'motion_detect 或 0x3026', mono: true },
+  channel: { label: '通道号', placeholder: '1', mono: true },
+  rule_name: { label: '规则名称（可选）', placeholder: '警戒区1' },
+  plate_number: { label: '车牌号（可选）', placeholder: '粤A88888' },
+  online: { label: '在线状态' },
+  status: { label: '告警状态 (1触发/0恢复)', mono: true },
+  confidence: { label: '置信度 (0~1)', placeholder: '0.95', mono: true },
+  enter_count: { label: '进入人数', mono: true },
+  leave_count: { label: '离开人数', mono: true },
+  current_people: { label: '当前人数', mono: true },
 }
 
 export interface ProtocolVisual {
@@ -183,6 +201,9 @@ export function protocolMeta(driverId: string, driver?: Driver): ProtocolVisual 
   }
   if (id === 'rtsp' || id.includes('rtsp')) {
     return { label: 'RTSP', tone: 'rtsp', defaultNamePrefix: 'RTSP 摄像机' }
+  }
+  if (id === 'itc_nettv') {
+    return { label: 'ItcNetTVSDK', tone: 'sdk', defaultNamePrefix: 'ITC SDK 设备' }
   }
   if (id === 'custom_sdk') {
     return { label: '自研 SDK', tone: 'sdk', defaultNamePrefix: 'SDK 设备' }
@@ -260,10 +281,17 @@ export function parseSchemaFields(
     if (driverId === 'onvif' && key === 'port') {
       placeholder = '留空自动分配（如 8000）'
     }
+    if (driverId === 'itc_nettv' && key === 'port') {
+      placeholder = '留空自动分配（如 8080）'
+    }
 
     return {
       key,
-      label: driverId === 'onvif' && key === 'port' ? 'ONVIF 端口' : (meta?.label ?? title ?? key),
+      label: driverId === 'onvif' && key === 'port'
+        ? 'ONVIF 端口'
+        : driverId === 'itc_nettv' && key === 'port'
+          ? 'SDK 端口'
+          : (meta?.label ?? title ?? key),
       kind,
       required: requiredSet.has(key),
       placeholder,
@@ -487,7 +515,7 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
   const entries: DisplayEntry[] = []
   for (const [key, value] of Object.entries(details)) {
     if (value === undefined || value === null || value === '') continue
-    if (key === 'registered' || key === 'streams' || key === 'presets' || key === 'upstream_host' || key === 'upstream_port') continue
+    if (key === 'registered' || key === 'streams' || key === 'presets' || key === 'recent_events' || key === 'sdk_port' || key === 'upstream_host' || key === 'upstream_port') continue
 
     if (key === 'registration' && typeof value === 'string') {
       const reg = formatRegistration(value)
@@ -523,7 +551,7 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
       continue
     }
     const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
-    const copyable = ['url', 'rtsp_url', 'xaddr', 'device_id', 'local_sip', 'upstream', 'platform_id'].includes(key)
+    const copyable = ['url', 'rtsp_url', 'xaddr', 'sdk_url', 'device_id', 'local_sip', 'upstream', 'platform_id', 'serial_number'].includes(key)
       || /^(rtsp|http|https|sip):\/\//i.test(text)
     entries.push({
       key,
@@ -610,6 +638,15 @@ export function parseGbPresets(details: unknown): GbChannelPresets[] {
     isObject(item)
     && typeof item.channel_id === 'string'
     && Array.isArray(item.presets)
+  ))
+}
+
+export function parseItcEvents(details: unknown): ItcEventRecord[] {
+  if (!isObject(details) || !Array.isArray(details.recent_events)) return []
+  return details.recent_events.filter((item): item is ItcEventRecord => (
+    isObject(item)
+    && typeof item.seq === 'number'
+    && typeof item.command_hex === 'string'
   ))
 }
 
