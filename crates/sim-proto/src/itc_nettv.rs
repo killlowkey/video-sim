@@ -160,99 +160,519 @@ struct EventDef {
 
 const KNOWN_EVENTS: &[EventDef] = &[
     // Basic alarms (0x1000 - 0x10FF)
-    EventDef { key: "motion_detect", command: 0x1001, event_name: "MotionDetect", label: "移动侦测" },
-    EventDef { key: "occlusion", command: 0x1002, event_name: "Occlusion", label: "视频遮挡" },
-    EventDef { key: "anomaly", command: 0x1003, event_name: "Anomaly", label: "通用异常报警" },
-    EventDef { key: "audio", command: 0x1004, event_name: "AudioAlarm", label: "声音报警" },
-    EventDef { key: "alarm_input", command: 0x1005, event_name: "AlarmInput", label: "IO报警输入" },
-    EventDef { key: "alarm_output", command: 0x1006, event_name: "AlarmOutput", label: "IO报警输出" },
-    EventDef { key: "flash", command: 0x1007, event_name: "FlashAlarm", label: "闪光灯报警" },
-    EventDef { key: "pir", command: 0x1008, event_name: "PirAlarm", label: "PIR红外报警" },
+    EventDef {
+        key: "motion_detect",
+        command: 0x1001,
+        event_name: "MotionDetect",
+        label: "移动侦测",
+    },
+    EventDef {
+        key: "occlusion",
+        command: 0x1002,
+        event_name: "Occlusion",
+        label: "视频遮挡",
+    },
+    EventDef {
+        key: "anomaly",
+        command: 0x1003,
+        event_name: "Anomaly",
+        label: "通用异常报警",
+    },
+    EventDef {
+        key: "audio",
+        command: 0x1004,
+        event_name: "AudioAlarm",
+        label: "声音报警",
+    },
+    EventDef {
+        key: "alarm_input",
+        command: 0x1005,
+        event_name: "AlarmInput",
+        label: "IO报警输入",
+    },
+    EventDef {
+        key: "alarm_output",
+        command: 0x1006,
+        event_name: "AlarmOutput",
+        label: "IO报警输出",
+    },
+    EventDef {
+        key: "flash",
+        command: 0x1007,
+        event_name: "FlashAlarm",
+        label: "闪光灯报警",
+    },
+    EventDef {
+        key: "pir",
+        command: 0x1008,
+        event_name: "PirAlarm",
+        label: "PIR红外报警",
+    },
     // Rule alarms (0x2000 - 0x20FF)
-    EventDef { key: "line_crossing", command: 0x2001, event_name: "LineCrossing", label: "越界侦测" },
-    EventDef { key: "intrusion", command: 0x2002, event_name: "Intrusion", label: "区域入侵" },
-    EventDef { key: "enter_region", command: 0x2003, event_name: "EnterRegion", label: "进入区域" },
-    EventDef { key: "leave_region", command: 0x2004, event_name: "LeaveRegion", label: "离开区域" },
-    EventDef { key: "object_removal", command: 0x2005, event_name: "ObjectRemoval", label: "物品拿取" },
-    EventDef { key: "unattended_object", command: 0x2006, event_name: "UnattendedObject", label: "物品遗留" },
-    EventDef { key: "key_area_stay", command: 0x2007, event_name: "KeyAreaAbnormalStay", label: "重点区域异常滞留" },
-    EventDef { key: "danger_zone_stay", command: 0x2008, event_name: "DangerZoneStay", label: "危险区域滞留" },
-    EventDef { key: "danger_zone_approach", command: 0x2009, event_name: "DangerZoneApproach", label: "危险区域靠近" },
-    EventDef { key: "kitchen_unrelated", command: 0x200A, event_name: "KitchenUnrelatedPerson", label: "后厨无关人员进入" },
-    EventDef { key: "access_control_abnormal", command: 0x200B, event_name: "AccessControlAbnormal", label: "门禁异常通行" },
-    EventDef { key: "rooftop_stay", command: 0x200C, event_name: "RooftopStay", label: "天台滞留" },
+    EventDef {
+        key: "line_crossing",
+        command: 0x2001,
+        event_name: "LineCrossing",
+        label: "越界侦测",
+    },
+    EventDef {
+        key: "intrusion",
+        command: 0x2002,
+        event_name: "Intrusion",
+        label: "区域入侵",
+    },
+    EventDef {
+        key: "enter_region",
+        command: 0x2003,
+        event_name: "EnterRegion",
+        label: "进入区域",
+    },
+    EventDef {
+        key: "leave_region",
+        command: 0x2004,
+        event_name: "LeaveRegion",
+        label: "离开区域",
+    },
+    EventDef {
+        key: "object_removal",
+        command: 0x2005,
+        event_name: "ObjectRemoval",
+        label: "物品拿取",
+    },
+    EventDef {
+        key: "unattended_object",
+        command: 0x2006,
+        event_name: "UnattendedObject",
+        label: "物品遗留",
+    },
+    EventDef {
+        key: "key_area_stay",
+        command: 0x2007,
+        event_name: "KeyAreaAbnormalStay",
+        label: "重点区域异常滞留",
+    },
+    EventDef {
+        key: "danger_zone_stay",
+        command: 0x2008,
+        event_name: "DangerZoneStay",
+        label: "危险区域滞留",
+    },
+    EventDef {
+        key: "danger_zone_approach",
+        command: 0x2009,
+        event_name: "DangerZoneApproach",
+        label: "危险区域靠近",
+    },
+    EventDef {
+        key: "kitchen_unrelated",
+        command: 0x200A,
+        event_name: "KitchenUnrelatedPerson",
+        label: "后厨无关人员进入",
+    },
+    EventDef {
+        key: "access_control_abnormal",
+        command: 0x200B,
+        event_name: "AccessControlAbnormal",
+        label: "门禁异常通行",
+    },
+    EventDef {
+        key: "rooftop_stay",
+        command: 0x200C,
+        event_name: "RooftopStay",
+        label: "天台滞留",
+    },
     // AI person & face alarms (0x3001 - 0x3008)
-    EventDef { key: "face_detect", command: 0x3001, event_name: "FaceDetect", label: "人脸侦测" },
-    EventDef { key: "face_capture", command: 0x3002, event_name: "FaceCapture", label: "人脸抓拍" },
-    EventDef { key: "crowd_gathering", command: 0x3003, event_name: "CrowdGathering", label: "人员聚集" },
-    EventDef { key: "loitering", command: 0x3004, event_name: "Loitering", label: "徘徊侦测" },
-    EventDef { key: "person_fall", command: 0x3005, event_name: "PersonFall", label: "人员倒地" },
-    EventDef { key: "running", command: 0x3006, event_name: "Running", label: "快速奔跑" },
-    EventDef { key: "face_compare", command: 0x3007, event_name: "FaceCompare", label: "人脸比对" },
-    EventDef { key: "parking_detect", command: 0x3008, event_name: "ParkingDetect", label: "停车侦测" },
+    EventDef {
+        key: "face_detect",
+        command: 0x3001,
+        event_name: "FaceDetect",
+        label: "人脸侦测",
+    },
+    EventDef {
+        key: "face_capture",
+        command: 0x3002,
+        event_name: "FaceCapture",
+        label: "人脸抓拍",
+    },
+    EventDef {
+        key: "crowd_gathering",
+        command: 0x3003,
+        event_name: "CrowdGathering",
+        label: "人员聚集",
+    },
+    EventDef {
+        key: "loitering",
+        command: 0x3004,
+        event_name: "Loitering",
+        label: "徘徊侦测",
+    },
+    EventDef {
+        key: "person_fall",
+        command: 0x3005,
+        event_name: "PersonFall",
+        label: "人员倒地",
+    },
+    EventDef {
+        key: "running",
+        command: 0x3006,
+        event_name: "Running",
+        label: "快速奔跑",
+    },
+    EventDef {
+        key: "face_compare",
+        command: 0x3007,
+        event_name: "FaceCompare",
+        label: "人脸比对",
+    },
+    EventDef {
+        key: "parking_detect",
+        command: 0x3008,
+        event_name: "ParkingDetect",
+        label: "停车侦测",
+    },
     // AI behavior / safety / campus / city (0x3020 - 0x3044)
-    EventDef { key: "sleep_on_duty", command: 0x3020, event_name: "SleepOnDuty", label: "睡岗" },
-    EventDef { key: "leave_post", command: 0x3021, event_name: "LeavePost", label: "离岗" },
-    EventDef { key: "smoking", command: 0x3022, event_name: "Smoking", label: "抽烟" },
-    EventDef { key: "phone_usage", command: 0x3023, event_name: "PhoneUsage", label: "玩手机" },
-    EventDef { key: "helmet_missing", command: 0x3024, event_name: "HelmetMissing", label: "未戴安全帽" },
-    EventDef { key: "no_reflective_vest", command: 0x3025, event_name: "NoReflectiveVest", label: "未穿反光衣" },
-    EventDef { key: "smoke_fire", command: 0x3026, event_name: "SmokeFire", label: "烟火检测" },
-    EventDef { key: "person_trip", command: 0x3027, event_name: "PersonTrip", label: "人员绊倒" },
-    EventDef { key: "ebike_elevator", command: 0x3028, event_name: "ElectricVehicleInElevator", label: "电瓶车进电梯" },
-    EventDef { key: "garbage_exposure", command: 0x3029, event_name: "GarbageExposure", label: "垃圾暴露" },
-    EventDef { key: "garbage_overflow", command: 0x302A, event_name: "GarbageOverflow", label: "垃圾满溢" },
-    EventDef { key: "manhole_cover", command: 0x302B, event_name: "ManholeCoverAbnormal", label: "井盖异常" },
-    EventDef { key: "fence_climbing", command: 0x302C, event_name: "FenceClimbing", label: "翻越围栏" },
-    EventDef { key: "bare_soil", command: 0x302D, event_name: "BareSoil", label: "黄土裸露" },
-    EventDef { key: "hole_protection_bar", command: 0x302E, event_name: "HoleProtectionBar", label: "洞口防护栏" },
-    EventDef { key: "pedestrian_intrusion", command: 0x302F, event_name: "PedestrianIntrusion", label: "行人入侵" },
-    EventDef { key: "high_altitude_seatbelt", command: 0x3030, event_name: "HighAltitudeSeatbelt", label: "高空安全带" },
-    EventDef { key: "construction_occupy_road", command: 0x3031, event_name: "ConstructionOccupyRoad", label: "施工占道" },
-    EventDef { key: "emergency_lane_occupancy", command: 0x3032, event_name: "EmergencyLaneOccupancy", label: "应急车道占用" },
-    EventDef { key: "reverse_direction", command: 0x3033, event_name: "ReverseDirection", label: "逆行识别" },
-    EventDef { key: "non_motor_intrusion", command: 0x3034, event_name: "NonMotorVehicleIntrusion", label: "非机动车入侵" },
-    EventDef { key: "road_ponding", command: 0x3035, event_name: "RoadPonding", label: "道路积水" },
-    EventDef { key: "congestion", command: 0x3036, event_name: "Congestion", label: "拥堵识别" },
-    EventDef { key: "illegal_lane_change", command: 0x3037, event_name: "IllegalLaneChange", label: "违法变道" },
-    EventDef { key: "scene_change", command: 0x3038, event_name: "SceneChange", label: "场景变更" },
-    EventDef { key: "open_flame", command: 0x3039, event_name: "OpenFlame", label: "明火识别" },
-    EventDef { key: "climb_detection", command: 0x303A, event_name: "ClimbDetection", label: "攀爬识别" },
-    EventDef { key: "open_flame_leave", command: 0x303B, event_name: "OpenFlameLeave", label: "明火离人" },
-    EventDef { key: "long_time_stay", command: 0x303C, event_name: "LongTimeStay", label: "长时间滞留" },
-    EventDef { key: "channel_occupation", command: 0x303D, event_name: "ChannelOccupation", label: "通道占用" },
-    EventDef { key: "queue_crowding", command: 0x303E, event_name: "QueueCrowding", label: "排队拥堵" },
-    EventDef { key: "social_relationship", command: 0x303F, event_name: "SocialRelationship", label: "社交关系分析" },
-    EventDef { key: "fight_detection", command: 0x3040, event_name: "FightDetection", label: "打架斗殴" },
-    EventDef { key: "fire_equipment_abnormal", command: 0x3041, event_name: "FireEquipmentAbnormal", label: "消防设施异常" },
-    EventDef { key: "mouse_infestation", command: 0x3042, event_name: "MouseInfestation", label: "鼠患识别" },
-    EventDef { key: "kitchen_clothing", command: 0x3043, event_name: "KitchenClothing", label: "后厨穿戴规范" },
-    EventDef { key: "pet_recognition", command: 0x3044, event_name: "PetRecognition", label: "宠物识别" },
+    EventDef {
+        key: "sleep_on_duty",
+        command: 0x3020,
+        event_name: "SleepOnDuty",
+        label: "睡岗",
+    },
+    EventDef {
+        key: "leave_post",
+        command: 0x3021,
+        event_name: "LeavePost",
+        label: "离岗",
+    },
+    EventDef {
+        key: "smoking",
+        command: 0x3022,
+        event_name: "Smoking",
+        label: "抽烟",
+    },
+    EventDef {
+        key: "phone_usage",
+        command: 0x3023,
+        event_name: "PhoneUsage",
+        label: "玩手机",
+    },
+    EventDef {
+        key: "helmet_missing",
+        command: 0x3024,
+        event_name: "HelmetMissing",
+        label: "未戴安全帽",
+    },
+    EventDef {
+        key: "no_reflective_vest",
+        command: 0x3025,
+        event_name: "NoReflectiveVest",
+        label: "未穿反光衣",
+    },
+    EventDef {
+        key: "smoke_fire",
+        command: 0x3026,
+        event_name: "SmokeFire",
+        label: "烟火检测",
+    },
+    EventDef {
+        key: "person_trip",
+        command: 0x3027,
+        event_name: "PersonTrip",
+        label: "人员绊倒",
+    },
+    EventDef {
+        key: "ebike_elevator",
+        command: 0x3028,
+        event_name: "ElectricVehicleInElevator",
+        label: "电瓶车进电梯",
+    },
+    EventDef {
+        key: "garbage_exposure",
+        command: 0x3029,
+        event_name: "GarbageExposure",
+        label: "垃圾暴露",
+    },
+    EventDef {
+        key: "garbage_overflow",
+        command: 0x302A,
+        event_name: "GarbageOverflow",
+        label: "垃圾满溢",
+    },
+    EventDef {
+        key: "manhole_cover",
+        command: 0x302B,
+        event_name: "ManholeCoverAbnormal",
+        label: "井盖异常",
+    },
+    EventDef {
+        key: "fence_climbing",
+        command: 0x302C,
+        event_name: "FenceClimbing",
+        label: "翻越围栏",
+    },
+    EventDef {
+        key: "bare_soil",
+        command: 0x302D,
+        event_name: "BareSoil",
+        label: "黄土裸露",
+    },
+    EventDef {
+        key: "hole_protection_bar",
+        command: 0x302E,
+        event_name: "HoleProtectionBar",
+        label: "洞口防护栏",
+    },
+    EventDef {
+        key: "pedestrian_intrusion",
+        command: 0x302F,
+        event_name: "PedestrianIntrusion",
+        label: "行人入侵",
+    },
+    EventDef {
+        key: "high_altitude_seatbelt",
+        command: 0x3030,
+        event_name: "HighAltitudeSeatbelt",
+        label: "高空安全带",
+    },
+    EventDef {
+        key: "construction_occupy_road",
+        command: 0x3031,
+        event_name: "ConstructionOccupyRoad",
+        label: "施工占道",
+    },
+    EventDef {
+        key: "emergency_lane_occupancy",
+        command: 0x3032,
+        event_name: "EmergencyLaneOccupancy",
+        label: "应急车道占用",
+    },
+    EventDef {
+        key: "reverse_direction",
+        command: 0x3033,
+        event_name: "ReverseDirection",
+        label: "逆行识别",
+    },
+    EventDef {
+        key: "non_motor_intrusion",
+        command: 0x3034,
+        event_name: "NonMotorVehicleIntrusion",
+        label: "非机动车入侵",
+    },
+    EventDef {
+        key: "road_ponding",
+        command: 0x3035,
+        event_name: "RoadPonding",
+        label: "道路积水",
+    },
+    EventDef {
+        key: "congestion",
+        command: 0x3036,
+        event_name: "Congestion",
+        label: "拥堵识别",
+    },
+    EventDef {
+        key: "illegal_lane_change",
+        command: 0x3037,
+        event_name: "IllegalLaneChange",
+        label: "违法变道",
+    },
+    EventDef {
+        key: "scene_change",
+        command: 0x3038,
+        event_name: "SceneChange",
+        label: "场景变更",
+    },
+    EventDef {
+        key: "open_flame",
+        command: 0x3039,
+        event_name: "OpenFlame",
+        label: "明火识别",
+    },
+    EventDef {
+        key: "climb_detection",
+        command: 0x303A,
+        event_name: "ClimbDetection",
+        label: "攀爬识别",
+    },
+    EventDef {
+        key: "open_flame_leave",
+        command: 0x303B,
+        event_name: "OpenFlameLeave",
+        label: "明火离人",
+    },
+    EventDef {
+        key: "long_time_stay",
+        command: 0x303C,
+        event_name: "LongTimeStay",
+        label: "长时间滞留",
+    },
+    EventDef {
+        key: "channel_occupation",
+        command: 0x303D,
+        event_name: "ChannelOccupation",
+        label: "通道占用",
+    },
+    EventDef {
+        key: "queue_crowding",
+        command: 0x303E,
+        event_name: "QueueCrowding",
+        label: "排队拥堵",
+    },
+    EventDef {
+        key: "social_relationship",
+        command: 0x303F,
+        event_name: "SocialRelationship",
+        label: "社交关系分析",
+    },
+    EventDef {
+        key: "fight_detection",
+        command: 0x3040,
+        event_name: "FightDetection",
+        label: "打架斗殴",
+    },
+    EventDef {
+        key: "fire_equipment_abnormal",
+        command: 0x3041,
+        event_name: "FireEquipmentAbnormal",
+        label: "消防设施异常",
+    },
+    EventDef {
+        key: "mouse_infestation",
+        command: 0x3042,
+        event_name: "MouseInfestation",
+        label: "鼠患识别",
+    },
+    EventDef {
+        key: "kitchen_clothing",
+        command: 0x3043,
+        event_name: "KitchenClothing",
+        label: "后厨穿戴规范",
+    },
+    EventDef {
+        key: "pet_recognition",
+        command: 0x3044,
+        event_name: "PetRecognition",
+        label: "宠物识别",
+    },
     // AI audio (0x3050 - 0x3052)
-    EventDef { key: "audio_anomaly", command: 0x3050, event_name: "AudioAnomaly", label: "音频异常" },
-    EventDef { key: "audio_sudden_rise", command: 0x3051, event_name: "AudioSuddenRise", label: "声强陡升" },
-    EventDef { key: "audio_sudden_drop", command: 0x3052, event_name: "AudioSuddenDrop", label: "声强突降" },
+    EventDef {
+        key: "audio_anomaly",
+        command: 0x3050,
+        event_name: "AudioAnomaly",
+        label: "音频异常",
+    },
+    EventDef {
+        key: "audio_sudden_rise",
+        command: 0x3051,
+        event_name: "AudioSuddenRise",
+        label: "声强陡升",
+    },
+    EventDef {
+        key: "audio_sudden_drop",
+        command: 0x3052,
+        event_name: "AudioSuddenDrop",
+        label: "声强突降",
+    },
     // Traffic / plate (0x4000 - 0x40FF)
-    EventDef { key: "plate_recognition", command: 0x4001, event_name: "PlateRecognition", label: "车牌识别" },
-    EventDef { key: "illegal_parking", command: 0x4002, event_name: "IllegalParking", label: "违章停车" },
-    EventDef { key: "traffic_congestion", command: 0x4003, event_name: "TrafficCongestion", label: "交通拥堵" },
+    EventDef {
+        key: "plate_recognition",
+        command: 0x4001,
+        event_name: "PlateRecognition",
+        label: "车牌识别",
+    },
+    EventDef {
+        key: "illegal_parking",
+        command: 0x4002,
+        event_name: "IllegalParking",
+        label: "违章停车",
+    },
+    EventDef {
+        key: "traffic_congestion",
+        command: 0x4003,
+        event_name: "TrafficCongestion",
+        label: "交通拥堵",
+    },
     // Device exceptions (0x5000 - 0x50FF)
-    EventDef { key: "disk_full", command: 0x5001, event_name: "DiskFull", label: "硬盘满" },
-    EventDef { key: "disk_error", command: 0x5002, event_name: "DiskError", label: "硬盘坏" },
-    EventDef { key: "net_broken", command: 0x5003, event_name: "NetBroken", label: "网络断开" },
-    EventDef { key: "ip_conflict", command: 0x5004, event_name: "IpConflict", label: "IP冲突" },
-    EventDef { key: "video_loss", command: 0x5005, event_name: "VideoLoss", label: "视频丢失" },
+    EventDef {
+        key: "disk_full",
+        command: 0x5001,
+        event_name: "DiskFull",
+        label: "硬盘满",
+    },
+    EventDef {
+        key: "disk_error",
+        command: 0x5002,
+        event_name: "DiskError",
+        label: "硬盘坏",
+    },
+    EventDef {
+        key: "net_broken",
+        command: 0x5003,
+        event_name: "NetBroken",
+        label: "网络断开",
+    },
+    EventDef {
+        key: "ip_conflict",
+        command: 0x5004,
+        event_name: "IpConflict",
+        label: "IP冲突",
+    },
+    EventDef {
+        key: "video_loss",
+        command: 0x5005,
+        event_name: "VideoLoss",
+        label: "视频丢失",
+    },
     // Statistics (0x6000 - 0x60FF)
-    EventDef { key: "people_flow", command: 0x6001, event_name: "PeopleFlowStatistics", label: "人流统计" },
-    EventDef { key: "people_density", command: 0x6002, event_name: "PeopleDensityStatistics", label: "人员密度统计" },
+    EventDef {
+        key: "people_flow",
+        command: 0x6001,
+        event_name: "PeopleFlowStatistics",
+        label: "人流统计",
+    },
+    EventDef {
+        key: "people_density",
+        command: 0x6002,
+        event_name: "PeopleDensityStatistics",
+        label: "人员密度统计",
+    },
     // Capture (0x6100 - 0x61FF)
-    EventDef { key: "capture_people", command: 0x6101, event_name: "CapturePeople", label: "行人抓拍" },
-    EventDef { key: "capture_face", command: 0x6102, event_name: "CaptureFace", label: "人脸抓拍" },
-    EventDef { key: "capture_vehicle", command: 0x6103, event_name: "CaptureVehicle", label: "机动车抓拍" },
-    EventDef { key: "capture_non_motor", command: 0x6104, event_name: "CaptureNonMotor", label: "非机动车抓拍" },
-    EventDef { key: "capture_social", command: 0x6105, event_name: "CaptureSocial", label: "社交关系抓拍" },
+    EventDef {
+        key: "capture_people",
+        command: 0x6101,
+        event_name: "CapturePeople",
+        label: "行人抓拍",
+    },
+    EventDef {
+        key: "capture_face",
+        command: 0x6102,
+        event_name: "CaptureFace",
+        label: "人脸抓拍",
+    },
+    EventDef {
+        key: "capture_vehicle",
+        command: 0x6103,
+        event_name: "CaptureVehicle",
+        label: "机动车抓拍",
+    },
+    EventDef {
+        key: "capture_non_motor",
+        command: 0x6104,
+        event_name: "CaptureNonMotor",
+        label: "非机动车抓拍",
+    },
+    EventDef {
+        key: "capture_social",
+        command: 0x6105,
+        event_name: "CaptureSocial",
+        label: "社交关系抓拍",
+    },
     // Channel status notify (0x7001)
-    EventDef { key: "channel_status", command: 0x7001, event_name: "ChannelStatus", label: "通道上下线" },
+    EventDef {
+        key: "channel_status",
+        command: 0x7001,
+        event_name: "ChannelStatus",
+        label: "通道上下线",
+    },
 ];
 
 fn scenario_events(scenario: &str) -> &'static [&'static str] {
@@ -707,7 +1127,11 @@ impl ItcContext {
         })
     }
 
-    fn emit_event(&self, req: &TriggerEventInput, source: &str) -> Result<EventRecord, DriverError> {
+    fn emit_event(
+        &self,
+        req: &TriggerEventInput,
+        source: &str,
+    ) -> Result<EventRecord, DriverError> {
         let (cmd, event_name, label) = resolve_event(&req.event_type)?;
         let channel = req.channel.unwrap_or(1);
         if channel == 0 || channel > u32::from(self.cfg.channels) {
@@ -1148,7 +1572,7 @@ impl ItcContext {
                             face_lib_name: Some("重点人员库".into()),
                             similarity: Some(85 + (idx as u32 % 14)),
                             object_type: Some(1),
-                            online: Some(idx % 2 == 0),
+                            online: Some(idx.is_multiple_of(2)),
                             status: Some(1),
                             confidence: Some(0.88 + ((idx % 10) as f64) * 0.01),
                             enter_count: Some(10 + idx as u32),
@@ -1209,7 +1633,10 @@ fn compact_preview(payload: &Value) -> Value {
             for (k, v) in map {
                 if k.ends_with("Base64") {
                     if let Some(s) = v.as_str() {
-                        out.insert(k.clone(), json!(format!("<JPEG base64, {} chars>", s.len())));
+                        out.insert(
+                            k.clone(),
+                            json!(format!("<JPEG base64, {} chars>", s.len())),
+                        );
                     }
                 } else {
                     out.insert(k.clone(), compact_preview(v));
@@ -1559,7 +1986,9 @@ impl DeviceInstance for ItcInstance {
                 }
                 let rec = last_record.unwrap();
                 let mut out = json!(rec);
-                if count > 1 && let Some(m) = out.as_object_mut() {
+                if count > 1
+                    && let Some(m) = out.as_object_mut()
+                {
                     m.insert("burst_count".into(), json!(count));
                 }
                 Ok(out)
@@ -1889,9 +2318,12 @@ async fn handle_connection(
             .is_some_and(|v| v.eq_ignore_ascii_case("close"));
 
         // Direct record download endpoint used by NET_clientDownloadRecordFile
-        if req.path.starts_with("/download/sdk-replay/") || req.path.starts_with("/download/replay/")
+        if req.path.starts_with("/download/sdk-replay/")
+            || req.path.starts_with("/download/replay/")
         {
-            let start_s = req.param_i32(None, &["startTime", "StartTime"]).unwrap_or(0);
+            let start_s = req
+                .param_i32(None, &["startTime", "StartTime"])
+                .unwrap_or(0);
             let end_s = req
                 .param_i32(None, &["endTime", "EndTime"])
                 .unwrap_or(start_s + 10);
@@ -1936,7 +2368,8 @@ async fn handle_connection(
         }
 
         if req.path == "/TVAPI/V1.0/RecordFrameStream/Start" {
-            let (code, reason, payload) = handle_record_frame_stream_start(&ctx, peer_addr, &req).await;
+            let (code, reason, payload) =
+                handle_record_frame_stream_start(&ctx, peer_addr, &req).await;
             write_json(&mut stream, code, reason, &payload, &[], close_after).await?;
             if close_after {
                 return Ok(());
@@ -2016,7 +2449,13 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(y) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 30,
     }
 }
@@ -2107,7 +2546,9 @@ fn generate_day_segments(
     segments
 }
 
-fn generate_event_segments(segments: &[(i32, i32)]) -> (Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>) {
+type TimeRanges = Vec<(i32, i32)>;
+
+fn generate_event_segments(segments: &[(i32, i32)]) -> (TimeRanges, TimeRanges, TimeRanges) {
     let Some(&(first_s, _)) = segments.first() else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
@@ -2203,9 +2644,15 @@ fn build_record_find_results(
         .unwrap_or(1)
         .clamp(1, i32::from(ctx.cfg.channels.max(1)));
     let find_type = req.param_i32(find_obj, &["Type", "type"]).unwrap_or(0);
-    let year_str = req.param_str(find_obj, &["Year", "year"]).unwrap_or_default();
-    let month_str = req.param_str(find_obj, &["Month", "month"]).unwrap_or_default();
-    let date_str_in = req.param_str(find_obj, &["Date", "date"]).unwrap_or_default();
+    let year_str = req
+        .param_str(find_obj, &["Year", "year"])
+        .unwrap_or_default();
+    let month_str = req
+        .param_str(find_obj, &["Month", "month"])
+        .unwrap_or_default();
+    let date_str_in = req
+        .param_str(find_obj, &["Date", "date"])
+        .unwrap_or_default();
     let start_time_in = req
         .param_str(find_obj, &["StartTime", "startTime"])
         .unwrap_or_default();
@@ -2291,7 +2738,9 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
     let ctrl_type = req
         .param_i32(body.as_ref(), &["CtrlType", "ctrlType"])
         .unwrap_or(1);
-    let speed = req.param_f64(body.as_ref(), &["Speed", "speed"]).unwrap_or(1.0);
+    let speed = req
+        .param_f64(body.as_ref(), &["Speed", "speed"])
+        .unwrap_or(1.0);
     let seek_time = req
         .param_i32(body.as_ref(), &["SeekTime", "seekTime"])
         .unwrap_or(0);
@@ -2334,7 +2783,14 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
                     seek_time,
                 },
             );
-            (sid, url, if speed > 0.0 { speed } else { 1.0 }, seek_time, start_time, end_time)
+            (
+                sid,
+                url,
+                if speed > 0.0 { speed } else { 1.0 },
+                seek_time,
+                start_time,
+                end_time,
+            )
         }
         2 => {
             // STOP
@@ -2363,7 +2819,10 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
                     sess.end_time.clone(),
                 )
             } else {
-                let url = ctx.channel_replay_url(ch as u16, (!req_sid.is_empty()).then_some(req_sid.as_str()));
+                let url = ctx.channel_replay_url(
+                    ch as u16,
+                    (!req_sid.is_empty()).then_some(req_sid.as_str()),
+                );
                 (req_sid, url, speed, seek_time, start_time, end_time)
             }
         }
@@ -2827,7 +3286,8 @@ fn dispatch_rpc(
                     let ch = req
                         .param_i32(body.as_ref(), &["Channel", "ChnId", "channel"])
                         .unwrap_or(1)
-                        .clamp(1, i32::from(ctx.cfg.channels.max(1))) as u32;
+                        .clamp(1, i32::from(ctx.cfg.channels.max(1)))
+                        as u32;
                     let st = req
                         .param_i32(body.as_ref(), &["RecordStatus", "Status"])
                         .unwrap_or(1);

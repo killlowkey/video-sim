@@ -318,7 +318,8 @@ impl Engine {
             if let Ok(instance) = driver.start(updated.clone()).await {
                 if let Some(pinned) =
                     merge_pinned_config(&updated.config, instance.resolved_config_patch())
-                    && let Ok(Some(saved)) = self.repo.update(id, updated.name.clone(), pinned).await
+                    && let Ok(Some(saved)) =
+                        self.repo.update(id, updated.name.clone(), pinned).await
                 {
                     updated = saved;
                 }
@@ -398,11 +399,7 @@ impl Engine {
     async fn persist_running_ids(&self, running: &Instances) {
         let mut ids: Vec<String> = running.keys().cloned().collect();
         ids.sort();
-        if let Err(err) = self
-            .repo
-            .set_setting(RUNNING_DEVICES_KEY, json!(ids))
-            .await
-        {
+        if let Err(err) = self.repo.set_setting(RUNNING_DEVICES_KEY, json!(ids)).await {
             tracing::warn!(%err, "failed to persist running devices state");
         }
     }
