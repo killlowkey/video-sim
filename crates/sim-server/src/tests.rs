@@ -23,10 +23,15 @@ async fn body(response: Response) -> Value {
 #[tokio::test]
 async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     let gb_settings = Arc::new(RwLock::new(GbSettings::default()));
+    let platform_settings = Arc::new(RwLock::new(PlatformSettings::default()));
+    let mcp_settings = Arc::new(RwLock::new(McpSettings::default()));
     let media = Arc::new(MediaLibrary::in_memory());
     let mut registry = DriverRegistry::default();
-    registry.register(Arc::new(TemplateDriver))?;
-    for driver in sim_proto::drivers_with_context(Arc::clone(&gb_settings), Arc::clone(&media)) {
+    for driver in sim_proto::drivers_with_context(
+        Arc::clone(&gb_settings),
+        Arc::clone(&platform_settings),
+        Arc::clone(&media),
+    ) {
         registry.register(driver)?;
     }
     let engine = Arc::new(Engine::new(registry, Repository::in_memory().await?));
@@ -34,12 +39,28 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         api::ApiState {
             engine,
             gb_settings,
+            platform_settings,
+            mcp_settings,
             media,
         },
-        None,
         CancellationToken::new(),
         "127.0.0.1".into(),
         8080,
+    );
+
+    // Verify custom_sdk is no longer exposed in drivers list
+    let drivers_res = app
+        .clone()
+        .oneshot(request(Method::GET, "/api/v1/drivers", None))
+        .await?;
+    assert_eq!(drivers_res.status(), 200);
+    let drivers_list = body(drivers_res).await;
+    assert!(
+        !drivers_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "custom_sdk")
     );
 
     let response = app
@@ -58,7 +79,7 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     );
 
     let path = "/api/v1/devices";
-    let input = json!({"name":"Test camera", "driver":"custom_sdk"});
+    let input = json!({"name":"Test camera", "driver":"onvif"});
     let mut foreign = request(Method::POST, path, Some(input.clone()));
     foreign
         .headers_mut()
@@ -109,17 +130,62 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     assert_eq!(gb_split["upstream"], "127.0.0.1:5061");
     assert_eq!(gb_split["platform_id"], "34020000002000000001");
 
-    // Upload an Annex-B H.264 file (>0 bytes) to /api/v1/media
+    // Toggle MCP on and off dynamically via REST API
+    let mcp_on = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/mcp/settings",
+            Some(json!({"enabled": true})),
+        ))
+        .await?;
+    assert_eq!(mcp_on.status(), 200);
+    let mcp_on_body = body(mcp_on).await;
+    assert_eq!(mcp_on_body["enabled"], true);
+    let generated_token = mcp_on_body["token"].as_str().unwrap().to_owned();
+    assert!(generated_token.len() >= 24);
+    assert_eq!(
+        app.clone()
+            .oneshot(request(Method::POST, "/mcp", Some(json!({}))))
+            .await?
+            .status(),
+        401
+    );
+
+    let mcp_off = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/mcp/settings",
+            Some(json!({"enabled": false})),
+        ))
+        .await?;
+    assert_eq!(mcp_off.status(), 200);
+    assert_eq!(body(mcp_off).await["enabled"], false);
+    assert_eq!(
+        app.clone()
+            .oneshot(request(Method::POST, "/mcp", Some(json!({}))))
+            .await?
+            .status(),
+        404
+    );
+
+    // Upload a >64KB Annex-B H.264 file (verifying upload bypasses 64KB default JSON body limit)
     let sample_bytes = include_bytes!("../../sim-media/assets/sample.h264");
+    let mut large_sample = Vec::with_capacity(sample_bytes.len() * 6);
+    for _ in 0..6 {
+        large_sample.extend_from_slice(sample_bytes);
+    }
+    assert!(large_sample.len() > 64 * 1024);
     let upload_req = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/media?filename=demo.h264")
         .header(header::HOST, "127.0.0.1:8080")
-        .body(Body::from(sample_bytes.as_slice()))
+        .body(Body::from(large_sample))
         .unwrap();
     let up_res = app.clone().oneshot(upload_req).await?;
     assert_eq!(up_res.status(), 201);
-    assert_eq!(body(up_res).await["frames"], 20);
+    assert_eq!(body(up_res).await["frames"], 120);
 
     // Create ONVIF device using uploaded file & custom bitrate
     let onvif_res = app
@@ -156,14 +222,108 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     assert_eq!(snap["status"], "running");
     assert_eq!(snap["details"]["media_file"], "demo.h264");
     assert_eq!(snap["details"]["fps"], 15);
+    assert!(
+        snap["details"]["xaddr"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
 
-    // Fetch single device with live state
+    // Verify random ports (port=0, rtsp_port=0) were pinned into device config and stay fixed across restarts
+    let bound_port = snap["details"]["port"].as_u64().unwrap();
+    let bound_rtsp_port = snap["details"]["rtsp_port"].as_u64().unwrap();
+    assert!(bound_port > 0);
+    assert!(bound_rtsp_port > 0);
+
+    // Connect to the ONVIF HTTP port and confirm it is tracked in snapshot.details.connections
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", bound_port as u16)).await?;
+        sock.write_all(
+            b"GET /onvif/device_service HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut resp_buf = String::new();
+        let _ = sock.read_to_string(&mut resp_buf).await;
+    }
+
+    // Configure platform IP and confirm running device snapshots immediately reflect it
+    let plat_res = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/settings/platform",
+            Some(json!({"ip": "192.168.10.55"})),
+        ))
+        .await?;
+    assert_eq!(plat_res.status(), 200);
+    assert_eq!(body(plat_res).await["ip"], "192.168.10.55");
+
+    let updated_snap_res = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("{path}/{onvif_id}/state"),
+            None,
+        ))
+        .await?;
+    assert_eq!(updated_snap_res.status(), 200);
+    let updated_snap = body(updated_snap_res).await;
+    assert!(
+        updated_snap["details"]["xaddr"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://192.168.10.55:")
+    );
+    assert!(
+        updated_snap["details"]["rtsp_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("rtsp://192.168.10.55:")
+    );
+    assert!(
+        updated_snap["details"]["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["ip"] == "127.0.0.1" && c["protocol"] == "ONVIF SOAP")
+    );
+
+    // Fetch single device with live state and confirm pinned ports were persisted
     let single_res = app
         .clone()
         .oneshot(request(Method::GET, &format!("{path}/{onvif_id}"), None))
         .await?;
     assert_eq!(single_res.status(), 200);
-    assert_eq!(body(single_res).await["state"]["status"], "running");
+    let single = body(single_res).await;
+    assert_eq!(single["state"]["status"], "running");
+    assert_eq!(single["config"]["port"], bound_port);
+    assert_eq!(single["config"]["rtsp_port"], bound_rtsp_port);
+
+    // Stop and restart the device: bound ports MUST remain identical
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("{path}/{onvif_id}/stop"),
+                None,
+            ))
+            .await?
+            .status(),
+        200
+    );
+    let restarted = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("{path}/{onvif_id}/start"),
+            None,
+        ))
+        .await?;
+    assert_eq!(restarted.status(), 200);
+    let restarted_snap = body(restarted).await;
+    assert_eq!(restarted_snap["details"]["port"], bound_port);
+    assert_eq!(restarted_snap["details"]["rtsp_port"], bound_rtsp_port);
 
     // Paginated list with status filter returns items + counts + live states
     let paged_res = app
@@ -212,7 +372,12 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     let id = device["id"].as_str().unwrap();
     for (action, input, field, expected) in [
         ("start", None, "status", json!("running")),
-        ("actions/ping", Some(json!({})), "pings", json!(1)),
+        (
+            "actions/ptz_move",
+            Some(json!({"pan": 0.5})),
+            "pan",
+            json!(0.5),
+        ),
         ("stop", None, "status", json!("stopped")),
     ] {
         let result = app

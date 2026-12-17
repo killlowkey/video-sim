@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
 use sim_sdk::{
-    ActionDescriptor, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, ProtocolDriver,
-    RuntimeSnapshot, async_trait,
+    ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
+    PlatformSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,6 +39,7 @@ const DIGEST_REALM: &str = "ItcNetTV";
 
 pub(crate) struct ItcNetTvDriver {
     pub(crate) media: Arc<MediaLibrary>,
+    pub(crate) platform: Arc<RwLock<PlatformSettings>>,
 }
 
 fn default_device_type() -> String {
@@ -454,6 +455,10 @@ struct EventRecord {
 
 struct Session {
     last_seen: Instant,
+    ip: String,
+    remote_addr: String,
+    connected_at_ms: u64,
+    last_seen_ms: u64,
 }
 
 struct ItcContext {
@@ -463,6 +468,7 @@ struct ItcContext {
     mac_address: String,
     http_port: u16,
     rtsp_port: u16,
+    platform: Arc<RwLock<PlatformSettings>>,
     profile: StreamProfile,
     sessions: Mutex<HashMap<String, Session>>,
     nonces: Mutex<HashMap<String, Instant>>,
@@ -470,6 +476,8 @@ struct ItcContext {
     event_tx: broadcast::Sender<String>,
     logout_tx: broadcast::Sender<String>,
     alarm_listeners: AtomicUsize,
+    next_alarm_id: AtomicU64,
+    alarm_peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
     event_seq: AtomicU64,
     recent_events: Mutex<VecDeque<EventRecord>>,
 }
@@ -536,21 +544,34 @@ impl ItcContext {
         expected.eq_ignore_ascii_case(response)
     }
 
-    fn create_session(&self) -> String {
+    fn create_session(&self, peer_addr: SocketAddr) -> String {
         let id = format!("itc-{:016x}", rand::random::<u64>());
         let now = Instant::now();
+        let now_ms = now_unix_ms();
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
-        sessions.insert(id.clone(), Session { last_seen: now });
+        sessions.insert(
+            id.clone(),
+            Session {
+                last_seen: now,
+                ip: peer_addr.ip().to_string(),
+                remote_addr: peer_addr.to_string(),
+                connected_at_ms: now_ms,
+                last_seen_ms: now_ms,
+            },
+        );
         id
     }
 
-    fn touch_session(&self, session_id: &str) -> bool {
+    fn touch_session(&self, session_id: &str, peer_addr: SocketAddr) -> bool {
         let now = Instant::now();
+        let now_ms = now_unix_ms();
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
         if let Some(session) = sessions.get_mut(session_id) {
             session.last_seen = now;
+            session.last_seen_ms = now_ms;
+            session.remote_addr = peer_addr.to_string();
             true
         } else {
             false
@@ -569,11 +590,56 @@ impl ItcContext {
         sessions.len()
     }
 
+    fn register_alarm_peer(&self, peer_addr: SocketAddr, session_id: &str) -> u64 {
+        let id = self.next_alarm_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = now_unix_ms();
+        self.alarm_peers.lock().unwrap().insert(
+            id,
+            ConnectedPeer {
+                ip: peer_addr.ip().to_string(),
+                remote_addr: peer_addr.to_string(),
+                protocol: "SDK 告警订阅".into(),
+                role: "实时事件监听".into(),
+                active: true,
+                connected_at_ms: now_ms,
+                last_seen_ms: now_ms,
+                detail: Some(session_id.to_owned()),
+            },
+        );
+        id
+    }
+
+    fn sdk_connections(&self) -> Vec<ConnectedPeer> {
+        let now = Instant::now();
+        let mut out: Vec<ConnectedPeer> =
+            self.alarm_peers.lock().unwrap().values().cloned().collect();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        for (sid, s) in sessions.iter() {
+            out.push(ConnectedPeer {
+                ip: s.ip.clone(),
+                remote_addr: s.remote_addr.clone(),
+                protocol: "ItcNetTV SDK".into(),
+                role: "已登录会话".into(),
+                active: true,
+                connected_at_ms: s.connected_at_ms,
+                last_seen_ms: s.last_seen_ms,
+                detail: Some(sid.clone()),
+            });
+        }
+        out
+    }
+
+    fn display_host(&self) -> String {
+        self.platform.read().unwrap().display_host().to_owned()
+    }
+
     fn channel_stream_url(&self, channel: u16) -> String {
+        let host = self.display_host();
         if self.cfg.channels <= 1 {
-            format!("rtsp://127.0.0.1:{}/live", self.rtsp_port)
+            format!("rtsp://{host}:{}/live", self.rtsp_port)
         } else {
-            format!("rtsp://127.0.0.1:{}/live/ch{channel}", self.rtsp_port)
+            format!("rtsp://{host}:{}/live/ch{channel}", self.rtsp_port)
         }
     }
 
@@ -605,7 +671,7 @@ impl ItcContext {
             "DevType": self.cfg.device_type.to_uppercase(),
             "SerialNum": self.serial_number,
             "FirmwareVersion": "VideoSim-1.0.0",
-            "DeviceIP": "127.0.0.1",
+            "DeviceIP": self.display_host(),
             "Mac": self.mac_address,
             "SubnetMask": "255.255.255.0",
             "MfrsName": "ITC",
@@ -620,7 +686,7 @@ impl ItcContext {
             "SerialNumber": self.serial_number,
             "DeviceName": self.name.chars().take(31).collect::<String>(),
             "MacAddress": self.mac_address,
-            "DeviceIP": "127.0.0.1",
+            "DeviceIP": self.display_host(),
         })
     }
 
@@ -928,6 +994,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             cfg.rtsp_port,
             cfg.channels,
             profile.clone(),
+            Arc::clone(&self.platform),
         )
         .await?;
 
@@ -963,6 +1030,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             mac_address,
             http_port,
             rtsp_port: rtsp.port,
+            platform: Arc::clone(&self.platform),
             profile,
             sessions: Mutex::new(HashMap::new()),
             nonces: Mutex::new(HashMap::new()),
@@ -970,6 +1038,8 @@ impl ProtocolDriver for ItcNetTvDriver {
             event_tx,
             logout_tx,
             alarm_listeners: AtomicUsize::new(0),
+            next_alarm_id: AtomicU64::new(0),
+            alarm_peers: Mutex::new(BTreeMap::new()),
             event_seq: AtomicU64::new(0),
             recent_events: Mutex::new(VecDeque::new()),
         });
@@ -994,12 +1064,22 @@ impl DeviceInstance for ItcInstance {
             .iter()
             .cloned()
             .collect();
+        let mut connections = if stopped {
+            Vec::new()
+        } else {
+            let mut list = self.ctx.sdk_connections();
+            list.extend(self.rtsp.connections());
+            list
+        };
+        connections.sort_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
-                "sdk_url": format!("http://127.0.0.1:{}", self.ctx.http_port),
+                "sdk_url": format!("http://{}:{}", self.ctx.display_host(), self.ctx.http_port),
+                "port": self.ctx.http_port,
                 "sdk_port": self.ctx.http_port,
-                "rtsp_url": self.rtsp.url,
+                "rtsp_port": self.ctx.rtsp_port,
+                "rtsp_url": self.rtsp.url(),
                 "stream_urls": stream_urls,
                 "device_type": self.ctx.cfg.device_type.to_uppercase(),
                 "model": self.ctx.cfg.model,
@@ -1015,6 +1095,8 @@ impl DeviceInstance for ItcInstance {
                 "media_file": self.ctx.profile.clip.id,
                 "fps": self.ctx.profile.fps,
                 "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps(),
+                "connection_count": connections.len(),
+                "connections": connections,
             }),
         }
     }
@@ -1058,6 +1140,13 @@ impl DeviceInstance for ItcInstance {
         let r2 = self.rtsp.stop().await;
         r1.and(r2)
     }
+
+    fn resolved_config_patch(&self) -> Option<Value> {
+        Some(json!({
+            "port": self.ctx.http_port,
+            "rtsp_port": self.ctx.rtsp_port
+        }))
+    }
 }
 
 async fn serve_http(
@@ -1072,12 +1161,12 @@ async fn serve_http(
             _ = &mut stop => break,
             _ = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(runtime)?;
+                let (stream, peer_addr) = accepted.map_err(runtime)?;
                 if clients.len() < MAX_CLIENTS {
                     let c = Arc::clone(&ctx);
                     let rx = shutdown_tx.subscribe();
                     clients.spawn(async move {
-                        let _ = handle_connection(stream, c, rx).await;
+                        let _ = handle_connection(stream, peer_addr, c, rx).await;
                     });
                 }
             }
@@ -1172,6 +1261,7 @@ async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Opti
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     ctx: Arc<ItcContext>,
     mut shutdown: broadcast::Receiver<()>,
 ) -> io::Result<()> {
@@ -1195,7 +1285,7 @@ async fn handle_connection(
             let Some(session_id) = req
                 .query
                 .get("session_id")
-                .filter(|sid| ctx.touch_session(sid))
+                .filter(|sid| ctx.touch_session(sid, peer_addr))
                 .cloned()
             else {
                 write_json(
@@ -1209,10 +1299,12 @@ async fn handle_connection(
                 .await?;
                 return Ok(());
             };
-            return serve_alarm_stream(&mut stream, ctx, session_id, &mut shutdown).await;
+            return serve_alarm_stream(&mut stream, peer_addr, ctx, session_id, &mut shutdown)
+                .await;
         }
 
-        let (status_code, status_text, extra_headers, payload) = dispatch_rpc(&ctx, &req);
+        let (status_code, status_text, extra_headers, payload) =
+            dispatch_rpc(&ctx, peer_addr, &req);
         write_json(
             &mut stream,
             status_code,
@@ -1230,6 +1322,7 @@ async fn handle_connection(
 
 fn dispatch_rpc(
     ctx: &ItcContext,
+    peer_addr: SocketAddr,
     req: &ParsedRequest,
 ) -> (u16, &'static str, Vec<(String, String)>, Value) {
     if req.path == "/TVAPI/V1.0/Basic/Login" {
@@ -1251,7 +1344,7 @@ fn dispatch_rpc(
                 );
             }
         }
-        let session_id = ctx.create_session();
+        let session_id = ctx.create_session(peer_addr);
         return (
             200,
             "OK",
@@ -1283,7 +1376,7 @@ fn dispatch_rpc(
         );
     }
 
-    if !ctx.touch_session(session_id) {
+    if !ctx.touch_session(session_id, peer_addr) {
         return (
             401,
             "Unauthorized",
@@ -1337,7 +1430,7 @@ fn dispatch_rpc(
                     "AlarmOutPortNum": 1,
                     "HardDiskCount": 1,
                     "HardDiskStatus": 1,
-                    "IPv4Address": "127.0.0.1",
+                    "IPv4Address": ctx.display_host(),
                     "MacAddress": ctx.mac_address,
                 }),
                 122 => {
@@ -1409,22 +1502,31 @@ fn dispatch_rpc(
     }
 }
 
-struct ListenerGuard(Arc<ItcContext>);
+struct ListenerGuard {
+    ctx: Arc<ItcContext>,
+    peer_id: u64,
+}
 
 impl Drop for ListenerGuard {
     fn drop(&mut self) {
-        self.0.alarm_listeners.fetch_sub(1, Ordering::Relaxed);
+        self.ctx.alarm_listeners.fetch_sub(1, Ordering::Relaxed);
+        self.ctx.alarm_peers.lock().unwrap().remove(&self.peer_id);
     }
 }
 
 async fn serve_alarm_stream(
     stream: &mut TcpStream,
+    peer_addr: SocketAddr,
     ctx: Arc<ItcContext>,
     session_id: String,
     shutdown: &mut broadcast::Receiver<()>,
 ) -> io::Result<()> {
     ctx.alarm_listeners.fetch_add(1, Ordering::Relaxed);
-    let _guard = ListenerGuard(Arc::clone(&ctx));
+    let peer_id = ctx.register_alarm_peer(peer_addr, &session_id);
+    let _guard = ListenerGuard {
+        ctx: Arc::clone(&ctx),
+        peer_id,
+    };
     let mut rx = ctx.event_tx.subscribe();
     let mut logout_rx = ctx.logout_tx.subscribe();
     let (mut reader, mut writer) = stream.split();
@@ -1575,6 +1677,7 @@ mod tests {
     async fn itc_nettv_digest_login_and_realtime_alarm_push() {
         let driver = ItcNetTvDriver {
             media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
         };
         let inst = driver
             .start(DeviceSpec {

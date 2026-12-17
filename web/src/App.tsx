@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Film,
+  Globe,
   LoaderCircle,
   Play,
   Plus,
@@ -31,6 +32,7 @@ import {
   type McpInfo,
   type MediaFileInfo,
   type PagedDevices,
+  type PlatformSettings,
   type Readout,
 } from './api'
 import { DeviceDetailPage } from './components/DeviceDetailPage'
@@ -38,8 +40,9 @@ import { DeviceModal } from './components/DeviceModal'
 import { GbSettingsModal } from './components/GbSettingsModal'
 import { McpModal } from './components/McpModal'
 import { MediaModal } from './components/MediaModal'
+import { PlatformSettingsModal } from './components/PlatformSettingsModal'
 import { CopyChip, Notice, ProtocolTag, StatusBadge, Toast } from './components/ui'
-import { collectGbIds, protocolMeta } from './schema'
+import { collectGbIds, parseConnectedPeers, protocolMeta } from './schema'
 
 async function readout<T>(promise: Promise<T>): Promise<Readout<T>> {
   try {
@@ -54,7 +57,6 @@ function driverRank(id: string): number {
   if (id === 'onvif') return 1
   if (id === 'rtsp') return 2
   if (id === 'itc_nettv') return 3
-  if (id === 'custom_sdk') return 99
   return 10
 }
 
@@ -72,11 +74,31 @@ function pageButtons(current: number, total: number): Array<number | 'ellipsis'>
   return out
 }
 
-function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state?: Readout<DeviceState>; gbGlobal?: GbSettings }) {
+function DeviceEndpointCell({
+  device,
+  state,
+  gbGlobal,
+  platformIp,
+}: {
+  device: Device
+  state?: Readout<DeviceState>
+  gbGlobal?: GbSettings
+  platformIp?: string
+}) {
   const details = isObject(state?.data?.details) ? state.data.details : undefined
   const xaddr = typeof details?.xaddr === 'string' ? details.xaddr : undefined
   const sdkUrl = typeof details?.sdk_url === 'string' ? details.sdk_url : undefined
   const url = typeof details?.url === 'string' ? details.url : undefined
+  const peers = parseConnectedPeers(details)
+  const peerIps = Array.from(new Set(peers.map(p => p.ip)))
+  const peerTag = peerIps.length > 0 ? (
+    <span
+      className="sub-tag peer-count-tag mono"
+      title={`已连接服务器：${peerIps.join(', ')}`}
+    >
+      {peerIps.length === 1 ? peerIps[0] : `${peerIps.length} 台服务器`}
+    </span>
+  ) : null
 
   if (xaddr) {
     return (
@@ -85,6 +107,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
         {typeof details?.channels === 'number' && details.channels > 1 && (
           <span className="sub-tag">{details.channels}通道</span>
         )}
+        {peerTag}
       </div>
     )
   }
@@ -100,6 +123,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
         {listeners > 0 && (
           <span className="sub-tag">监听 {listeners}</span>
         )}
+        {peerTag}
       </div>
     )
   }
@@ -111,6 +135,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
         {typeof details?.fps === 'number' && (
           <span className="sub-tag mono">{details.fps}fps</span>
         )}
+        {peerTag}
       </div>
     )
   }
@@ -130,6 +155,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
       <div className="endpoint-cell">
         <CopyChip value={gbId} />
         <span className="sub-tag mono">{ch}ch · {proto}</span>
+        {peerTag}
       </div>
     )
   }
@@ -146,7 +172,8 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
 
   if (device.driver === 'rtsp') {
     const port = device.config?.port
-    return <span className="cell-muted mono">{typeof port === 'number' && port > 0 ? `127.0.0.1:${port}` : '自动端口'}</span>
+    const host = platformIp?.trim() || '127.0.0.1'
+    return <span className="cell-muted mono">{typeof port === 'number' && port > 0 ? `${host}:${port}` : '自动端口'}</span>
   }
 
   if (typeof device.config?.label === 'string' && device.config.label.trim()) {
@@ -159,6 +186,7 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
 function DeviceListPage({
   drivers,
   gbSettings,
+  platformIp,
   refreshToken,
   onOpenCreate,
   onNotify,
@@ -166,6 +194,7 @@ function DeviceListPage({
 }: {
   drivers: Driver[]
   gbSettings: GbSettings
+  platformIp: string
   refreshToken: number
   onOpenCreate: (driverId: string) => void
   onNotify: (text: string, tone?: 'success' | 'error') => void
@@ -663,7 +692,12 @@ function DeviceListPage({
                           <ProtocolTag driverId={device.driver} driver={driverMap.get(device.driver)} />
                         </td>
                         <td onClick={stopProp}>
-                          <DeviceEndpointCell device={device} state={stateReadout} gbGlobal={gbSettings} />
+                          <DeviceEndpointCell
+                            device={device}
+                            state={stateReadout}
+                            gbGlobal={gbSettings}
+                            platformIp={platformIp}
+                          />
                         </td>
                         <td>
                           <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
@@ -823,6 +857,7 @@ export function App() {
     password: '',
     transport: 'udp',
   })
+  const [platformSettings, setPlatformSettings] = useState<PlatformSettings>({ ip: '' })
   const [mediaFiles, setMediaFiles] = useState<MediaFileInfo[]>([])
   const [countsByDriver, setCountsByDriver] = useState<Record<string, number>>({})
   const [knownGbIds, setKnownGbIds] = useState<string[]>([])
@@ -830,6 +865,7 @@ export function App() {
 
   const [createDriver, setCreateDriver] = useState<string | null>(null)
   const [gbModalOpen, setGbModalOpen] = useState(false)
+  const [platformModalOpen, setPlatformModalOpen] = useState(false)
   const [mediaModalOpen, setMediaModalOpen] = useState(false)
   const [mcpOpen, setMcpOpen] = useState(false)
   const [toast, setToast] = useState<{ text: string; tone: 'success' | 'error' }>()
@@ -859,6 +895,9 @@ export function App() {
     void api.gbSettings(signal).then(res => {
       if (!signal.aborted) setGbSettings(res)
     }).catch(() => {})
+    void api.platformSettings(signal).then(res => {
+      if (!signal.aborted) setPlatformSettings(res)
+    }).catch(() => {})
     void api.media(signal).then(res => {
       if (!signal.aborted) setMediaFiles(res)
     }).catch(() => {})
@@ -876,6 +915,7 @@ export function App() {
 
   const healthy = ['ok', 'healthy', 'up', 'ready'].includes((health?.data?.status || '').toLowerCase())
   const gbConfigured = Boolean(gbSettings.upstream_host || gbSettings.upstream)
+  const platformIpConfigured = Boolean(platformSettings.ip.trim())
 
   const handleCountsUpdate = useCallback((counts: Record<string, number>, gbIds: string[]) => {
     setCountsByDriver(counts)
@@ -915,6 +955,19 @@ export function App() {
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className="btn ghost sm topbar-pill"
+              title={platformIpConfigured ? `当前平台显示地址：${platformSettings.ip}` : '设置平台 IP 地址'}
+              onClick={() => setPlatformModalOpen(true)}
+            >
+              <Globe size={14} />
+              <span className={platformIpConfigured ? 'mono' : undefined}>
+                {platformIpConfigured ? platformSettings.ip : '平台地址'}
+              </span>
+              <span className={`mini-dot ${platformIpConfigured ? 'good' : 'muted'}`} aria-hidden="true" />
+            </button>
+
             <button
               type="button"
               className="btn ghost sm topbar-pill"
@@ -978,6 +1031,7 @@ export function App() {
             <DeviceListPage
               drivers={drivers}
               gbSettings={gbSettings}
+              platformIp={platformSettings.ip}
               refreshToken={refreshToken}
               onOpenCreate={d => setCreateDriver(d)}
               onNotify={notify}
@@ -994,6 +1048,7 @@ export function App() {
               drivers={drivers}
               mediaFiles={mediaFiles}
               gbGlobal={gbSettings}
+              refreshToken={refreshToken}
               onMediaUploaded={item => setMediaFiles(prev => [...prev.filter(m => m.id !== item.id), item])}
               onNotify={notify}
             />
@@ -1025,6 +1080,19 @@ export function App() {
         />
       )}
 
+      {platformModalOpen && (
+        <PlatformSettingsModal
+          initial={platformSettings}
+          onClose={() => setPlatformModalOpen(false)}
+          onSaved={saved => {
+            setPlatformSettings(saved)
+            setPlatformModalOpen(false)
+            setRefreshToken(t => t + 1)
+            notify(saved.ip ? `平台地址已设为 ${saved.ip}` : '已恢复默认平台地址 127.0.0.1')
+          }}
+        />
+      )}
+
       {gbModalOpen && (
         <GbSettingsModal
           initial={gbSettings}
@@ -1047,7 +1115,17 @@ export function App() {
         />
       )}
 
-      {mcpOpen && <McpModal info={mcp} onClose={() => setMcpOpen(false)} />}
+      {mcpOpen && (
+        <McpModal
+          info={mcp}
+          platformIp={platformSettings.ip}
+          onClose={() => setMcpOpen(false)}
+          onUpdated={(updated, message) => {
+            setMcp({ data: updated })
+            notify(message)
+          }}
+        />
+      )}
 
       {toast && <Toast text={toast.text} tone={toast.tone} onClose={() => setToast(undefined)} />}
     </div>

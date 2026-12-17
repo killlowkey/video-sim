@@ -52,7 +52,7 @@ export function MediaModal({ items, onClose, onChanged }: MediaModalProps) {
           <input
             ref={inputRef}
             type="file"
-            accept=".mp4,.h264,.264"
+            accept=".mp4,.h264,.264,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
             className="sr-only"
             onChange={e => void handleFiles(e)}
           />
@@ -65,7 +65,7 @@ export function MediaModal({ items, onClose, onChanged }: MediaModalProps) {
             <Upload size={14} />
             <span>{busy ? '解析上传中…' : '上传推流文件'}</span>
           </button>
-          <span className="field-hint">支持 H.264 编码的 .mp4 / .h264 / .264（最大 64 MB）</span>
+          <span className="field-hint">支持 .mp4 / .h264 / .264 等常见视频（最大 512 MB）</span>
         </div>
 
         {error && <Notice>{error}</Notice>}

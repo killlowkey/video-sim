@@ -23,8 +23,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_engine::Engine;
-use sim_sdk::{CreateDevice, empty_config};
-use std::{sync::Arc, time::Duration};
+use sim_sdk::{CreateDevice, McpSettings, empty_config};
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
@@ -175,12 +178,32 @@ pub fn http_routes(
     cancel: CancellationToken,
     host: &str,
 ) -> Router {
+    let settings = Arc::new(RwLock::new(McpSettings {
+        enabled: true,
+        token: token.to_owned(),
+    }));
+    http_routes_dynamic(engine, settings, cancel, host)
+}
+
+pub fn http_routes_dynamic(
+    engine: Arc<Engine>,
+    settings: Arc<RwLock<McpSettings>>,
+    cancel: CancellationToken,
+    host: &str,
+) -> Router {
     let handler = Simulator::new(engine);
+    let allowed_hosts: Vec<String> = if host == "0.0.0.0" {
+        Vec::new()
+    } else if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        vec!["localhost".into(), "127.0.0.1".into()]
+    } else {
+        vec!["localhost".into(), "127.0.0.1".into(), host.to_owned()]
+    };
     let service = StreamableHttpService::<_, LocalSessionManager>::new(
         move || Ok(handler.clone()),
         Default::default(),
         StreamableHttpServerConfig::default()
-            .with_allowed_hosts(["localhost", host])
+            .with_allowed_hosts(allowed_hosts)
             .with_cancellation_token(cancel)
             .with_legacy_session_mode(false)
             .with_json_response(true)
@@ -189,13 +212,22 @@ pub fn http_routes(
     );
     Router::new()
         .route_service("/mcp", service)
-        .route_layer(middleware::from_fn_with_state(
-            Arc::<str>::from(format!("Bearer {token}")),
-            authenticate,
-        ))
+        .route_layer(middleware::from_fn_with_state(settings, authenticate))
 }
 
-async fn authenticate(State(expected): State<Arc<str>>, req: Request, next: Next) -> Response {
+async fn authenticate(
+    State(settings): State<Arc<RwLock<McpSettings>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let (enabled, token) = {
+        let guard = settings.read().unwrap();
+        (guard.enabled, guard.token.clone())
+    };
+    if !enabled || token.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let expected = format!("Bearer {token}");
     let header = req.headers().get(header::AUTHORIZATION);
     if header.is_some_and(|h| bool::from(h.as_bytes().ct_eq(expected.as_bytes()))) {
         next.run(req).await

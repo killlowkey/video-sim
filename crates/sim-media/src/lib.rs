@@ -155,7 +155,7 @@ pub fn builtin_clip() -> Arc<MediaClip> {
     }))
 }
 
-fn annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     // Recognize both the 3- and 4-byte prefixes and exclude Annex B trailing zeros.
     let starts: Vec<_> = data
         .windows(3)
@@ -398,13 +398,32 @@ impl MediaLibrary {
 
     pub fn save(&self, raw_filename: &str, bytes: &[u8]) -> Result<MediaEntry, String> {
         let safe_name = sanitize_filename(raw_filename)?;
-        let clip = Arc::new(parse_media_bytes(
+        let (clip, stored_bytes): (MediaClip, std::borrow::Cow<'_, [u8]>) = match parse_media_bytes(
             safe_name.clone(),
             safe_name.clone(),
             bytes,
-        )?);
+        ) {
+            Ok(clip) => (clip, std::borrow::Cow::Borrowed(bytes)),
+            Err(parse_err) => match transcode_to_h264_with_ffmpeg(bytes, &safe_name) {
+                Ok(transcoded) => {
+                    let clip = parse_annex_b(safe_name.clone(), safe_name.clone(), &transcoded)?;
+                    (clip, std::borrow::Cow::Owned(transcoded))
+                }
+                Err(FfmpegFallbackError::NotAvailable) => {
+                    return Err(format!(
+                        "{parse_err}（如需上传 H.265 或其他封装格式，请在运行环境安装 ffmpeg 以自动转码）"
+                    ));
+                }
+                Err(FfmpegFallbackError::Failed(ff_err)) => {
+                    return Err(format!("{parse_err}；ffmpeg 自动转码失败：{ff_err}"));
+                }
+            },
+        };
+        let clip = Arc::new(clip);
         if let Some(dir) = &self.dir {
-            fs::write(dir.join(&safe_name), bytes).map_err(|e| format!("保存媒体文件失败: {e}"))?;
+            fs::create_dir_all(dir).map_err(|e| format!("无法创建媒体目录: {e}"))?;
+            fs::write(dir.join(&safe_name), stored_bytes.as_ref())
+                .map_err(|e| format!("保存媒体文件失败: {e}"))?;
         }
         let entry = MediaEntry {
             id: clip.id.clone(),
@@ -484,6 +503,92 @@ impl MediaLibrary {
     }
 }
 
+enum FfmpegFallbackError {
+    NotAvailable,
+    Failed(String),
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn transcode_to_h264_with_ffmpeg(
+    bytes: &[u8],
+    filename: &str,
+) -> Result<Vec<u8>, FfmpegFallbackError> {
+    if bytes.is_empty() {
+        return Err(FfmpegFallbackError::Failed("媒体文件为空".into()));
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let unique = format!(
+        "videosim-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("{unique}-in.{ext}"));
+    let out_path = tmp_dir.join(format!("{unique}-out.h264"));
+    fs::write(&in_path, bytes)
+        .map_err(|e| FfmpegFallbackError::Failed(format!("写入临时文件失败: {e}")))?;
+    let _in_guard = TempFileGuard(in_path.clone());
+    let _out_guard = TempFileGuard(out_path.clone());
+
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&in_path)
+        .args([
+            "-an",
+            "-sn",
+            "-dn",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-f",
+            "h264",
+        ])
+        .arg(&out_path)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FfmpegFallbackError::NotAvailable
+            } else {
+                FfmpegFallbackError::Failed(e.to_string())
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(FfmpegFallbackError::Failed(if stderr.is_empty() {
+            format!("退出码 {}", output.status)
+        } else {
+            stderr
+        }));
+    }
+    let data = fs::read(&out_path)
+        .map_err(|e| FfmpegFallbackError::Failed(format!("读取转码输出失败: {e}")))?;
+    if data.is_empty() {
+        return Err(FfmpegFallbackError::Failed("转码输出为空".into()));
+    }
+    Ok(data)
+}
+
 fn sanitize_filename(raw: &str) -> Result<String, String> {
     let base = Path::new(raw)
         .file_name()
@@ -491,7 +596,7 @@ fn sanitize_filename(raw: &str) -> Result<String, String> {
         .unwrap_or("")
         .trim();
     if base.is_empty()
-        || base.len() > 120
+        || base.chars().count() > 120
         || base == "."
         || base == ".."
         || base.contains(['/', '\\', '\0'])
@@ -499,11 +604,23 @@ fn sanitize_filename(raw: &str) -> Result<String, String> {
     {
         return Err("无效的媒体文件名".into());
     }
-    let lower = base.to_ascii_lowercase();
-    if !lower.ends_with(".h264") && !lower.ends_with(".264") && !lower.ends_with(".mp4") {
-        return Err("仅支持 .h264、.264 或 .mp4 文件".into());
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
+    let supported = [
+        ".h264", ".264", ".mp4", ".mov", ".mkv", ".ts", ".flv", ".avi", ".webm",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !supported {
+        return Err("仅支持 .mp4、.h264、.264、.mov、.mkv、.ts、.flv、.avi 或 .webm 文件".into());
     }
-    Ok(base.to_owned())
+    Ok(cleaned)
 }
 
 /// RFC 6184 H.264 format parameters for the embedded sample.

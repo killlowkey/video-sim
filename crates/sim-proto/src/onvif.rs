@@ -2,16 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
 use sim_sdk::{
-    ActionDescriptor, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, ProtocolDriver,
-    RuntimeSnapshot, async_trait,
+    ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
+    PlatformSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::rtsp::{RtspServer, spawn_rtsp};
-use crate::{Worker, config, runtime};
+use crate::{Worker, config, now_unix_ms, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 256 * 1024;
@@ -30,6 +30,7 @@ const MAX_CHANNELS: u16 = 16;
 
 pub(crate) struct OnvifDriver {
     pub(crate) media: Arc<MediaLibrary>,
+    pub(crate) platform: Arc<RwLock<PlatformSettings>>,
 }
 
 fn default_username() -> String {
@@ -132,14 +133,77 @@ impl Default for PtzState {
     }
 }
 
+const SOAP_PEER_TTL_MS: u64 = 10 * 60 * 1000;
+const SOAP_PEER_ACTIVE_MS: u64 = 60 * 1000;
+
+struct SoapPeer {
+    remote_addr: String,
+    first_seen_ms: u64,
+    last_seen_ms: u64,
+    requests: u64,
+    last_action: String,
+}
+
 struct OnvifContext {
     device_id: String,
     name: String,
     cfg: Config,
     http_port: u16,
     rtsp_port: u16,
+    platform: Arc<RwLock<PlatformSettings>>,
     profile: StreamProfile,
     ptz: Mutex<PtzState>,
+    soap_peers: Mutex<BTreeMap<String, SoapPeer>>,
+}
+
+impl OnvifContext {
+    fn display_host(&self) -> String {
+        self.platform.read().unwrap().display_host().to_owned()
+    }
+
+    fn record_soap_peer(&self, peer_addr: SocketAddr, action: &str) {
+        let now = now_unix_ms();
+        let ip = peer_addr.ip().to_string();
+        let mut map = self.soap_peers.lock().unwrap();
+        map.retain(|_, p| now.saturating_sub(p.last_seen_ms) <= SOAP_PEER_TTL_MS);
+        let entry = map.entry(ip).or_insert_with(|| SoapPeer {
+            remote_addr: peer_addr.to_string(),
+            first_seen_ms: now,
+            last_seen_ms: now,
+            requests: 0,
+            last_action: String::new(),
+        });
+        entry.remote_addr = peer_addr.to_string();
+        entry.last_seen_ms = now;
+        entry.requests = entry.requests.saturating_add(1);
+        entry.last_action = action.to_owned();
+    }
+
+    fn soap_connections(&self) -> Vec<ConnectedPeer> {
+        let now = now_unix_ms();
+        let mut map = self.soap_peers.lock().unwrap();
+        map.retain(|_, p| now.saturating_sub(p.last_seen_ms) <= SOAP_PEER_TTL_MS);
+        map.iter()
+            .map(|(ip, peer)| {
+                let active = now.saturating_sub(peer.last_seen_ms) <= SOAP_PEER_ACTIVE_MS;
+                ConnectedPeer {
+                    ip: ip.clone(),
+                    remote_addr: peer.remote_addr.clone(),
+                    protocol: "ONVIF SOAP".into(),
+                    role: if active {
+                        "控制接入"
+                    } else {
+                        "近期访问"
+                    }
+                    .into(),
+                    active,
+                    connected_at_ms: peer.first_seen_ms,
+                    last_seen_ms: peer.last_seen_ms,
+                    detail: Some(format!("{} · {} 次请求", peer.last_action, peer.requests)),
+                }
+            })
+            .collect()
+    }
 }
 
 struct OnvifInstance {
@@ -228,6 +292,7 @@ impl ProtocolDriver for OnvifDriver {
             cfg.rtsp_port,
             cfg.channels,
             profile.clone(),
+            Arc::clone(&self.platform),
         )
         .await?;
         let ctx = Arc::new(OnvifContext {
@@ -236,8 +301,10 @@ impl ProtocolDriver for OnvifDriver {
             cfg,
             http_port,
             rtsp_port: rtsp.port,
+            platform: Arc::clone(&self.platform),
             profile,
             ptz: Mutex::new(PtzState::default()),
+            soap_peers: Mutex::new(BTreeMap::new()),
         });
         let serve_ctx = Arc::clone(&ctx);
         let worker = Worker::spawn(move |stop| serve_soap(listener, serve_ctx, stop));
@@ -250,18 +317,34 @@ impl DeviceInstance for OnvifInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         let stopped = self.worker.finished().await || self.rtsp.finished().await;
         let ptz = self.ctx.ptz.lock().unwrap().clone();
+        let host = self.ctx.display_host();
+        let rtsp_url = self.rtsp.url();
         let stream_urls: Vec<String> = if self.ctx.cfg.channels <= 1 {
-            vec![self.rtsp.url.clone()]
+            vec![rtsp_url.clone()]
         } else {
             (1..=self.ctx.cfg.channels)
-                .map(|ch| format!("rtsp://127.0.0.1:{}/live/ch{ch}", self.ctx.rtsp_port))
+                .map(|ch| format!("rtsp://{host}:{}/live/ch{ch}", self.ctx.rtsp_port))
                 .collect()
         };
+        let mut connections = if stopped {
+            Vec::new()
+        } else {
+            let mut list = self.rtsp.connections();
+            list.extend(self.ctx.soap_connections());
+            list
+        };
+        connections.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then(b.last_seen_ms.cmp(&a.last_seen_ms))
+        });
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
-                "xaddr": format!("http://127.0.0.1:{}/onvif/device_service", self.ctx.http_port),
-                "rtsp_url": self.rtsp.url,
+                "xaddr": format!("http://{host}:{}/onvif/device_service", self.ctx.http_port),
+                "port": self.ctx.http_port,
+                "rtsp_port": self.ctx.rtsp_port,
+                "rtsp_url": rtsp_url,
                 "stream_urls": stream_urls,
                 "username": self.ctx.cfg.username,
                 "channels": self.ctx.cfg.channels,
@@ -271,7 +354,9 @@ impl DeviceInstance for OnvifInstance {
                 "codec": "H264",
                 "media_file": self.ctx.profile.clip.id,
                 "fps": self.ctx.profile.fps,
-                "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps()
+                "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps(),
+                "connection_count": connections.len(),
+                "connections": connections
             }),
         }
     }
@@ -334,6 +419,13 @@ impl DeviceInstance for OnvifInstance {
         let r2 = self.rtsp.stop().await;
         r1.and(r2)
     }
+
+    fn resolved_config_patch(&self) -> Option<Value> {
+        Some(json!({
+            "port": self.ctx.http_port,
+            "rtsp_port": self.ctx.rtsp_port
+        }))
+    }
 }
 
 async fn serve_soap(
@@ -347,10 +439,10 @@ async fn serve_soap(
             _ = &mut stop => break,
             _ = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(runtime)?;
+                let (stream, peer_addr) = accepted.map_err(runtime)?;
                 if clients.len() < MAX_CLIENTS {
                     let c = Arc::clone(&ctx);
-                    clients.spawn(async move { let _ = handle_http(stream, c).await; });
+                    clients.spawn(async move { let _ = handle_http(stream, peer_addr, c).await; });
                 }
             }
         }
@@ -359,7 +451,11 @@ async fn serve_soap(
     Ok(())
 }
 
-async fn handle_http(mut stream: TcpStream, ctx: Arc<OnvifContext>) -> io::Result<()> {
+async fn handle_http(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    ctx: Arc<OnvifContext>,
+) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(&mut stream);
     let mut header_bytes = Vec::new();
@@ -390,7 +486,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<OnvifContext>) -> io::Resul
     let mut lines = header_str.lines();
     let request_line = lines.next().unwrap_or_default();
     let method = request_line.split_whitespace().next().unwrap_or("GET");
-    let mut host = format!("127.0.0.1:{}", ctx.http_port);
+    let mut host = format!("{}:{}", ctx.display_host(), ctx.http_port);
     let mut content_len = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -415,6 +511,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<OnvifContext>) -> io::Resul
     }
 
     if method.eq_ignore_ascii_case("GET") {
+        ctx.record_soap_peer(peer_addr, "GET");
         let info = format!(
             "ONVIF Profile S Device ({} {})\nXAddr: http://{host}/onvif/device_service\n",
             ctx.cfg.manufacturer, ctx.cfg.model
@@ -423,7 +520,10 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<OnvifContext>) -> io::Resul
     }
 
     let body_text = String::from_utf8_lossy(&body);
-    let (status, soap) = dispatch_soap(&ctx, &host, &body_text);
+    let (status, soap, action) = dispatch_soap(&ctx, &host, &body_text);
+    if let Some(ref act) = action {
+        ctx.record_soap_peer(peer_addr, act);
+    }
     write_http(
         &mut stream,
         status,
@@ -451,23 +551,33 @@ fn host_ip_only(host: &str) -> &str {
     host.split(':').next().unwrap_or("127.0.0.1")
 }
 
-fn dispatch_soap(ctx: &OnvifContext, host: &str, xml: &str) -> (&'static str, String) {
+fn dispatch_soap(
+    ctx: &OnvifContext,
+    host: &str,
+    xml: &str,
+) -> (&'static str, String, Option<String>) {
     let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return ("400 Bad Request", soap_fault("Sender", "Invalid XML"));
+        return ("400 Bad Request", soap_fault("Sender", "Invalid XML"), None);
     };
 
     let body_node = doc
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "Body");
     let Some(action_node) = body_node.and_then(|b| b.children().find(|n| n.is_element())) else {
-        return ("400 Bad Request", soap_fault("Sender", "Missing SOAP Body"));
+        return (
+            "400 Bad Request",
+            soap_fault("Sender", "Missing SOAP Body"),
+            None,
+        );
     };
     let action = action_node.tag_name().name();
+    let action_owned = action.to_owned();
 
     if action != "GetSystemDateAndTime" && !verify_wsse(ctx, &doc) {
         return (
             "401 Unauthorized",
             soap_fault("Sender", "NotAuthorized: invalid UsernameToken"),
+            Some(action_owned),
         );
     }
 
@@ -566,11 +676,12 @@ fn dispatch_soap(ctx: &OnvifContext, host: &str, xml: &str) -> (&'static str, St
             return (
                 "500 Internal Server Error",
                 soap_fault("Receiver", &format!("Action {action} not supported")),
+                Some(action_owned),
             );
         }
     };
 
-    ("200 OK", soap_envelope(&body))
+    ("200 OK", soap_envelope(&body), Some(action_owned))
 }
 
 fn apply_soap_ptz(ctx: &OnvifContext, action: &str, node: roxmltree::Node<'_, '_>) {
@@ -945,6 +1056,7 @@ mod tests {
     async fn onvif_device_serves_soap_profiles_stream_uri_and_ptz() {
         let driver = OnvifDriver {
             media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
         };
         let instance = driver
             .start(DeviceSpec {

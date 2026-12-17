@@ -284,12 +284,18 @@ impl Engine {
         if was_running {
             stop_instance(&mut lifecycle.running, id).await?;
         }
-        let updated = self
+        let mut updated = self
             .repo
             .update(id, next_name, next_config)
             .await?
             .ok_or(Error::Missing)?;
         if was_running && let Ok(instance) = driver.start(updated.clone()).await {
+            if let Some(pinned) =
+                merge_pinned_config(&updated.config, instance.resolved_config_patch())
+                && let Ok(Some(saved)) = self.repo.update(id, updated.name.clone(), pinned).await
+            {
+                updated = saved;
+            }
             lifecycle.running.insert(id.to_owned(), instance);
         }
         Ok(updated)
@@ -311,7 +317,10 @@ impl Engine {
             .registry
             .get(&spec.driver)
             .ok_or_else(|| DriverError::Unsupported("设备驱动当前不可用".into()))?;
-        let instance = driver.start(spec).await?;
+        let instance = driver.start(spec.clone()).await?;
+        if let Some(pinned) = merge_pinned_config(&spec.config, instance.resolved_config_patch()) {
+            let _ = self.repo.update(&spec.id, spec.name, pinned).await;
+        }
         let result = instance.snapshot().await;
         lifecycle.running.insert(id.to_owned(), instance);
         Ok(result)
@@ -373,6 +382,29 @@ impl Engine {
             }
         }
     }
+}
+
+fn merge_pinned_config(current: &Value, patch: Option<Value>) -> Option<Value> {
+    let Value::Object(patch_map) = patch? else {
+        return None;
+    };
+    let mut next = match current {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let mut changed = false;
+    for (key, value) in patch_map {
+        let is_unset = match next.get(&key) {
+            None | Some(Value::Null) => true,
+            Some(Value::Number(n)) => n.as_u64() == Some(0),
+            _ => false,
+        };
+        if is_unset && value.as_u64().is_some_and(|n| n > 0) {
+            next.insert(key, value);
+            changed = true;
+        }
+    }
+    changed.then_some(Value::Object(next))
 }
 
 fn validate_name(raw: &str) -> Result<String, DriverError> {

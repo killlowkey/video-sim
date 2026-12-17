@@ -200,3 +200,88 @@ pub struct MediaFileInfo {
     pub native_fps: u32,
     pub natural_bitrate_kbps: u32,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformSettings {
+    #[serde(default)]
+    pub ip: String,
+}
+
+impl PlatformSettings {
+    pub fn normalize(&mut self) {
+        self.ip = self.ip.trim().to_owned();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let host = self.ip.trim();
+        if host.is_empty() {
+            return Ok(());
+        }
+        if host.len() > 253
+            || host.chars().any(char::is_whitespace)
+            || host.contains('/')
+            || host.contains(':')
+            || host.contains('?')
+            || host.contains('#')
+            || host.contains('@')
+        {
+            return Err(
+                "请输入有效的 IP 地址或主机名（不含协议头和端口，例如 192.168.1.100）".into(),
+            );
+        }
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+                return Err("平台 IP 不能为 0.0.0.0、广播或组播地址".into());
+            }
+            return Ok(());
+        }
+        let valid_hostname = host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !valid_hostname {
+            return Err("请输入有效的 IP 地址或主机名（例如 192.168.1.100）".into());
+        }
+        Ok(())
+    }
+
+    pub fn display_host(&self) -> &str {
+        let trimmed = self.ip.trim();
+        if trimmed.is_empty() {
+            "127.0.0.1"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn configured_host(&self) -> Option<&str> {
+        let trimmed = self.ip.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectedPeer {
+    pub ip: String,
+    pub remote_addr: String,
+    pub protocol: String,
+    pub role: String,
+    pub active: bool,
+    pub connected_at_ms: u64,
+    pub last_seen_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}

@@ -7,11 +7,18 @@ mod rtsp;
 
 use std::future::Future;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 use serde::de::DeserializeOwned;
 use sim_media::MediaLibrary;
-use sim_sdk::{DriverError, GbSettings, ProtocolDriver};
+use sim_sdk::{DriverError, GbSettings, PlatformSettings, ProtocolDriver};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -22,6 +29,7 @@ pub use gb28181::{gb_settings_from_env, validate_gb_settings};
 pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {
     drivers_with_context(
         Arc::new(RwLock::new(gb_settings_from_env())),
+        Arc::new(RwLock::new(PlatformSettings::default())),
         Arc::new(MediaLibrary::in_memory()),
     )
 }
@@ -29,20 +37,27 @@ pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {
 /// Built-in driver implementations wired to live global settings and the disk-backed media library.
 pub fn drivers_with_context(
     gb_settings: Arc<RwLock<GbSettings>>,
+    platform_settings: Arc<RwLock<PlatformSettings>>,
     media: Arc<MediaLibrary>,
 ) -> Vec<Arc<dyn ProtocolDriver>> {
     vec![
         Arc::new(rtsp::RtspDriver {
             media: Arc::clone(&media),
+            platform: Arc::clone(&platform_settings),
         }),
         Arc::new(gb28181::GbDriver {
             settings: gb_settings,
+            platform: Arc::clone(&platform_settings),
             media: Arc::clone(&media),
         }),
         Arc::new(onvif::OnvifDriver {
             media: Arc::clone(&media),
+            platform: Arc::clone(&platform_settings),
         }),
-        Arc::new(itc_nettv::ItcNetTvDriver { media }),
+        Arc::new(itc_nettv::ItcNetTvDriver {
+            media,
+            platform: platform_settings,
+        }),
     ]
 }
 

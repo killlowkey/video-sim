@@ -1,9 +1,10 @@
 //! RTSP/1.0 server supporting embedded and uploaded H.264 streams with configurable FPS and bitrate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -12,8 +13,8 @@ use sim_media::{
     BUILTIN_ID, MediaLibrary, RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RtpPacketizer, StreamProfile,
 };
 use sim_sdk::{
-    DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, ProtocolDriver, RuntimeSnapshot,
-    async_trait,
+    ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, PlatformSettings,
+    ProtocolDriver, RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
@@ -21,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-use crate::{Worker, config, runtime};
+use crate::{Worker, config, now_unix_ms, runtime};
 
 const MAX_CLIENTS: usize = 32;
 const MAX_HEADER: usize = 8192;
@@ -32,6 +33,7 @@ const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER";
 
 pub(crate) struct RtspDriver {
     pub(crate) media: Arc<MediaLibrary>,
+    pub(crate) platform: Arc<RwLock<PlatformSettings>>,
 }
 
 #[derive(Deserialize)]
@@ -66,14 +68,85 @@ impl Config {
     }
 }
 
+#[derive(Default)]
+struct RtspPeers {
+    next_id: AtomicU64,
+    active: Mutex<BTreeMap<u64, ConnectedPeer>>,
+}
+
+impl RtspPeers {
+    fn register(&self, peer_addr: SocketAddr) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_unix_ms();
+        self.active.lock().unwrap().insert(
+            id,
+            ConnectedPeer {
+                ip: peer_addr.ip().to_string(),
+                remote_addr: peer_addr.to_string(),
+                protocol: "RTSP".into(),
+                role: "已连接".into(),
+                active: true,
+                connected_at_ms: now,
+                last_seen_ms: now,
+                detail: None,
+            },
+        );
+        id
+    }
+
+    fn update(&self, id: u64, role: Option<&str>, detail: Option<String>) {
+        if let Some(peer) = self.active.lock().unwrap().get_mut(&id) {
+            peer.last_seen_ms = now_unix_ms();
+            if let Some(r) = role {
+                peer.role = r.to_owned();
+            }
+            if detail.is_some() {
+                peer.detail = detail;
+            }
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        self.active.lock().unwrap().remove(&id);
+    }
+
+    fn snapshot(&self) -> Vec<ConnectedPeer> {
+        self.active.lock().unwrap().values().cloned().collect()
+    }
+}
+
+struct RtspPeerGuard {
+    peers: Arc<RtspPeers>,
+    id: u64,
+}
+
+impl Drop for RtspPeerGuard {
+    fn drop(&mut self) {
+        self.peers.remove(self.id);
+    }
+}
+
 pub(crate) struct RtspServer {
     pub(crate) worker: Worker,
     pub(crate) port: u16,
-    pub(crate) url: String,
+    pub(crate) platform: Arc<RwLock<PlatformSettings>>,
     pub(crate) profile: StreamProfile,
+    peers: Arc<RtspPeers>,
 }
 
 impl RtspServer {
+    pub(crate) fn display_host(&self) -> String {
+        self.platform.read().unwrap().display_host().to_owned()
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("rtsp://{}:{}/live", self.display_host(), self.port)
+    }
+
+    pub(crate) fn connections(&self) -> Vec<ConnectedPeer> {
+        self.peers.snapshot()
+    }
+
     pub(crate) async fn stop(&self) -> Result<(), DriverError> {
         self.worker.stop().await
     }
@@ -88,25 +161,32 @@ pub(crate) async fn spawn_rtsp(
     port: u16,
     channels: u16,
     profile: StreamProfile,
+    platform: Arc<RwLock<PlatformSettings>>,
 ) -> Result<RtspServer, DriverError> {
     let addr = SocketAddrV4::new(bind_ip, port);
     let listener = TcpListener::bind(addr).await.map_err(runtime)?;
     let bound_port = listener.local_addr().map_err(runtime)?.port();
-    let display_ip = if bind_ip.is_unspecified() {
-        Ipv4Addr::LOCALHOST
-    } else {
-        bind_ip
-    };
-    let url = format!("rtsp://{display_ip}:{bound_port}/live");
-    let base = url.clone();
     let serve_profile = profile.clone();
-    let worker =
-        Worker::spawn(move |stop| serve(listener, base, channels.max(1), serve_profile, stop));
+    let serve_platform = Arc::clone(&platform);
+    let peers = Arc::new(RtspPeers::default());
+    let serve_peers = Arc::clone(&peers);
+    let worker = Worker::spawn(move |stop| {
+        serve(
+            listener,
+            bound_port,
+            channels.max(1),
+            serve_profile,
+            serve_platform,
+            serve_peers,
+            stop,
+        )
+    });
     Ok(RtspServer {
         worker,
         port: bound_port,
-        url,
+        platform,
         profile,
+        peers,
     })
 }
 
@@ -146,7 +226,14 @@ impl ProtocolDriver for RtspDriver {
             .resolve(settings.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
         let profile = StreamProfile::new(clip, settings.fps, settings.bitrate_kbps);
-        let server = spawn_rtsp(Ipv4Addr::LOCALHOST, settings.port, 1, profile).await?;
+        let server = spawn_rtsp(
+            Ipv4Addr::UNSPECIFIED,
+            settings.port,
+            1,
+            profile,
+            Arc::clone(&self.platform),
+        )
+        .await?;
         Ok(Box::new(RtspInstance { server }))
     }
 }
@@ -154,20 +241,24 @@ impl ProtocolDriver for RtspDriver {
 #[async_trait]
 impl DeviceInstance for RtspInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
+        let stopped = self.server.finished().await;
+        let connections = if stopped {
+            Vec::new()
+        } else {
+            self.server.connections()
+        };
         RuntimeSnapshot {
-            status: if self.server.finished().await {
-                "stopped"
-            } else {
-                "running"
-            }
-            .into(),
+            status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
-                "url": self.server.url,
+                "url": self.server.url(),
+                "port": self.server.port,
                 "transport": "tcp-interleaved",
                 "codec": "H264",
                 "media_file": self.server.profile.clip.id,
                 "fps": self.server.profile.fps,
-                "bitrate_kbps": self.server.profile.effective_bitrate_kbps()
+                "bitrate_kbps": self.server.profile.effective_bitrate_kbps(),
+                "connection_count": connections.len(),
+                "connections": connections
             }),
         }
     }
@@ -179,13 +270,19 @@ impl DeviceInstance for RtspInstance {
     async fn stop(&self) -> Result<(), DriverError> {
         self.server.stop().await
     }
+
+    fn resolved_config_patch(&self) -> Option<Value> {
+        Some(json!({ "port": self.server.port }))
+    }
 }
 
 async fn serve(
     listener: TcpListener,
-    url: String,
+    bound_port: u16,
     channels: u16,
     profile: StreamProfile,
+    platform: Arc<RwLock<PlatformSettings>>,
+    peers: Arc<RtspPeers>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), DriverError> {
     let mut clients = JoinSet::new();
@@ -194,11 +291,21 @@ async fn serve(
             _ = &mut stop => break,
             _ = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(runtime)?;
+                let (stream, peer_addr) = accepted.map_err(runtime)?;
                 if clients.len() < MAX_CLIENTS {
-                    let base = url.clone();
+                    let host = platform.read().unwrap().display_host().to_owned();
+                    let base = format!("rtsp://{host}:{bound_port}/live");
                     let prof = profile.clone();
-                    clients.spawn(async move { let _ = client(stream, &base, channels, prof).await; });
+                    let peer_id = peers.register(peer_addr);
+                    let guard = RtspPeerGuard {
+                        peers: Arc::clone(&peers),
+                        id: peer_id,
+                    };
+                    let peer_tracker = Arc::clone(&peers);
+                    clients.spawn(async move {
+                        let _guard = guard;
+                        let _ = client(stream, &base, &host, channels, prof, peer_tracker, peer_id).await;
+                    });
                 }
             }
         }
@@ -454,8 +561,11 @@ fn interleave(out: &mut Vec<u8>, channel: u8, packet: &[u8]) {
 async fn client(
     stream: TcpStream,
     base: &str,
+    sdp_host: &str,
     channel_count: u16,
     profile: StreamProfile,
+    peers: Arc<RtspPeers>,
+    peer_id: u64,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (read, mut writer) = stream.into_split();
@@ -482,6 +592,7 @@ async fn client(
         };
         let cseq = request.seq;
         let target = path(&request.target);
+        peers.update(peer_id, None, None);
         let (aggregate, track) = match_stream_path(target, channel_count);
         let session = active_stream.as_mut().filter(|s| s.matches(&request));
         match request.method.as_str() {
@@ -499,6 +610,7 @@ async fn client(
                 respond(&mut writer, cseq, "404 Not Found", "", "").await?;
             }
             "DESCRIBE" if aggregate => {
+                peers.update(peer_id, Some("协商拉流"), Some(target.to_owned()));
                 let req_base = if request.target.starts_with("rtsp://") {
                     format!("{}/", request.target.trim_end_matches('/'))
                 } else {
@@ -507,7 +619,7 @@ async fn client(
                 content_base = req_base;
                 let bitrate = profile.effective_bitrate_kbps();
                 let sdp = format!(
-                    "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Video-Sim\r\nc=IN IP4 127.0.0.1\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} H264/90000\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n",
+                    "v=0\r\no=- 0 0 IN IP4 {sdp_host}\r\ns=Video-Sim\r\nc=IN IP4 {sdp_host}\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} H264/90000\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n",
                     profile.clip.fmtp, profile.fps
                 );
                 respond(
@@ -570,6 +682,7 @@ async fn client(
                     ticker.reset_immediately();
                 }
                 session.playing = true;
+                peers.update(peer_id, Some("拉流播放"), Some(target.to_owned()));
             }
             "GET_PARAMETER" | "TEARDOWN" => {
                 if let Some(session) = session {

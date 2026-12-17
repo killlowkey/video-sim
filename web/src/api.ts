@@ -100,6 +100,17 @@ export interface ItcEventRecord {
   detail?: string
 }
 
+export interface ConnectedPeer {
+  ip: string
+  remote_addr: string
+  protocol: string
+  role: string
+  active: boolean
+  connected_at_ms: number
+  last_seen_ms: number
+  detail?: string
+}
+
 export interface GbSettings {
   upstream_host: string
   upstream_port: number
@@ -108,6 +119,10 @@ export interface GbSettings {
   domain: string
   password: string
   transport: 'udp' | 'tcp' | string
+}
+
+export interface PlatformSettings {
+  ip: string
 }
 
 export interface MediaFileInfo {
@@ -127,6 +142,8 @@ export interface Health {
 export interface McpInfo {
   enabled: boolean
   endpoint: string
+  token?: string
+  token_configured?: boolean
 }
 
 export type Readout<T> = { data: T; error?: never } | { error: string; data?: never }
@@ -188,7 +205,11 @@ async function uploadBinary<T>(path: string, file: File): Promise<T> {
     // ignore
   }
   if (!response.ok) {
-    const raw = isObject(value) && typeof value.error === 'string' ? value.error : undefined
+    const raw = isObject(value) && typeof value.error === 'string'
+      ? value.error
+      : text.trim() && text.trim().length < 240
+        ? text.trim()
+        : undefined
     throw new Error(raw || `上传失败 (${response.status})`)
   }
   return value as T
@@ -201,6 +222,12 @@ function devicePath(id: string) {
 export const api = {
   health: (signal?: AbortSignal) => request<Health>('/health', 'GET', undefined, signal),
   mcpInfo: (signal?: AbortSignal) => request<McpInfo>('/mcp/info', 'GET', undefined, signal),
+  updateMcpSettings: (body: { enabled: boolean; token?: string; regenerate_token?: boolean }) =>
+    request<McpInfo>('/mcp/settings', 'PUT', body),
+  platformSettings: (signal?: AbortSignal) =>
+    request<PlatformSettings>('/settings/platform', 'GET', undefined, signal),
+  savePlatformSettings: (settings: PlatformSettings) =>
+    request<PlatformSettings>('/settings/platform', 'PUT', settings),
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
   devicesPaged: (
     params: { page: number; pageSize: number; driver?: string; status?: string; q?: string },

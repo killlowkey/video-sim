@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
 use sim_sdk::{
-    ActionDescriptor, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance, DeviceSpec,
-    DriverDescriptor, DriverError, GbSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
+    ActionDescriptor, ConnectedPeer, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance,
+    DeviceSpec, DriverDescriptor, DriverError, GbSettings, PlatformSettings, ProtocolDriver,
+    RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -46,6 +47,7 @@ const MAX_SPEED: f64 = 16.0;
 
 pub(crate) struct GbDriver {
     pub(crate) settings: Arc<RwLock<GbSettings>>,
+    pub(crate) platform: Arc<RwLock<PlatformSettings>>,
     pub(crate) media: Arc<MediaLibrary>,
 }
 
@@ -639,6 +641,8 @@ struct GbInstance {
     platform_id: String,
     transport: SipTransport,
     local: SocketAddrV4,
+    platform: Arc<RwLock<PlatformSettings>>,
+    started_at_ms: u64,
     profile: StreamProfile,
 }
 
@@ -727,7 +731,16 @@ impl ProtocolDriver for GbDriver {
             .resolve(cfg.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
         let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
-        Ok(Box::new(start(cfg, spec.name, operator, profile).await?))
+        Ok(Box::new(
+            start(
+                cfg,
+                spec.name,
+                operator,
+                profile,
+                Arc::clone(&self.platform),
+            )
+            .await?,
+        ))
     }
 }
 
@@ -848,6 +861,7 @@ async fn start(
     name: String,
     operator: Operator,
     profile: StreamProfile,
+    platform: Arc<RwLock<PlatformSettings>>,
 ) -> Result<GbInstance, DriverError> {
     let (link, local) = SipLink::connect(&operator).await?;
     let status = Arc::new(Mutex::new(Status {
@@ -865,6 +879,7 @@ async fn start(
     let endpoint = Endpoint {
         link,
         local,
+        platform: Arc::clone(&platform),
         operator,
         cfg,
         channels: channels.clone(),
@@ -894,6 +909,8 @@ async fn start(
         platform_id,
         transport,
         local,
+        platform,
+        started_at_ms: now_unix_ms(),
         profile,
     })
 }
@@ -904,6 +921,46 @@ impl DeviceInstance for GbInstance {
         let stopped = self.worker.finished().await;
         let state = self.status.lock().unwrap().clone();
         let presets = self.presets.lock().unwrap().snapshots();
+        let local_sip = match self.platform.read().unwrap().configured_host() {
+            Some(host) => format!("{host}:{}", self.local.port()),
+            None => self.local.to_string(),
+        };
+        let mut connections: Vec<ConnectedPeer> = Vec::new();
+        if !stopped {
+            let now = now_unix_ms();
+            connections.push(ConnectedPeer {
+                ip: self.upstream.ip().to_string(),
+                remote_addr: self.upstream.to_string(),
+                protocol: format!("GB28181 SIP/{}", self.transport.as_str().to_uppercase()),
+                role: if state.registered {
+                    "上级信令平台".into()
+                } else {
+                    "上级平台（注册中）".into()
+                },
+                active: state.registered,
+                connected_at_ms: self.started_at_ms,
+                last_seen_ms: now,
+                detail: Some(self.platform_id.clone()),
+            });
+            for stream in &state.streams {
+                let ip = stream
+                    .destination
+                    .rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or(&stream.destination)
+                    .to_owned();
+                connections.push(ConnectedPeer {
+                    ip,
+                    remote_addr: stream.destination.clone(),
+                    protocol: format!("GB28181 {}", stream.protocol),
+                    role: format!("媒体推流 ({})", stream.stream_type),
+                    active: true,
+                    connected_at_ms: stream.started_at_ms,
+                    last_seen_ms: now,
+                    detail: Some(format!("{} · SSRC {}", stream.channel_id, stream.ssrc)),
+                });
+            }
+        }
         RuntimeSnapshot {
             status: if stopped {
                 "stopped"
@@ -921,7 +978,7 @@ impl DeviceInstance for GbInstance {
                 "upstream_port": self.upstream.port(),
                 "upstream": self.upstream.to_string(),
                 "platform_id": self.platform_id,
-                "local_sip": self.local.to_string(),
+                "local_sip": local_sip,
                 "registration": if stopped { "stopped" } else { state.registration },
                 "registered": !stopped && state.registered,
                 "streaming": !stopped && state.active_streams > 0,
@@ -932,7 +989,9 @@ impl DeviceInstance for GbInstance {
                 "codec": "H264/PS",
                 "media_file": self.profile.clip.id,
                 "fps": self.profile.fps,
-                "bitrate_kbps": self.profile.effective_bitrate_kbps()
+                "bitrate_kbps": self.profile.effective_bitrate_kbps(),
+                "connection_count": connections.len(),
+                "connections": connections
             }),
         }
     }
@@ -1041,6 +1100,7 @@ struct Registration {
 struct Endpoint {
     link: SipLink,
     local: SocketAddrV4,
+    platform: Arc<RwLock<PlatformSettings>>,
     operator: Operator,
     cfg: Config,
     channels: Vec<String>,
@@ -1599,7 +1659,13 @@ impl Endpoint {
         let queried_id = &query.device_id;
         let name = xml_name(&self.name);
         let channel_count = self.channels.len();
-        let local_ip = self.local.ip();
+        let local_ip = self
+            .platform
+            .read()
+            .unwrap()
+            .configured_host()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.local.ip().to_string());
         let local_port = self.local.port();
         let response_device_id;
         let data = match query.cmd_type.as_str() {

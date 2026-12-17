@@ -1,4 +1,5 @@
 import {
+  type ConnectedPeer,
   DEFAULT_GB_PLATFORM_ID,
   DEFAULT_GB_PORT,
   type Device,
@@ -204,9 +205,6 @@ export function protocolMeta(driverId: string, driver?: Driver): ProtocolVisual 
   }
   if (id === 'itc_nettv') {
     return { label: 'ItcNetTVSDK', tone: 'sdk', defaultNamePrefix: 'ITC SDK 设备' }
-  }
-  if (id === 'custom_sdk') {
-    return { label: '自研 SDK', tone: 'sdk', defaultNamePrefix: 'SDK 设备' }
   }
   return {
     label: driver?.name || driverId,
@@ -515,7 +513,19 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
   const entries: DisplayEntry[] = []
   for (const [key, value] of Object.entries(details)) {
     if (value === undefined || value === null || value === '') continue
-    if (key === 'registered' || key === 'streams' || key === 'presets' || key === 'recent_events' || key === 'sdk_port' || key === 'upstream_host' || key === 'upstream_port') continue
+    if (
+      key === 'registered'
+      || key === 'streams'
+      || key === 'presets'
+      || key === 'recent_events'
+      || key === 'connections'
+      || key === 'connection_count'
+      || key === 'port'
+      || key === 'rtsp_port'
+      || key === 'sdk_port'
+      || key === 'upstream_host'
+      || key === 'upstream_port'
+    ) continue
 
     if (key === 'registration' && typeof value === 'string') {
       const reg = formatRegistration(value)
@@ -647,6 +657,16 @@ export function parseItcEvents(details: unknown): ItcEventRecord[] {
     isObject(item)
     && typeof item.seq === 'number'
     && typeof item.command_hex === 'string'
+  ))
+}
+
+export function parseConnectedPeers(details: unknown): ConnectedPeer[] {
+  if (!isObject(details) || !Array.isArray(details.connections)) return []
+  return details.connections.filter((item): item is ConnectedPeer => (
+    isObject(item)
+    && typeof item.ip === 'string'
+    && typeof item.remote_addr === 'string'
+    && typeof item.protocol === 'string'
   ))
 }
 

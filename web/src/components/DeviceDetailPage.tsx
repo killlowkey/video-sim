@@ -1,5 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, BellRing, ChevronDown, LoaderCircle, Pencil, Play, Save, Square, Trash2, Zap } from 'lucide-react'
+import { ArrowLeft, BellRing, ChevronDown, LoaderCircle, Pencil, Play, Save, Server, Square, Trash2, Zap } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
@@ -27,6 +27,7 @@ import {
   type FormValues,
   formValuesFromConfig,
   initialFormValues,
+  parseConnectedPeers,
   parseGbPresets,
   parseGbStreams,
   parseItcEvents,
@@ -39,6 +40,7 @@ interface DeviceDetailPageProps {
   drivers: Driver[]
   mediaFiles: MediaFileInfo[]
   gbGlobal?: GbSettings
+  refreshToken: number
   onMediaUploaded: (item: MediaFileInfo) => void
   onNotify: (text: string, tone?: 'success' | 'error') => void
 }
@@ -47,6 +49,7 @@ export function DeviceDetailPage({
   drivers,
   mediaFiles,
   gbGlobal,
+  refreshToken,
   onMediaUploaded,
   onNotify,
 }: DeviceDetailPageProps) {
@@ -85,6 +88,10 @@ export function DeviceDetailPage({
     loadDevice(false)
     return () => ctrl.current?.abort()
   }, [loadDevice])
+
+  useEffect(() => {
+    if (refreshToken > 0) loadDevice(true)
+  }, [refreshToken, loadDevice])
 
   const device = readout?.data
   const driver = useMemo(
@@ -243,6 +250,8 @@ export function DeviceDetailPage({
   const activeGbStreams = parseGbStreams(details)
   const gbPresets = parseGbPresets(details)
   const itcEvents = parseItcEvents(details)
+  const connectedPeers = parseConnectedPeers(details)
+  const uniqueServerIps = Array.from(new Set(connectedPeers.map(p => p.ip)))
   const itcListeners = typeof detailObj?.alarm_listeners === 'number' ? detailObj.alarm_listeners : 0
   const itcChannels = typeof detailObj?.channels === 'number'
     ? detailObj.channels
@@ -343,6 +352,55 @@ export function DeviceDetailPage({
 
       <div className="detail-grid">
         <div className="detail-col">
+          <section className="detail-card">
+            <div className="detail-card-head">
+              <h2>
+                <Server size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+                已连接服务器 ({connectedPeers.length})
+              </h2>
+              <StatusBadge
+                tone={connectedPeers.some(p => p.active) ? 'good' : 'muted'}
+                label={
+                  uniqueServerIps.length > 0
+                    ? `${uniqueServerIps.length} 台服务器 · ${connectedPeers.length} 个连接`
+                    : '暂无连接'
+                }
+              />
+            </div>
+            <div className="detail-card-body">
+              {connectedPeers.length > 0 ? (
+                <div className="peer-list">
+                  {connectedPeers.map((peer, idx) => (
+                    <div key={`${peer.remote_addr}-${peer.protocol}-${idx}`} className="peer-row">
+                      <div className="peer-row-main">
+                        <span
+                          className={`mini-dot ${peer.active ? 'good' : 'muted'}`}
+                          title={peer.active ? '活跃连接' : '近期访问'}
+                          aria-hidden="true"
+                        />
+                        <CopyChip value={peer.remote_addr} />
+                        <span className="sub-tag mono">{peer.protocol}</span>
+                        <span className="peer-role">{peer.role}</span>
+                      </div>
+                      <div className="peer-row-meta mono">
+                        {peer.detail && <span>{peer.detail}</span>}
+                        {peer.last_seen_ms > 0 && (
+                          <span>最近活动 {formatEventTime(peer.last_seen_ms)}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty-inline">
+                  {isRunningOrStarting
+                    ? '当前暂无外部服务器连接此设备'
+                    : '设备未启动'}
+                </p>
+              )}
+            </div>
+          </section>
+
           {device.driver === 'gb28181' && (
             <section className="detail-card">
               <div className="detail-card-head">
