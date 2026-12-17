@@ -70,7 +70,7 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         .insert(header::HOST, "foreign.invalid:8080".parse()?);
     assert_eq!(app.clone().oneshot(bad_host).await?.status(), 403);
 
-    // Save global GB28181 settings via REST API
+    // Save global GB28181 settings via REST API (legacy upstream string)
     let gb_res = app
         .clone()
         .oneshot(request(
@@ -86,7 +86,28 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         ))
         .await?;
     assert_eq!(gb_res.status(), 200);
-    assert_eq!(body(gb_res).await["transport"], "tcp");
+    let gb_body = body(gb_res).await;
+    assert_eq!(gb_body["transport"], "tcp");
+    assert_eq!(gb_body["upstream_host"], "127.0.0.1");
+    assert_eq!(gb_body["upstream_port"], 5060);
+
+    // Save with split host/port and default platform_id
+    let gb_split_res = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/settings/gb28181",
+            Some(json!({
+                "upstream_host": "127.0.0.1",
+                "upstream_port": 5061,
+                "transport": "udp"
+            })),
+        ))
+        .await?;
+    assert_eq!(gb_split_res.status(), 200);
+    let gb_split = body(gb_split_res).await;
+    assert_eq!(gb_split["upstream"], "127.0.0.1:5061");
+    assert_eq!(gb_split["platform_id"], "34020000002000000001");
 
     // Upload an Annex-B H.264 file (>0 bytes) to /api/v1/media
     let sample_bytes = include_bytes!("../../sim-media/assets/sample.h264");

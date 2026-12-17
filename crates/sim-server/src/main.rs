@@ -93,11 +93,12 @@ async fn main() -> anyhow::Result<()> {
     };
     let media = Arc::new(MediaLibrary::open(media_dir).map_err(|msg| anyhow::anyhow!(msg))?);
     let repo = Repository::open(&cli.db).await?;
-    let initial_gb = match repo.get_setting(api::GB_SETTINGS_KEY).await? {
+    let mut initial_gb = match repo.get_setting(api::GB_SETTINGS_KEY).await? {
         Some(value) => serde_json::from_value::<GbSettings>(value)
             .unwrap_or_else(|_| sim_proto::gb_settings_from_env()),
         None => sim_proto::gb_settings_from_env(),
     };
+    initial_gb.normalize();
     let gb_settings = Arc::new(RwLock::new(initial_gb));
 
     let mut registry = DriverRegistry::default();

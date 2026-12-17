@@ -105,15 +105,30 @@ pub struct BatchResult {
     pub failed: Vec<BatchFailure>,
 }
 
+pub const DEFAULT_GB_PLATFORM_ID: &str = "34020000002000000001";
+pub const DEFAULT_GB_PORT: u16 = 5060;
+
 pub fn default_gb_transport() -> String {
     "udp".into()
+}
+
+pub fn default_gb_port() -> u16 {
+    DEFAULT_GB_PORT
+}
+
+pub fn default_gb_platform_id() -> String {
+    DEFAULT_GB_PLATFORM_ID.into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GbSettings {
     #[serde(default)]
-    pub upstream: String,
+    pub upstream_host: String,
+    #[serde(default = "default_gb_port")]
+    pub upstream_port: u16,
     #[serde(default)]
+    pub upstream: String,
+    #[serde(default = "default_gb_platform_id")]
     pub platform_id: String,
     #[serde(default)]
     pub domain: String,
@@ -123,11 +138,51 @@ pub struct GbSettings {
     pub transport: String,
 }
 
+impl GbSettings {
+    pub fn normalize(&mut self) {
+        self.upstream_host = self.upstream_host.trim().to_owned();
+        self.upstream = self.upstream.trim().to_owned();
+        self.platform_id = self.platform_id.trim().to_owned();
+        self.domain = self.domain.trim().to_owned();
+        self.password = self.password.trim().to_owned();
+        self.transport = if self.transport.trim().eq_ignore_ascii_case("tcp") {
+            "tcp".into()
+        } else {
+            "udp".into()
+        };
+
+        if !self.upstream_host.is_empty() {
+            if self.upstream_port == 0 {
+                self.upstream_port = DEFAULT_GB_PORT;
+            }
+            self.upstream = format!("{}:{}", self.upstream_host, self.upstream_port);
+        } else if !self.upstream.is_empty() {
+            if let Some((host, port_str)) = self.upstream.rsplit_once(':')
+                && !host.contains(':')
+                && let Ok(port) = port_str.trim().parse::<u16>()
+                && port > 0
+            {
+                self.upstream_host = host.trim().to_owned();
+                self.upstream_port = port;
+                self.upstream = format!("{}:{}", self.upstream_host, self.upstream_port);
+            }
+        } else if self.upstream_port == 0 {
+            self.upstream_port = DEFAULT_GB_PORT;
+        }
+
+        if self.platform_id.is_empty() {
+            self.platform_id = DEFAULT_GB_PLATFORM_ID.into();
+        }
+    }
+}
+
 impl Default for GbSettings {
     fn default() -> Self {
         Self {
+            upstream_host: String::new(),
+            upstream_port: DEFAULT_GB_PORT,
             upstream: String::new(),
-            platform_id: String::new(),
+            platform_id: default_gb_platform_id(),
             domain: String::new(),
             password: String::new(),
             transport: default_gb_transport(),

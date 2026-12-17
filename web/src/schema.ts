@@ -1,4 +1,13 @@
-import { type Device, type Driver, type GbSettings, isObject, type JsonObject } from './api'
+import {
+  DEFAULT_GB_PLATFORM_ID,
+  DEFAULT_GB_PORT,
+  type Device,
+  type Driver,
+  type GbSettings,
+  type GbStreamInfo,
+  isObject,
+  type JsonObject,
+} from './api'
 
 export type FieldKind = 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'object' | 'media'
 
@@ -64,15 +73,28 @@ const FIELD_META: Record<string, FieldMeta> = {
     mono: true,
     section: 'primary',
   },
+  upstream_host: {
+    label: '上级平台地址',
+    placeholder: '192.168.1.10',
+    mono: true,
+    section: 'gb_override',
+  },
+  upstream_port: {
+    label: '上级平台端口',
+    placeholder: String(DEFAULT_GB_PORT),
+    mono: true,
+    section: 'gb_override',
+  },
   upstream: {
-    label: '上级国标地址',
+    label: '上级平台地址',
     placeholder: '192.168.1.10:5060',
     mono: true,
     section: 'gb_override',
   },
   platform_id: {
-    label: '上级平台编码',
-    placeholder: '34020000002000000001',
+    label: '服务器 SIP 编号',
+    placeholder: DEFAULT_GB_PLATFORM_ID,
+    hint: `默认 ${DEFAULT_GB_PLATFORM_ID}（20 位数字）`,
     mono: true,
     section: 'gb_override',
   },
@@ -223,8 +245,10 @@ export function parseSchemaFields(
 
     let placeholder = meta?.placeholder ?? (prop.default !== undefined ? String(prop.default) : undefined)
     if (driverId === 'gb28181' && gbGlobal) {
+      if (key === 'upstream_host' && gbGlobal.upstream_host) placeholder = `跟随全局 (${gbGlobal.upstream_host})`
+      if (key === 'upstream_port' && gbGlobal.upstream_port) placeholder = String(gbGlobal.upstream_port)
       if (key === 'upstream' && gbGlobal.upstream) placeholder = `跟随全局 (${gbGlobal.upstream})`
-      if (key === 'platform_id' && gbGlobal.platform_id) placeholder = `跟随全局 (${gbGlobal.platform_id})`
+      if (key === 'platform_id' && gbGlobal.platform_id) placeholder = `默认 (${gbGlobal.platform_id})`
       if (key === 'domain' && gbGlobal.domain) placeholder = `跟随全局 (${gbGlobal.domain})`
       if (key === 'password' && gbGlobal.password) placeholder = '留空跟随全局密码'
     }
@@ -264,11 +288,15 @@ export function generateGbDeviceId(existingIds: Iterable<string> = []): string {
   return `3402000000132${tail}`
 }
 
-export function initialFormValues(fields: SchemaField[], existingGbIds: string[] = []): FormValues {
+export function initialFormValues(
+  fields: SchemaField[],
+  existingGbIds: string[] = [],
+  gbGlobal?: GbSettings,
+): FormValues {
   const values: FormValues = {}
   for (const field of fields) {
     if (field.kind === 'object' && field.children) {
-      values[field.key] = initialFormValues(field.children, existingGbIds)
+      values[field.key] = initialFormValues(field.children, existingGbIds, gbGlobal)
     } else if (field.kind === 'boolean') {
       values[field.key] = typeof field.defaultValue === 'boolean' ? field.defaultValue : false
     } else if (field.kind === 'media') {
@@ -281,6 +309,10 @@ export function initialFormValues(fields: SchemaField[], existingGbIds: string[]
           : ''
     } else if (field.key === 'device_id' && field.pattern === '^[0-9]{20}$') {
       values[field.key] = generateGbDeviceId(existingGbIds)
+    } else if (field.key === 'platform_id') {
+      values[field.key] = gbGlobal?.platform_id || (typeof field.defaultValue === 'string' ? field.defaultValue : DEFAULT_GB_PLATFORM_ID)
+    } else if (field.key === 'upstream_port') {
+      values[field.key] = String(gbGlobal?.upstream_port || field.defaultValue || DEFAULT_GB_PORT)
     } else if ((field.key === 'port' || field.key === 'rtsp_port') && field.defaultValue === 0) {
       values[field.key] = ''
     } else if (field.defaultValue !== undefined) {
@@ -292,8 +324,16 @@ export function initialFormValues(fields: SchemaField[], existingGbIds: string[]
   return values
 }
 
-export function formValuesFromConfig(fields: SchemaField[], config: JsonObject): FormValues {
-  const values = initialFormValues(fields)
+export function formValuesFromConfig(fields: SchemaField[], config: JsonObject, gbGlobal?: GbSettings): FormValues {
+  const values = initialFormValues(fields, [], gbGlobal)
+  // Support legacy devices saved with combined "upstream": "ip:port"
+  if (typeof config.upstream === 'string' && config.upstream.includes(':') && !config.upstream_host) {
+    const idx = config.upstream.lastIndexOf(':')
+    const host = config.upstream.slice(0, idx).trim()
+    const port = config.upstream.slice(idx + 1).trim()
+    if (host) values.upstream_host = host
+    if (port) values.upstream_port = port
+  }
   for (const field of fields) {
     if (!(field.key in config)) continue
     const val = config[field.key]
@@ -303,7 +343,7 @@ export function formValuesFromConfig(fields: SchemaField[], config: JsonObject):
     } else if ((field.key === 'port' || field.key === 'rtsp_port') && val === 0) {
       values[field.key] = ''
     } else if (field.kind === 'object' && field.children && isObject(val)) {
-      values[field.key] = formValuesFromConfig(field.children, val)
+      values[field.key] = formValuesFromConfig(field.children, val, gbGlobal)
     } else {
       values[field.key] = String(val)
     }
@@ -442,7 +482,7 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
   const entries: DisplayEntry[] = []
   for (const [key, value] of Object.entries(details)) {
     if (value === undefined || value === null || value === '') continue
-    if (key === 'registered') continue
+    if (key === 'registered' || key === 'streams' || key === 'upstream_host' || key === 'upstream_port') continue
 
     if (key === 'registration' && typeof value === 'string') {
       const reg = formatRegistration(value)
@@ -517,7 +557,7 @@ export function formatConfigEntries(config: JsonObject): DisplayEntry[] {
     }
     const isSecret = FIELD_META[key]?.secret ?? /pass|secret|token/i.test(key)
     const text = isSecret ? '••••••••' : typeof value === 'boolean' ? (value ? '是' : '否') : typeof value === 'object' ? JSON.stringify(value) : String(value)
-    const copyable = !isSecret && ['device_id', 'upstream', 'platform_id', 'url', 'rtsp_url', 'xaddr'].includes(key)
+    const copyable = !isSecret && ['device_id', 'upstream', 'upstream_host', 'platform_id', 'url', 'rtsp_url', 'xaddr'].includes(key)
     entries.push({
       key,
       label: fieldLabel(key),
@@ -533,4 +573,35 @@ export function collectGbIds(devices: Device[]): string[] {
   return devices
     .map(d => (typeof d.config?.device_id === 'string' ? d.config.device_id : ''))
     .filter(Boolean)
+}
+
+export function parseGbStreams(details: unknown): GbStreamInfo[] {
+  if (!isObject(details) || !Array.isArray(details.streams)) return []
+  return details.streams.filter((item): item is GbStreamInfo => (
+    isObject(item)
+    && typeof item.call_id === 'string'
+    && typeof item.destination === 'string'
+  ))
+}
+
+export function formatStreamType(streamType: string): string {
+  switch (streamType.toLowerCase()) {
+    case 'play': return '实时预览'
+    case 'playback': return '录像回放'
+    case 'download': return '录像下载'
+    default: return streamType
+  }
+}
+
+export function formatStreamSpeed(speed: number, paused: boolean): string {
+  if (paused) return '已暂停'
+  if (!Number.isFinite(speed) || Math.abs(speed - 1) < 0.01) return '1x'
+  return `${Number(speed.toFixed(2))}x`
+}
+
+export function formatMediaName(mediaFile: unknown): string {
+  if (typeof mediaFile !== 'string' || !mediaFile || mediaFile === 'builtin') {
+    return '内置测试流'
+  }
+  return mediaFile
 }

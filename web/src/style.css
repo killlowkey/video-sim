@@ -922,6 +922,122 @@ code, .mono {
   gap: 10px;
 }
 
+.field-row-host-port {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  gap: 10px;
+}
+
+/* Active Streams Display */
+.stream-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stream-mini-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.stream-dest {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.stream-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.stream-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.stream-card .kv-list {
+  background: var(--surface);
+}
+
+.stream-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stream-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stream-stats {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.stream-type-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--good);
+  background: var(--good-bg);
+}
+
+.stream-type-tag.sm {
+  padding: 1px 6px;
+  font-size: 11px;
+}
+
+.stream-type-tag.playback {
+  color: var(--gb);
+  background: var(--gb-bg);
+}
+
+.stream-type-tag.download {
+  color: var(--onvif);
+  background: var(--onvif-bg);
+}
+
+.speed-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--info);
+  background: var(--info-bg);
+  white-space: nowrap;
+}
+
+.speed-tag.sm {
+  padding: 1px 5px;
+  font-size: 11px;
+}
+
+.speed-tag.paused {
+  color: var(--warn);
+  background: var(--warn-bg);
+}
+
 .form-disclosure {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1583,7 +1699,7 @@ code, .mono {
   .search-box { width: 100%; }
   .bar-right { width: 100%; justify-content: space-between; }
   .device-title { max-width: 150px; }
-  .field-row-2 { grid-template-columns: minmax(0, 1fr); }
+  .field-row-2, .field-row-host-port { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (prefers-reduced-motion: reduce) {

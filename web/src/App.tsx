@@ -17,12 +17,15 @@ import {
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import {
   api,
+  DEFAULT_GB_PLATFORM_ID,
+  DEFAULT_GB_PORT,
   type Device,
   type DeviceState,
   type DeviceWithState,
   type Driver,
   deviceStatus,
   errorMessage,
+  formatBytes,
   type GbSettings,
   type Health,
   isObject,
@@ -37,7 +40,14 @@ import { GbSettingsModal } from './components/GbSettingsModal'
 import { McpModal } from './components/McpModal'
 import { MediaModal } from './components/MediaModal'
 import { CopyChip, Notice, ProtocolTag, StatusBadge, Toast } from './components/ui'
-import { collectGbIds, protocolMeta } from './schema'
+import {
+  collectGbIds,
+  formatMediaName,
+  formatStreamSpeed,
+  formatStreamType,
+  parseGbStreams,
+  protocolMeta,
+} from './schema'
 
 async function readout<T>(promise: Promise<T>): Promise<Readout<T>> {
   try {
@@ -137,6 +147,58 @@ function DeviceEndpointCell({ device, state, gbGlobal }: { device: Device; state
   return <span className="cell-muted">—</span>
 }
 
+function DeviceStreamCell({ device, state }: { device: Device; state?: Readout<DeviceState> }) {
+  const details = isObject(state?.data?.details) ? state.data.details : undefined
+  const mediaName = formatMediaName(details?.media_file ?? device.config?.media_file)
+
+  if (device.driver === 'gb28181') {
+    const streams = parseGbStreams(details)
+    if (streams.length > 0) {
+      return (
+        <div className="stream-cell">
+          {streams.map(s => (
+            <div key={s.call_id} className="stream-mini-row">
+              <span className={`stream-type-tag sm ${s.stream_type.toLowerCase()}`}>
+                {formatStreamType(s.stream_type)}
+              </span>
+              <span className="mono stream-dest">{s.destination}</span>
+              <span className="sub-tag mono">{s.protocol}</span>
+              {(s.paused || Math.abs(s.speed - 1) >= 0.01) && (
+                <span className={`speed-tag sm${s.paused ? ' paused' : ''}`}>
+                  {formatStreamSpeed(s.speed, s.paused)}
+                </span>
+              )}
+              <span className="cell-muted mono">
+                {formatMediaName(s.media_file)} · {formatBytes(s.bytes_sent)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )
+    }
+    const isOnline = (state?.data?.status || '').toLowerCase() === 'running'
+    return (
+      <span className="cell-muted">
+        {isOnline ? `待点播 · ${mediaName}` : `未推流 · ${mediaName}`}
+      </span>
+    )
+  }
+
+  if (device.driver === 'rtsp' || device.driver === 'onvif') {
+    const fps = typeof details?.fps === 'number' ? details.fps : typeof device.config?.fps === 'number' ? device.config.fps : undefined
+    const bitrate = typeof details?.bitrate_kbps === 'number' ? details.bitrate_kbps : undefined
+    return (
+      <span className="cell-muted mono">
+        {mediaName}
+        {fps ? ` · ${fps}fps` : ''}
+        {bitrate ? ` · ${bitrate}k` : ''}
+      </span>
+    )
+  }
+
+  return <span className="cell-muted">—</span>
+}
+
 function DeviceListPage({
   drivers,
   gbSettings,
@@ -218,7 +280,7 @@ function DeviceListPage({
     if (items.some(d => ['starting', 'stopping'].includes((d.state?.status || '').toLowerCase()))) {
       return 2000
     }
-    if (pageData.running_count > 0) return 5000
+    if (pageData.running_count > 0) return 3000
     return 0
   }, [pageData, items])
 
@@ -606,6 +668,7 @@ function DeviceListPage({
                     <th scope="col">设备名称</th>
                     <th scope="col">协议</th>
                     <th scope="col">连接 / 标识</th>
+                    <th scope="col">当前推流</th>
                     <th scope="col">状态</th>
                     <th scope="col" className="col-actions">操作</th>
                   </tr>
@@ -645,6 +708,9 @@ function DeviceListPage({
                         </td>
                         <td onClick={stopProp}>
                           <DeviceEndpointCell device={device} state={stateReadout} gbGlobal={gbSettings} />
+                        </td>
+                        <td>
+                          <DeviceStreamCell device={device} state={stateReadout} />
                         </td>
                         <td>
                           <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
@@ -796,8 +862,10 @@ export function App() {
   const [mcp, setMcp] = useState<Readout<McpInfo>>()
   const [driverReadout, setDriverReadout] = useState<Readout<Driver[]>>()
   const [gbSettings, setGbSettings] = useState<GbSettings>({
+    upstream_host: '',
+    upstream_port: DEFAULT_GB_PORT,
     upstream: '',
-    platform_id: '',
+    platform_id: DEFAULT_GB_PLATFORM_ID,
     domain: '',
     password: '',
     transport: 'udp',
@@ -854,7 +922,7 @@ export function App() {
   }, [driverReadout])
 
   const healthy = ['ok', 'healthy', 'up', 'ready'].includes((health?.data?.status || '').toLowerCase())
-  const gbConfigured = Boolean(gbSettings.upstream && gbSettings.platform_id)
+  const gbConfigured = Boolean(gbSettings.upstream_host || gbSettings.upstream)
 
   const handleCountsUpdate = useCallback((counts: Record<string, number>, gbIds: string[]) => {
     setCountsByDriver(counts)

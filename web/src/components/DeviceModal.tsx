@@ -69,7 +69,7 @@ export function DeviceModal({
   )
 
   const [name, setName] = useState('')
-  const [values, setValues] = useState<FormValues>(() => initialFormValues(fields, existingGbIds))
+  const [values, setValues] = useState<FormValues>(() => initialFormValues(fields, existingGbIds, gbGlobal))
   const [errors, setErrors] = useState<FormErrors>({})
   const [autoStart, setAutoStart] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -85,7 +85,7 @@ export function DeviceModal({
     const nextDriver = orderedDrivers.find(d => d.id === nextId)
     const nextFields = parseSchemaFields(nextDriver?.config_schema, nextDriver?.id, gbGlobal)
     setDriverId(nextId)
-    setValues(initialFormValues(nextFields, existingGbIds))
+    setValues(initialFormValues(nextFields, existingGbIds, gbGlobal))
     setErrors({})
     setSubmitError('')
   }

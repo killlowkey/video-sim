@@ -8,6 +8,7 @@ import {
   type DriverAction,
   deviceStatus,
   errorMessage,
+  formatBytes,
   type GbSettings,
   isObject,
   jsonText,
@@ -18,10 +19,14 @@ import {
   buildSchemaPayload,
   formatConfigEntries,
   formatDetailEntries,
+  formatMediaName,
+  formatStreamSpeed,
+  formatStreamType,
   type FormErrors,
   type FormValues,
   formValuesFromConfig,
   initialFormValues,
+  parseGbStreams,
   parseSchemaFields,
 } from '../schema'
 import { SchemaForm } from './SchemaForm'
@@ -93,7 +98,11 @@ export function DeviceDetailPage({
 
   useEffect(() => {
     if (!device || editing) return
-    const ms = rawStatus === 'starting' || rawStatus === 'stopping' ? 2000 : rawStatus === 'running' ? 5000 : 0
+    const ms = rawStatus === 'starting' || rawStatus === 'stopping'
+      ? 2000
+      : rawStatus === 'running'
+        ? 2500
+        : 0
     if (!ms) return
     const timer = window.setTimeout(() => {
       if (!document.hidden) loadDevice(true)
@@ -145,7 +154,7 @@ export function DeviceDetailPage({
   function startEdit() {
     if (!device) return
     setEditName(device.name)
-    setEditValues(formValuesFromConfig(configFields, device.config))
+    setEditValues(formValuesFromConfig(configFields, device.config, gbGlobal))
     setEditErrors({})
     setSaveError('')
     setEditing(true)
@@ -227,6 +236,8 @@ export function DeviceDetailPage({
   const streamUrls = Array.isArray(detailObj?.stream_urls)
     ? detailObj.stream_urls.filter((v): v is string => typeof v === 'string')
     : []
+  const activeGbStreams = parseGbStreams(details)
+  const mediaLabel = formatMediaName(detailObj?.media_file ?? device.config?.media_file)
 
   const detailEntries = formatDetailEntries(details).filter(
     e => !['url', 'rtsp_url', 'xaddr', 'channel_ids', 'stream_urls'].includes(e.key),
@@ -320,6 +331,79 @@ export function DeviceDetailPage({
 
       <div className="detail-grid">
         <div className="detail-col">
+          {device.driver === 'gb28181' && (
+            <section className="detail-card">
+              <div className="detail-card-head">
+                <h2>向服务器推流 ({activeGbStreams.length})</h2>
+                <StatusBadge
+                  tone={activeGbStreams.length > 0 ? 'good' : 'muted'}
+                  label={activeGbStreams.length > 0 ? `${activeGbStreams.length} 路推流中` : '当前空闲'}
+                />
+              </div>
+              <div className="detail-card-body">
+                {activeGbStreams.length > 0 ? (
+                  <div className="stream-card-list">
+                    {activeGbStreams.map(stream => (
+                      <div key={stream.call_id} className="stream-card">
+                        <div className="stream-card-head">
+                          <div className="stream-card-badges">
+                            <span className={`stream-type-tag ${stream.stream_type.toLowerCase()}`}>
+                              {formatStreamType(stream.stream_type)}
+                            </span>
+                            <span className="sub-tag mono">{stream.protocol}</span>
+                            {(stream.paused || Math.abs(stream.speed - 1) >= 0.01) && (
+                              <span className={`speed-tag${stream.paused ? ' paused' : ''}`}>
+                                {formatStreamSpeed(stream.speed, stream.paused)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="stream-stats mono">
+                            {stream.frames_sent} 帧 · {formatBytes(stream.bytes_sent)}
+                          </span>
+                        </div>
+
+                        <dl className="kv-list">
+                          <div className="kv-row">
+                            <dt>推流目标</dt>
+                            <dd><CopyChip value={stream.destination} /></dd>
+                          </div>
+                          <div className="kv-row">
+                            <dt>通道编码</dt>
+                            <dd><CopyChip value={stream.channel_id} /></dd>
+                          </div>
+                          <div className="kv-row">
+                            <dt>SSRC</dt>
+                            <dd><CopyChip value={stream.ssrc} /></dd>
+                          </div>
+                          <div className="kv-row">
+                            <dt>码流内容</dt>
+                            <dd className="mono">
+                              {formatMediaName(stream.media_file)} · {stream.codec} · {stream.fps}fps · {stream.bitrate_kbps}kbps
+                            </dd>
+                          </div>
+                          {(stream.start_time || stream.end_time) && (
+                            <div className="kv-row">
+                              <dt>录像时间段</dt>
+                              <dd className="mono">
+                                {stream.start_time ?? '—'} ~ {stream.end_time ?? '—'}
+                              </dd>
+                            </div>
+                          )}
+                        </dl>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="empty-inline">
+                    {isRunningOrStarting
+                      ? `暂无活跃推流，等待上级平台点播或录像回放（媒体源：${mediaLabel}）`
+                      : `设备未启动（媒体源：${mediaLabel}）`}
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
           {(xaddr || streamUrl) && (
             <section className="detail-card">
               <h2>接入地址</h2>

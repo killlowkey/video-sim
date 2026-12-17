@@ -135,7 +135,8 @@ mod tests {
                     "device_id": "34020000001320000002",
                     "channels": 4,
                     "transport": "tcp",
-                    "upstream": "127.0.0.1:5060",
+                    "upstream_host": "127.0.0.1",
+                    "upstream_port": 5060,
                     "platform_id": "34020000002000000001"
                 }))
                 .is_ok()

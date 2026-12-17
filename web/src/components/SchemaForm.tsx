@@ -53,11 +53,14 @@ export function SchemaForm({
   const overrideFields = fields.filter(f => f.section === 'gb_override')
   const mediaFields = fields.filter(f => f.section === 'media')
 
-  const hasOverrideValue = overrideFields.some(f => {
-    const v = values[f.key]
-    return typeof v === 'string' ? v.trim().length > 0 : Boolean(v)
-  })
+  const hasCustomOverride = Boolean(
+    (typeof values.upstream_host === 'string' && values.upstream_host.trim().length > 0)
+    || (typeof values.domain === 'string' && values.domain.trim().length > 0)
+    || (typeof values.password === 'string' && values.password.trim().length > 0),
+  )
+  const hasGlobalUpstream = Boolean(gbGlobal?.upstream_host || gbGlobal?.upstream)
   const hasOverrideError = overrideFields.some(f => Boolean(errors[prefix ? `${prefix}.${f.key}` : f.key]))
+  const openOverride = !hasGlobalUpstream || hasCustomOverride || hasOverrideError
 
   async function handleQuickUpload(event: ChangeEvent<HTMLInputElement>, key: string) {
     const file = event.target.files?.[0]
@@ -165,6 +168,7 @@ export function SchemaForm({
     }
 
     const isGbId = field.key === 'device_id' && field.pattern === '^[0-9]{20}$'
+    const isPlatformId = field.key === 'platform_id' && field.pattern === '^[0-9]{20}$'
     const isTransport = field.key === 'transport' && field.enumValues?.length
 
     if (isTransport) {
@@ -209,7 +213,7 @@ export function SchemaForm({
             {field.label}
             {field.required && <span className="req" aria-hidden="true">*</span>}
           </label>
-          {isGbId && (
+          {(isGbId || isPlatformId) && (
             <span className={`char-count${stringValue.length === 20 && /^[0-9]{20}$/.test(stringValue) ? ' valid' : ''}`}>
               {stringValue.length}/20
             </span>
@@ -284,6 +288,20 @@ export function SchemaForm({
               <span>生成</span>
             </button>
           </div>
+        ) : isPlatformId ? (
+          <input
+            id={`field-${path}`}
+            type="text"
+            inputMode="numeric"
+            maxLength={20}
+            spellCheck={false}
+            autoComplete="off"
+            className={`mono${error ? ' input-invalid' : ''}`}
+            value={stringValue}
+            placeholder={field.placeholder}
+            disabled={disabled}
+            onChange={e => update(field.key, e.target.value.replace(/\D/g, '').slice(0, 20))}
+          />
         ) : field.secret ? (
           <div className="input-with-action">
             <input
@@ -353,13 +371,30 @@ export function SchemaForm({
       )}
 
       {overrideFields.length > 0 && (
-        <details className="form-disclosure" open={hasOverrideValue || hasOverrideError}>
+        <details className="form-disclosure" open={openOverride}>
           <summary>
             <ChevronDown size={14} />
-            <span>单独指定上级国标平台（可选，留空跟随全局设置）</span>
+            <span>
+              {hasGlobalUpstream
+                ? `上级国标平台（全局：${gbGlobal?.upstream || `${gbGlobal?.upstream_host}:${gbGlobal?.upstream_port}`}，可单独覆盖）`
+                : '上级国标平台设置'}
+            </span>
           </summary>
           <div className="form-disclosure-body">
-            {overrideFields.map(renderField)}
+            {overrideFields.some(f => f.key === 'upstream_host' || f.key === 'upstream_port') && (
+              <div className="field-row-host-port">
+                {overrideFields.filter(f => f.key === 'upstream_host' || f.key === 'upstream_port').map(renderField)}
+              </div>
+            )}
+            {overrideFields.filter(f => f.key === 'platform_id').map(renderField)}
+            {overrideFields.some(f => f.key === 'domain' || f.key === 'password') && (
+              <div className="field-row-2">
+                {overrideFields.filter(f => f.key === 'domain' || f.key === 'password').map(renderField)}
+              </div>
+            )}
+            {overrideFields
+              .filter(f => !['upstream_host', 'upstream_port', 'platform_id', 'domain', 'password'].includes(f.key))
+              .map(renderField)}
           </div>
         </details>
       )}

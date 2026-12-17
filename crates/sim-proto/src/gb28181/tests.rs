@@ -46,6 +46,8 @@ fn multi_channel_and_override_resolution() {
     assert_eq!(ids[2], "34020000001320000101");
 
     let global = GbSettings {
+        upstream_host: "127.0.0.1".into(),
+        upstream_port: 5060,
         upstream: "127.0.0.1:5060".into(),
         platform_id: PLATFORM.into(),
         domain: REALM.into(),
@@ -56,7 +58,9 @@ fn multi_channel_and_override_resolution() {
         device_id: DEVICE.into(),
         channels: 4,
         transport: Some("tcp".into()),
-        upstream: Some("127.0.0.1:5061".into()),
+        upstream_host: Some("127.0.0.1".into()),
+        upstream_port: Some(5061),
+        upstream: None,
         platform_id: None,
         domain: None,
         password: Some("dev-pass".into()),
@@ -69,6 +73,27 @@ fn multi_channel_and_override_resolution() {
     assert_eq!(resolved.platform_id, PLATFORM);
     assert_eq!(resolved.password.as_deref(), Some("dev-pass"));
     assert_eq!(resolved.transport, SipTransport::Tcp);
+
+    // Default server SIP ID & port when only upstream_host is set.
+    let empty_global = GbSettings::default();
+    let minimal = Config {
+        device_id: DEVICE.into(),
+        channels: 1,
+        transport: None,
+        upstream_host: Some("127.0.0.1".into()),
+        upstream_port: None,
+        upstream: None,
+        platform_id: None,
+        domain: None,
+        password: None,
+        media_file: None,
+        fps: None,
+        bitrate_kbps: None,
+    };
+    let default_resolved = Operator::resolve(&minimal, &empty_global).unwrap();
+    assert_eq!(default_resolved.upstream.to_string(), "127.0.0.1:5060");
+    assert_eq!(default_resolved.platform_id, DEFAULT_GB_PLATFORM_ID);
+    assert_eq!(default_resolved.domain, "3402000000");
 }
 
 fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str) -> String {
@@ -76,6 +101,7 @@ fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str
     let content_type = match method {
         "INVITE" => "Content-Type: application/sdp\r\n",
         "MESSAGE" => "Content-Type: Application/MANSCDP+xml\r\n",
+        "INFO" => "Content-Type: Application/MANSRTSP\r\n",
         _ => "",
     };
     format!(
@@ -87,6 +113,12 @@ fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str
 fn sdp(ip: &str, port: u16) -> String {
     format!(
         "v=0\r\no={PLATFORM} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=video {port} RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny=0000000777\r\n"
+    )
+}
+
+fn playback_sdp(ip: &str, port: u16, start_secs: u64, end_secs: u64, ssrc: u32) -> String {
+    format!(
+        "v=0\r\no={PLATFORM} 0 0 IN IP4 {ip}\r\ns=Playback\r\nc=IN IP4 {ip}\r\nt={start_secs} {end_secs}\r\nm=video {port} RTP/AVP 96\r\na=recvonly\r\na=rtpmap:96 PS/90000\r\ny={ssrc:010}\r\n"
     )
 }
 
@@ -130,6 +162,8 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
             device_id: DEVICE.into(),
             channels: 1,
             transport: Some("udp".into()),
+            upstream_host: None,
+            upstream_port: None,
             upstream: None,
             platform_id: None,
             domain: None,
@@ -225,6 +259,12 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
         "<DeviceList Num=\"1\"><Item><DeviceID>{DEVICE}</DeviceID>"
     )));
     assert!(catalog.body.contains("<Name>相机&amp;&lt;test&gt;</Name>"));
+    assert!(catalog.body.contains("<IPAddress>127.0.0.1</IPAddress>"));
+    assert!(
+        catalog
+            .body
+            .contains(&format!("<Port>{}</Port>", peer.port()))
+    );
     send(&platform, peer, &reply(&catalog, "200 OK").serialize()).await;
 
     send(
@@ -309,15 +349,141 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
         }
         assert_eq!(parse_ps_to_nal_units(&ps).unwrap(), sample()[i].nalus);
     }
-    assert_eq!(instance.snapshot().await.details["streaming"], true);
+    let snap = instance.snapshot().await;
+    assert_eq!(snap.details["streaming"], true);
+    let streams = snap.details["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0]["stream_type"], "Play");
+    assert_eq!(streams[0]["channel_id"], DEVICE);
+    assert_eq!(streams[0]["ssrc"], "0000000777");
+    assert_eq!(streams[0]["protocol"], "UDP");
+    assert_eq!(streams[0]["destination"], format!("127.0.0.1:{port}"));
+    assert!(streams[0]["frames_sent"].as_u64().unwrap() >= 2);
+    assert!(streams[0]["bytes_sent"].as_u64().unwrap() > 0);
     send(&platform, peer, &request("BYE", "live", 2, Some(tag), "")).await;
     let (bye, _) = recv(&platform, |m| m.get_header("CSeq") == Some("2 BYE")).await;
     assert!(ok(&bye));
-    assert_eq!(instance.snapshot().await.details["streaming"], false);
+    let after_bye = instance.snapshot().await;
+    assert_eq!(after_bye.details["streaming"], false);
+    assert!(after_bye.details["streams"].as_array().unwrap().is_empty());
     assert!(
         timeout(Duration::from_millis(200), media.recv_from(&mut packet))
             .await
             .is_err()
+    );
+
+    // Query RecordInfo (with GB2312 XML prolog) and verify simulated recording segments.
+    let record_query = format!(
+        "<?xml version=\"1.0\" encoding=\"GB2312\"?>\r\n<Query><CmdType>RecordInfo</CmdType><SN>42</SN><DeviceID>{DEVICE}</DeviceID><StartTime>2026-12-17T08:00:00</StartTime><EndTime>2026-12-17T10:00:00</EndTime><Type>all</Type></Query>"
+    );
+    send(
+        &platform,
+        peer,
+        &request("MESSAGE", "rec-query", 1, None, &record_query),
+    )
+    .await;
+    let (rec_ack, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("rec-query")).await;
+    assert!(ok(&rec_ack));
+    let (rec_resp, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>RecordInfo</CmdType>")
+    })
+    .await;
+    assert!(rec_resp.body.contains("<SN>42</SN>"));
+    assert!(rec_resp.body.contains("<RecordList Num="));
+    assert!(
+        rec_resp
+            .body
+            .contains("<StartTime>2026-12-17T08:00:00</StartTime>")
+    );
+    assert!(
+        rec_resp
+            .body
+            .contains("<EndTime>2026-12-17T10:00:00</EndTime>")
+    );
+    send(&platform, peer, &reply(&rec_resp, "200 OK").serialize()).await;
+
+    // Playback INVITE + MANSRTSP Scale (2x) + Pause + Resume + Seek + BYE
+    let pb_media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let pb_port = pb_media.local_addr().unwrap().port();
+    let pb_invite = request(
+        "INVITE",
+        "pb-1",
+        1,
+        None,
+        &playback_sdp(
+            "127.0.0.1",
+            pb_port,
+            1_765_958_400,
+            1_765_962_000,
+            1000000888,
+        ),
+    );
+    send(&platform, peer, &pb_invite).await;
+    let (pb_answer, _) = recv(&platform, |m| m.get_header("Call-ID") == Some("pb-1")).await;
+    assert!(ok(&pb_answer));
+    assert!(pb_answer.body.contains("s=Playback"));
+    let pb_tag = parameter(pb_answer.get_header("To").unwrap(), "tag").unwrap();
+    send(
+        &platform,
+        peer,
+        &request("ACK", "pb-1", 1, Some(pb_tag), ""),
+    )
+    .await;
+
+    // Wait for first RTP packet on playback socket
+    let (n, _) = timeout(Duration::from_secs(2), pb_media.recv_from(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n > 12);
+    assert_eq!(
+        u32::from_be_bytes(packet[8..12].try_into().unwrap()),
+        1000000888
+    );
+
+    // Send MANSRTSP PLAY with Scale: 4.0 and Range: npt=120-
+    let speed_body = "PLAY MANSRTSP/1.0\r\nCSeq: 2\r\nScale: 4.0\r\nRange: npt=120-\r\n";
+    send(
+        &platform,
+        peer,
+        &request("INFO", "pb-1", 2, Some(pb_tag), speed_body),
+    )
+    .await;
+    let (info_ok, _) = recv(&platform, |m| m.get_header("CSeq") == Some("2 INFO")).await;
+    assert!(ok(&info_ok));
+    assert!(info_ok.body.contains("MANSRTSP/1.0 200 OK"));
+    let pb_snap = instance.snapshot().await;
+    assert_eq!(pb_snap.details["streams"][0]["stream_type"], "Playback");
+    assert_eq!(pb_snap.details["streams"][0]["speed"], 4.0);
+    assert_eq!(pb_snap.details["streams"][0]["paused"], false);
+
+    // Send MANSRTSP PAUSE
+    let pause_body = "PAUSE MANSRTSP/1.0\r\nCSeq: 3\r\nPauseTime: now\r\n";
+    send(
+        &platform,
+        peer,
+        &request("INFO", "pb-1", 3, Some(pb_tag), pause_body),
+    )
+    .await;
+    let (pause_ok, _) = recv(&platform, |m| m.get_header("CSeq") == Some("3 INFO")).await;
+    assert!(ok(&pause_ok));
+    let paused_snap = instance.snapshot().await;
+    assert_eq!(paused_snap.details["streams"][0]["paused"], true);
+
+    // Tear down playback with BYE
+    send(
+        &platform,
+        peer,
+        &request("BYE", "pb-1", 4, Some(pb_tag), ""),
+    )
+    .await;
+    let (pb_bye, _) = recv(&platform, |m| m.get_header("CSeq") == Some("4 BYE")).await;
+    assert!(ok(&pb_bye));
+    assert!(
+        instance.snapshot().await.details["streams"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 
     let stopping = instance.stop();

@@ -53,7 +53,33 @@ export interface BatchResult {
   failed: BatchFailure[]
 }
 
+export const DEFAULT_GB_PLATFORM_ID = '34020000002000000001'
+export const DEFAULT_GB_PORT = 5060
+
+export interface GbStreamInfo {
+  call_id: string
+  channel_id: string
+  stream_type: 'Play' | 'Playback' | 'Download' | string
+  protocol: 'UDP' | 'TCP' | string
+  destination: string
+  local_port: number
+  ssrc: string
+  codec: string
+  media_file: string
+  fps: number
+  bitrate_kbps: number
+  speed: number
+  paused: boolean
+  start_time?: string
+  end_time?: string
+  frames_sent: number
+  bytes_sent: number
+  started_at_ms: number
+}
+
 export interface GbSettings {
+  upstream_host: string
+  upstream_port: number
   upstream: string
   platform_id: string
   domain: string

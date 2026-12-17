@@ -1,12 +1,13 @@
 //! GB/T 28181 device simulator supporting global or per-device upstream SIP settings,
-//! multi-channel catalog & live streaming, UDP/TCP transport, and custom media/bitrate profiles.
+//! multi-channel catalog with IP info, live/playback/download streaming, RecordInfo query,
+//! MANSRTSP/XML playback speed & pause/seek control, and live stream telemetry.
 
 use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gb28181_rs::charset::decode_wire_body;
 use gb28181_rs::client::parse_401_challenge;
@@ -15,17 +16,17 @@ use gb28181_rs::sip::{
     DigestAuthParams, SdpSession, SipMessage, SipMethod, SipStatusCode, build_digest_auth,
     build_invite_response, build_register_request, random_branch, random_tag,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
 use sim_sdk::{
-    DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, GbSettings, ProtocolDriver,
-    RuntimeSnapshot, async_trait,
+    DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance, DeviceSpec, DriverDescriptor,
+    DriverError, GbSettings, ProtocolDriver, RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, timeout};
 
 use crate::{Worker, config, runtime};
 
@@ -39,6 +40,9 @@ const SEND_WINDOW: Duration = Duration::from_millis(250);
 const CONNECT_WINDOW: Duration = Duration::from_secs(4);
 const MAX_SIP: usize = 16384;
 const MAX_CHANNELS: u16 = 64;
+const MAX_RECORD_ITEMS: usize = 6;
+const MIN_SPEED: f64 = 0.25;
+const MAX_SPEED: f64 = 16.0;
 
 pub(crate) struct GbDriver {
     pub(crate) settings: Arc<RwLock<GbSettings>>,
@@ -57,6 +61,10 @@ pub(crate) struct Config {
     pub(crate) channels: u16,
     #[serde(default)]
     pub(crate) transport: Option<String>,
+    #[serde(default)]
+    pub(crate) upstream_host: Option<String>,
+    #[serde(default)]
+    pub(crate) upstream_port: Option<u16>,
     #[serde(default)]
     pub(crate) upstream: Option<String>,
     #[serde(default)]
@@ -89,6 +97,14 @@ impl Config {
         if let Some(t) = non_empty(cfg.transport.as_deref()) {
             parse_transport(t)?;
         }
+        if let Some(host) = non_empty(cfg.upstream_host.as_deref()) {
+            parse_ipv4_host(host)?;
+        }
+        if let Some(port) = cfg.upstream_port
+            && port == 0
+        {
+            return Err(DriverError::Invalid("上级平台端口须在 1–65535 之间".into()));
+        }
         if let Some(up) = non_empty(cfg.upstream.as_deref()) {
             parse_ipv4_upstream(up)?;
         }
@@ -96,7 +112,7 @@ impl Config {
             && !digits(pid, 20)
         {
             return Err(DriverError::Invalid(
-                "上级平台编码必须是 20 位纯数字".into(),
+                "服务器 SIP 编号必须是 20 位纯数字".into(),
             ));
         }
         if let Some(dom) = non_empty(cfg.domain.as_deref())
@@ -139,13 +155,18 @@ pub(crate) fn build_channel_ids(device_id: &str, channels: u16) -> Vec<String> {
 }
 
 pub fn validate_gb_settings(settings: &GbSettings) -> Result<(), String> {
-    if let Some(up) = non_empty(Some(settings.upstream.as_str())) {
+    if let Some(host) = non_empty(Some(settings.upstream_host.as_str())) {
+        parse_ipv4_host(host).map_err(|e| e.to_string())?;
+        if settings.upstream_port == 0 {
+            return Err("上级平台端口须在 1–65535 之间".into());
+        }
+    } else if let Some(up) = non_empty(Some(settings.upstream.as_str())) {
         parse_ipv4_upstream(up).map_err(|e| e.to_string())?;
     }
     if let Some(pid) = non_empty(Some(settings.platform_id.as_str()))
         && !digits(pid, 20)
     {
-        return Err("上级平台编码必须是 20 位纯数字".into());
+        return Err("服务器 SIP 编号必须是 20 位纯数字".into());
     }
     if let Some(dom) = non_empty(Some(settings.domain.as_str()))
         && !digits(dom, 10)
@@ -159,16 +180,27 @@ pub fn validate_gb_settings(settings: &GbSettings) -> Result<(), String> {
 }
 
 pub fn gb_settings_from_env() -> GbSettings {
-    GbSettings {
+    let mut settings = GbSettings {
+        upstream_host: env::var("VIDEOSIM_GB_UPSTREAM_HOST").unwrap_or_default(),
+        upstream_port: env::var("VIDEOSIM_GB_UPSTREAM_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_GB_PORT),
         upstream: env::var("VIDEOSIM_GB_UPSTREAM").unwrap_or_default(),
-        platform_id: env::var("VIDEOSIM_GB_PLATFORM_ID").unwrap_or_default(),
+        platform_id: env::var("VIDEOSIM_GB_PLATFORM_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GB_PLATFORM_ID.into()),
         domain: env::var("VIDEOSIM_GB_DOMAIN").unwrap_or_default(),
         password: env::var("VIDEOSIM_GB_PASSWORD").unwrap_or_default(),
         transport: env::var("VIDEOSIM_GB_TRANSPORT")
             .ok()
             .filter(|v| matches!(v.to_ascii_lowercase().as_str(), "udp" | "tcp"))
             .unwrap_or_else(|| "udp".into()),
-    }
+    };
+    settings.normalize();
+    settings
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -177,6 +209,19 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 fn digits(value: &str, count: usize) -> bool {
     value.len() == count && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_ipv4_host(raw: &str) -> Result<Ipv4Addr, DriverError> {
+    raw.trim()
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| {
+            let first = ip.octets()[0];
+            first != 0 && first < 224
+        })
+        .ok_or_else(|| {
+            DriverError::Invalid("上级平台地址必须是单播 IPv4 地址（例如 192.168.1.10）".into())
+        })
 }
 
 fn parse_ipv4_upstream(raw: &str) -> Result<SocketAddrV4, DriverError> {
@@ -239,11 +284,7 @@ impl Operator {
                 .map(str::to_owned)
         };
 
-        let upstream = pick(
-            cfg.upstream.as_deref(),
-            &global.upstream,
-            &env_fallback.upstream,
-        );
+        let upstream = resolve_upstream(cfg, global, &env_fallback)?;
         let platform_id = pick(
             cfg.platform_id.as_deref(),
             &global.platform_id,
@@ -260,7 +301,7 @@ impl Operator {
             &global.transport,
             &env_fallback.transport,
         );
-        Self::parse(upstream, platform_id, domain, password, transport_raw)
+        Self::parse(Some(upstream), platform_id, domain, password, transport_raw)
     }
 
     fn parse(
@@ -272,13 +313,21 @@ impl Operator {
     ) -> Result<Self, DriverError> {
         let upstream = upstream
             .ok_or_else(|| {
-                runtime("尚未配置上级国标地址，请在顶部「国标设置」或设备配置中填写 IPv4:端口")
+                runtime(
+                    "尚未配置上级平台地址，请在顶部「国标设置」或设备配置中填写 IPv4 地址和端口",
+                )
             })
             .and_then(|s| parse_ipv4_upstream(&s).map_err(|e| runtime(e.to_string())))?;
-        let platform_id = platform_id.filter(|s| digits(s, 20)).ok_or_else(|| {
-            runtime("尚未配置 20 位上级平台编码，请在「国标设置」或设备配置中填写")
-        })?;
-        let domain = domain.unwrap_or_else(|| platform_id[..10].to_owned());
+        let platform_id = match platform_id.as_deref().and_then(|s| non_empty(Some(s))) {
+            Some(pid) if digits(pid, 20) => pid.to_owned(),
+            Some(_) => return Err(runtime("服务器 SIP 编号必须是 20 位纯数字")),
+            None => DEFAULT_GB_PLATFORM_ID.to_owned(),
+        };
+        let domain = domain
+            .as_deref()
+            .and_then(|s| non_empty(Some(s)))
+            .map(str::to_owned)
+            .unwrap_or_else(|| platform_id[..10].to_owned());
         if !digits(&domain, 10) {
             return Err(runtime("SIP 域必须是 10 位纯数字"));
         }
@@ -294,11 +343,107 @@ impl Operator {
     }
 }
 
-#[derive(Clone, Copy)]
+fn resolve_upstream(
+    cfg: &Config,
+    global: &GbSettings,
+    env_fallback: &GbSettings,
+) -> Result<String, DriverError> {
+    if let Some(host) = non_empty(cfg.upstream_host.as_deref()) {
+        let ip = parse_ipv4_host(host).map_err(|e| runtime(e.to_string()))?;
+        let port = cfg.upstream_port.unwrap_or(DEFAULT_GB_PORT);
+        if port == 0 {
+            return Err(runtime("上级平台端口须在 1–65535 之间"));
+        }
+        return Ok(SocketAddrV4::new(ip, port).to_string());
+    }
+    if let Some(up) = non_empty(cfg.upstream.as_deref()) {
+        let mut addr = parse_ipv4_upstream(up).map_err(|e| runtime(e.to_string()))?;
+        if let Some(port) = cfg.upstream_port
+            && port > 0
+        {
+            addr.set_port(port);
+        }
+        return Ok(addr.to_string());
+    }
+    if let Some(host) = non_empty(Some(global.upstream_host.as_str())) {
+        let ip = parse_ipv4_host(host).map_err(|e| runtime(e.to_string()))?;
+        let fallback_port = if global.upstream_port > 0 {
+            global.upstream_port
+        } else {
+            DEFAULT_GB_PORT
+        };
+        let port = cfg
+            .upstream_port
+            .filter(|&p| p > 0)
+            .unwrap_or(fallback_port);
+        return Ok(SocketAddrV4::new(ip, port).to_string());
+    }
+    if let Some(up) = non_empty(Some(global.upstream.as_str())) {
+        let mut addr = parse_ipv4_upstream(up).map_err(|e| runtime(e.to_string()))?;
+        if let Some(port) = cfg.upstream_port
+            && port > 0
+        {
+            addr.set_port(port);
+        }
+        return Ok(addr.to_string());
+    }
+    if let Some(host) = non_empty(Some(env_fallback.upstream_host.as_str())) {
+        let ip = parse_ipv4_host(host).map_err(|e| runtime(e.to_string()))?;
+        let fallback_port = if env_fallback.upstream_port > 0 {
+            env_fallback.upstream_port
+        } else {
+            DEFAULT_GB_PORT
+        };
+        let port = cfg
+            .upstream_port
+            .filter(|&p| p > 0)
+            .unwrap_or(fallback_port);
+        return Ok(SocketAddrV4::new(ip, port).to_string());
+    }
+    if let Some(up) = non_empty(Some(env_fallback.upstream.as_str())) {
+        let mut addr = parse_ipv4_upstream(up).map_err(|e| runtime(e.to_string()))?;
+        if let Some(port) = cfg.upstream_port
+            && port > 0
+        {
+            addr.set_port(port);
+        }
+        return Ok(addr.to_string());
+    }
+    Err(runtime(
+        "尚未配置上级平台地址，请在顶部「国标设置」或设备配置中填写 IPv4 地址和端口",
+    ))
+}
+
+#[derive(Clone, Serialize)]
+struct StreamSnapshot {
+    call_id: String,
+    channel_id: String,
+    stream_type: &'static str,
+    protocol: &'static str,
+    destination: String,
+    local_port: u16,
+    ssrc: String,
+    codec: &'static str,
+    media_file: String,
+    fps: u32,
+    bitrate_kbps: u32,
+    speed: f64,
+    paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_time: Option<String>,
+    frames_sent: u64,
+    bytes_sent: u64,
+    started_at_ms: u64,
+}
+
+#[derive(Clone)]
 struct Status {
     registered: bool,
     active_streams: usize,
     registration: &'static str,
+    streams: Vec<StreamSnapshot>,
 }
 
 struct GbInstance {
@@ -320,7 +465,7 @@ impl ProtocolDriver for GbDriver {
             id: "gb28181".into(),
             name: "GB28181".into(),
             description:
-                "GB/T 28181 设备模拟，支持全局或单设备上级平台、多通道、UDP/TCP 连接与自定义码流。"
+                "GB/T 28181 设备模拟，支持多通道、录像查询与倍速回放、UDP/TCP 连接与自定义码流。"
                     .into(),
             config_schema: json!({
                 "type": "object",
@@ -330,8 +475,9 @@ impl ProtocolDriver for GbDriver {
                     "device_id": { "type": "string", "pattern": "^[0-9]{20}$" },
                     "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
                     "transport": { "type": "string", "enum": ["udp", "tcp"] },
-                    "upstream": { "type": "string" },
-                    "platform_id": { "type": "string", "pattern": "^[0-9]{20}$" },
+                    "upstream_host": { "type": "string" },
+                    "upstream_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": DEFAULT_GB_PORT },
+                    "platform_id": { "type": "string", "pattern": "^[0-9]{20}$", "default": DEFAULT_GB_PLATFORM_ID },
                     "domain": { "type": "string", "pattern": "^[0-9]{10}$" },
                     "password": { "type": "string" },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
@@ -483,6 +629,7 @@ async fn start(
         registered: false,
         active_streams: 0,
         registration: "registering",
+        streams: Vec::new(),
     }));
     let device_id = cfg.device_id.clone();
     let channels = cfg.channel_ids();
@@ -527,7 +674,7 @@ async fn start(
 impl DeviceInstance for GbInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         let stopped = self.worker.finished().await;
-        let state = *self.status.lock().unwrap();
+        let state = self.status.lock().unwrap().clone();
         RuntimeSnapshot {
             status: if stopped {
                 "stopped"
@@ -541,6 +688,8 @@ impl DeviceInstance for GbInstance {
                 "device_id": self.device_id,
                 "channels": self.channels.len(),
                 "channel_ids": self.channels,
+                "upstream_host": self.upstream.ip().to_string(),
+                "upstream_port": self.upstream.port(),
                 "upstream": self.upstream.to_string(),
                 "platform_id": self.platform_id,
                 "local_sip": self.local.to_string(),
@@ -548,6 +697,7 @@ impl DeviceInstance for GbInstance {
                 "registered": !stopped && state.registered,
                 "streaming": !stopped && state.active_streams > 0,
                 "active_streams": if stopped { 0 } else { state.active_streams },
+                "streams": if stopped { Vec::<StreamSnapshot>::new() } else { state.streams },
                 "transport": self.transport.as_str(),
                 "codec": "H264/PS",
                 "media_file": self.profile.clip.id,
@@ -622,9 +772,8 @@ struct Endpoint {
 
 impl Endpoint {
     async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<(), DriverError> {
-        let mut tick = interval(self.profile.frame_period());
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
+            let wakeup = self.next_wakeup();
             tokio::select! {
                 _ = &mut stop => break,
                 result = self.link.recv_message() => {
@@ -640,34 +789,71 @@ impl Endpoint {
                                     self.local = new_local;
                                 }
                             } else {
-                                tokio::time::sleep(self.profile.frame_period()).await;
+                                tokio::time::sleep(Duration::from_millis(20)).await;
                             }
                         }
                     }
                 }
-                _ = tick.tick() => self.tick().await,
+                _ = tokio::time::sleep_until(wakeup) => self.tick().await,
             }
         }
         self.streams.clear();
+        self.update_stream_status();
         if self.registered {
             let _ = timeout(Duration::from_secs(1), self.deregister()).await;
         }
         Ok(())
     }
 
-    fn active_stream_count(&self) -> usize {
-        self.streams.values().filter(|s| s.acked).count()
+    fn next_wakeup(&self) -> Instant {
+        let now = Instant::now();
+        let mut next = now + Duration::from_secs(5);
+        if let Some(reg) = &self.reg_pending {
+            next = next.min(reg.deadline);
+        } else {
+            next = next.min(self.register_at);
+        }
+        if self.registered {
+            next = next.min(self.heartbeat_at);
+        }
+        for stream in self.streams.values() {
+            next = next.min(stream.deadline);
+            if stream.acked && !stream.paused {
+                next = next.min(stream.next_frame_at);
+            }
+        }
+        next
+    }
+
+    fn build_stream_snapshots(&self) -> Vec<StreamSnapshot> {
+        let mut list: Vec<StreamSnapshot> = self
+            .streams
+            .values()
+            .filter(|s| s.acked)
+            .map(|s| s.snapshot(&self.profile))
+            .collect();
+        list.sort_by(|a, b| {
+            a.started_at_ms
+                .cmp(&b.started_at_ms)
+                .then_with(|| a.call_id.cmp(&b.call_id))
+        });
+        list
     }
 
     fn set_status(&self, registration: &'static str) {
+        let snapshots = self.build_stream_snapshots();
         let mut status = self.status.lock().unwrap();
         status.registered = self.registered;
-        status.active_streams = self.active_stream_count();
+        status.active_streams = snapshots.len();
         status.registration = registration;
+        status.streams = snapshots;
     }
 
     fn update_stream_status(&self) {
-        self.status.lock().unwrap().active_streams = self.active_stream_count();
+        let snapshots = self.build_stream_snapshots();
+        let mut status = self.status.lock().unwrap();
+        status.active_streams = snapshots.len();
+        status.streams = snapshots;
     }
 
     fn next_cseq(&mut self) -> u32 {
@@ -715,17 +901,48 @@ impl Endpoint {
         }
 
         let mut dead = Vec::new();
+        let mut completed_channels = Vec::new();
+        let mut sent_any = false;
         for (call_id, stream) in &mut self.streams {
-            if now >= stream.deadline
-                || (stream.acked && stream.frame(&self.profile).await.is_err())
-            {
+            if now >= stream.deadline {
                 dead.push(call_id.clone());
+                continue;
             }
+            if !stream.acked || stream.paused || now < stream.next_frame_at {
+                continue;
+            }
+            if stream.is_completed() {
+                completed_channels.push(stream.channel_id.clone());
+                dead.push(call_id.clone());
+                continue;
+            }
+            match stream.frame(&self.profile, now).await {
+                Ok(()) => {
+                    sent_any = true;
+                    if stream.is_completed() {
+                        completed_channels.push(stream.channel_id.clone());
+                        dead.push(call_id.clone());
+                    }
+                }
+                Err(_) => {
+                    dead.push(call_id.clone());
+                }
+            }
+        }
+        for channel_id in completed_channels {
+            let cseq = self.next_cseq();
+            let body = format!(
+                "<Notify><CmdType>MediaStatus</CmdType><SN>{cseq}</SN><DeviceID>{channel_id}</DeviceID><NotifyType>121</NotifyType></Notify>"
+            );
+            let message = self.xml_message(cseq, &body);
+            let _ = self.send(&message).await;
         }
         if !dead.is_empty() {
             for id in dead {
                 self.streams.remove(&id);
             }
+            self.update_stream_status();
+        } else if sent_any {
             self.update_stream_status();
         }
     }
@@ -834,6 +1051,18 @@ impl Endpoint {
         }
     }
 
+    fn channel_name(&self, channel_id: &str) -> String {
+        let base = xml_name(&self.name);
+        if self.channels.len() <= 1 {
+            return base;
+        }
+        if let Some(idx) = self.channels.iter().position(|ch| ch == channel_id) {
+            format!("{base}-CH{:02}", idx + 1)
+        } else {
+            base
+        }
+    }
+
     async fn handle(&mut self, message: SipMessage) {
         let Some(method) = message.method else {
             self.handle_response(message).await;
@@ -869,11 +1098,15 @@ impl Endpoint {
                     && stream.invite_cseq == cseq
                     && !stream.acked
                 {
+                    let now = Instant::now();
                     stream.acked = true;
-                    stream.deadline = Instant::now() + PLAY_WINDOW;
+                    stream.deadline = now + PLAY_WINDOW;
+                    stream.next_frame_at = now;
+                    stream.started_at_ms = now_unix_ms();
                     self.update_stream_status();
                 }
             }
+            SipMethod::Info => self.info(&message).await,
             SipMethod::Bye => {
                 let call_id = message.get_header("Call-ID").unwrap_or_default().to_owned();
                 let matched = self
@@ -895,6 +1128,91 @@ impl Endpoint {
                 let _ = self.send(&reply(&message, "405 Method Not Allowed")).await;
             }
         }
+    }
+
+    async fn info(&mut self, message: &SipMessage) {
+        let call_id = message.get_header("Call-ID").unwrap_or_default().to_owned();
+        let matched = self
+            .streams
+            .get(&call_id)
+            .is_some_and(|s| s.matches(message));
+        if !matched {
+            let _ = self
+                .send(&reply(message, "481 Call/Transaction Does Not Exist"))
+                .await;
+            return;
+        }
+
+        let content_type = message
+            .get_header("Content-Type")
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+
+        let (control, mansrtsp_cseq) = if content_type.eq_ignore_ascii_case("Application/MANSRTSP")
+            || message.body.contains("MANSRTSP/")
+        {
+            match parse_mansrtsp_control(&message.body) {
+                Some((ctl, seq)) => (Some(ctl), Some(seq)),
+                None => (None, None),
+            }
+        } else if content_type.eq_ignore_ascii_case("Application/MANSCDP+xml")
+            || message.body.contains("<Control")
+        {
+            (parse_xml_playback_control(&message.body), None)
+        } else {
+            (None, None)
+        };
+
+        if let Some(ctl) = control {
+            let mut remove = false;
+            if let Some(stream) = self.streams.get_mut(&call_id) {
+                match ctl {
+                    PlaybackControl::Pause => {
+                        stream.paused = true;
+                        stream.deadline = Instant::now() + PLAY_WINDOW;
+                    }
+                    PlaybackControl::Play { speed, seek_secs } => {
+                        stream.paused = false;
+                        if let Some(s) = speed
+                            && s.is_finite()
+                            && s > 0.0
+                        {
+                            stream.speed = s.clamp(MIN_SPEED, MAX_SPEED);
+                        }
+                        if let Some(sec) = seek_secs {
+                            let target_ms = (sec * 1000.0).max(0.0);
+                            stream.elapsed_media_ms = match stream.total_duration_ms {
+                                Some(total) => target_ms.min((total - 1.0).max(0.0)),
+                                None => target_ms,
+                            };
+                            // Restart on GOP boundary so downstream decoders recover immediately.
+                            stream.index = 0;
+                        }
+                        let now = Instant::now();
+                        stream.next_frame_at = now;
+                        stream.deadline = now + PLAY_WINDOW;
+                    }
+                    PlaybackControl::Teardown => {
+                        remove = true;
+                    }
+                }
+            }
+            if remove {
+                self.streams.remove(&call_id);
+            }
+            self.update_stream_status();
+        }
+
+        let response = if let Some(seq) = mansrtsp_cseq {
+            let body = format!("MANSRTSP/1.0 200 OK\r\nCSeq: {seq}\r\n");
+            reply_with_body(message, "200 OK", "Application/MANSRTSP", body)
+        } else {
+            reply(message, "200 OK")
+        };
+        let _ = self.send(&response).await;
     }
 
     async fn handle_response(&mut self, response: SipMessage) {
@@ -960,6 +1278,7 @@ impl Endpoint {
             .split(';')
             .next()
             .unwrap_or_default()
+            .trim()
             .eq_ignore_ascii_case("Application/MANSCDP+xml")
         {
             let _ = self
@@ -967,15 +1286,20 @@ impl Endpoint {
                 .await;
             return;
         }
-        let Some((command, sn)) = query_fields(&message.body, &self.cfg.device_id) else {
+        let Some(query) = parse_query(&message.body, &self.cfg.device_id, &self.channels) else {
             let _ = self.send(&reply(message, "400 Bad Request")).await;
             return;
         };
         let id = &self.cfg.device_id;
+        let queried_id = &query.device_id;
         let name = xml_name(&self.name);
         let channel_count = self.channels.len();
-        let data = match command.as_str() {
+        let local_ip = self.local.ip();
+        let local_port = self.local.port();
+        let response_device_id;
+        let data = match query.cmd_type.as_str() {
             "Catalog" => {
+                response_device_id = id.as_str();
                 let mut items = String::new();
                 for (idx, ch_id) in self.channels.iter().enumerate() {
                     let ch_name = if channel_count == 1 {
@@ -984,7 +1308,7 @@ impl Endpoint {
                         format!("{name}-CH{:02}", idx + 1)
                     };
                     items.push_str(&format!(
-                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><Status>ON</Status></Item>",
+                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><IPAddress>{local_ip}</IPAddress><Port>{local_port}</Port><Status>ON</Status><Longitude>0.0</Longitude><Latitude>0.0</Latitude></Item>",
                         &ch_id[..6]
                     ));
                 }
@@ -992,11 +1316,39 @@ impl Endpoint {
                     "<SumNum>{channel_count}</SumNum><DeviceList Num=\"{channel_count}\">{items}</DeviceList>"
                 )
             }
-            "DeviceInfo" => format!(
-                "<Result>OK</Result><DeviceName>{name}</DeviceName><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Firmware>0.1</Firmware><Channel>{channel_count}</Channel>"
-            ),
+            "DeviceInfo" => {
+                response_device_id = id.as_str();
+                format!(
+                    "<Result>OK</Result><DeviceName>{name}</DeviceName><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Firmware>0.1</Firmware><Channel>{channel_count}</Channel>"
+                )
+            }
             "DeviceStatus" => {
+                response_device_id = id.as_str();
                 "<Result>OK</Result><Online>ONLINE</Online><Status>OK</Status>".into()
+            }
+            "RecordInfo" => {
+                response_device_id = queried_id.as_str();
+                let ch_name = self.channel_name(queried_id);
+                let rec_type = match query.record_type.as_deref() {
+                    Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case("all") => xml_name(t),
+                    _ => "time".into(),
+                };
+                let segments = build_simulated_records(
+                    query.start_time.as_deref(),
+                    query.end_time.as_deref(),
+                    self.profile.effective_bitrate_kbps(),
+                );
+                let count = segments.len();
+                let mut items = String::new();
+                for seg in &segments {
+                    items.push_str(&format!(
+                        "<Item><DeviceID>{queried_id}</DeviceID><Name>{ch_name}</Name><FilePath>{queried_id}/{}</FilePath><Address>Lab</Address><StartTime>{}</StartTime><EndTime>{}</EndTime><Secrecy>0</Secrecy><Type>{rec_type}</Type><RecorderID>{queried_id}</RecorderID><FileSize>{}</FileSize></Item>",
+                        seg.file_name, seg.start_str, seg.end_str, seg.file_size
+                    ));
+                }
+                format!(
+                    "<Name>{ch_name}</Name><SumNum>{count}</SumNum><RecordList Num=\"{count}\">{items}</RecordList>"
+                )
             }
             _ => {
                 let _ = self.send(&reply(message, "501 Not Implemented")).await;
@@ -1004,7 +1356,8 @@ impl Endpoint {
             }
         };
         let body = format!(
-            "<Response><CmdType>{command}</CmdType><SN>{sn}</SN><DeviceID>{id}</DeviceID>{data}</Response>"
+            "<Response><CmdType>{}</CmdType><SN>{}</SN><DeviceID>{response_device_id}</DeviceID>{data}</Response>",
+            query.cmd_type, query.sn
         );
         let _ = self.send(&reply(message, "200 OK")).await;
         let cseq = self.next_cseq();
@@ -1063,12 +1416,12 @@ impl Endpoint {
             }
             return;
         }
-        if self.streams.len() >= self.channels.len() {
+        let max_streams = (self.channels.len() * 4).clamp(4, 128);
+        if self.streams.len() >= max_streams {
             let _ = self.send(&reply(message, "486 Busy Here")).await;
             return;
         }
-        let offered = media_offer(message, self.operator.upstream);
-        let Some((destination, ssrc, is_tcp_media)) = offered else {
+        let Some(offer) = media_offer(message, self.operator.upstream) else {
             let _ = self.send(&reply(message, "488 Not Acceptable Here")).await;
             return;
         };
@@ -1090,8 +1443,9 @@ impl Endpoint {
             return;
         };
 
-        let (media_sink, port, media_proto, extra_sdp) = if is_tcp_media {
-            let Ok(Ok(tcp)) = timeout(CONNECT_WINDOW, TcpStream::connect(destination)).await else {
+        let (media_sink, port, media_proto, mut extra_sdp) = if offer.is_tcp {
+            let Ok(Ok(tcp)) = timeout(CONNECT_WINDOW, TcpStream::connect(offer.destination)).await
+            else {
                 let _ = self
                     .send(&reply(message, "500 Server Internal Error"))
                     .await;
@@ -1105,12 +1459,12 @@ impl Endpoint {
                 MediaSink::Tcp(tcp),
                 local_addr.port(),
                 "TCP/RTP/AVP",
-                "a=setup:active\r\na=connection:new\r\n",
+                "a=setup:active\r\na=connection:new\r\n".to_owned(),
             )
         } else {
             let media = async {
                 let media = UdpSocket::bind(SocketAddrV4::new(*self.local.ip(), 0)).await?;
-                media.connect(destination).await?;
+                media.connect(offer.destination).await?;
                 Ok::<_, io::Error>(media)
             }
             .await;
@@ -1123,14 +1477,29 @@ impl Endpoint {
             let Ok(media_addr) = socket.local_addr() else {
                 return;
             };
-            (MediaSink::Udp(socket), media_addr.port(), "RTP/AVP", "")
+            (
+                MediaSink::Udp(socket),
+                media_addr.port(),
+                "RTP/AVP",
+                String::new(),
+            )
         };
+
+        if offer.mode == StreamMode::Download {
+            extra_sdp.push_str(&format!("a=downloadspeed:{}\r\n", offer.initial_speed));
+        }
 
         let ip = self.local.ip();
         let tag = rand::random::<u32>();
         let bitrate = self.profile.effective_bitrate_kbps();
+        let (t_start, t_end) = match (offer.start_secs, offer.end_secs) {
+            (Some(s), Some(e)) => (s, e),
+            _ => (0, 0),
+        };
+        let session_name = offer.mode.as_str();
+        let ssrc = offer.ssrc;
         let sdp = format!(
-            "v=0\r\no={target_id} 0 0 IN IP4 {ip}\r\ns=Play\r\nc=IN IP4 {ip}\r\nb=AS:{bitrate}\r\nt=0 0\r\nm=video {port} {media_proto} 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{extra_sdp}y={ssrc:010}\r\n"
+            "v=0\r\no={target_id} 0 0 IN IP4 {ip}\r\ns={session_name}\r\nc=IN IP4 {ip}\r\nb=AS:{bitrate}\r\nt={t_start} {t_end}\r\nm=video {port} {media_proto} 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{extra_sdp}y={ssrc:010}\r\n"
         );
         let response = build_invite_response(
             message,
@@ -1141,7 +1510,16 @@ impl Endpoint {
             &ip.to_string(),
             self.local.port(),
         );
+        let total_duration_ms = match (offer.mode, offer.start_secs, offer.end_secs) {
+            (StreamMode::Playback | StreamMode::Download, Some(s), Some(e)) if e > s => {
+                Some((e - s) as f64 * 1000.0)
+            }
+            _ => None,
+        };
+        let start_time = offer.start_secs.map(format_unix_gb_time);
+        let end_time = offer.end_secs.map(format_unix_gb_time);
         if self.send(&response).await.is_ok() {
+            let now = Instant::now();
             self.streams.insert(
                 call_id,
                 Stream {
@@ -1150,12 +1528,28 @@ impl Endpoint {
                     from_tag: from_tag.to_owned(),
                     to_tag: tag.to_string(),
                     response,
+                    channel_id: target_id.to_owned(),
+                    mode: offer.mode,
+                    destination: offer.destination,
+                    local_port: port,
+                    is_tcp: offer.is_tcp,
+                    ssrc,
                     sink: media_sink,
                     packetizer: RtpPacketizer::new(rand::random(), ssrc),
                     acked: false,
-                    deadline: Instant::now() + ACK_WINDOW,
+                    paused: false,
+                    speed: offer.initial_speed,
+                    deadline: now + ACK_WINDOW,
+                    next_frame_at: now,
                     index: 0,
                     timestamp: 0,
+                    elapsed_media_ms: 0.0,
+                    total_duration_ms,
+                    start_time,
+                    end_time,
+                    frames_sent: 0,
+                    bytes_sent: 0,
+                    started_at_ms: now_unix_ms(),
                 },
             );
         }
@@ -1166,22 +1560,57 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StreamMode {
+    Play,
+    Playback,
+    Download,
+}
+
+impl StreamMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Playback => "Playback",
+            Self::Download => "Download",
+        }
+    }
+}
+
+struct MediaOffer {
+    destination: SocketAddrV4,
+    ssrc: u32,
+    is_tcp: bool,
+    mode: StreamMode,
+    start_secs: Option<u64>,
+    end_secs: Option<u64>,
+    initial_speed: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PlaybackControl {
+    Pause,
+    Play {
+        speed: Option<f64>,
+        seek_secs: Option<f64>,
+    },
+    Teardown,
+}
+
 enum MediaSink {
     Udp(UdpSocket),
     Tcp(TcpStream),
 }
 
 impl MediaSink {
-    async fn send_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+    async fn send_packet(&mut self, packet: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => {
-                socket.send(packet).await?;
-                Ok(())
-            }
+            Self::Udp(socket) => socket.send(packet).await,
             Self::Tcp(stream) => {
                 let len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
                 stream.write_all(&len.to_be_bytes()).await?;
-                stream.write_all(&packet[..usize::from(len)]).await
+                stream.write_all(&packet[..usize::from(len)]).await?;
+                Ok(2 + usize::from(len))
             }
         }
     }
@@ -1193,12 +1622,28 @@ struct Stream {
     from_tag: String,
     to_tag: String,
     response: SipMessage,
+    channel_id: String,
+    mode: StreamMode,
+    destination: SocketAddrV4,
+    local_port: u16,
+    is_tcp: bool,
+    ssrc: u32,
     sink: MediaSink,
     packetizer: RtpPacketizer,
     acked: bool,
+    paused: bool,
+    speed: f64,
     deadline: Instant,
+    next_frame_at: Instant,
     index: usize,
     timestamp: u64,
+    elapsed_media_ms: f64,
+    total_duration_ms: Option<f64>,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    frames_sent: u64,
+    bytes_sent: u64,
+    started_at_ms: u64,
 }
 
 impl Stream {
@@ -1210,22 +1655,78 @@ impl Stream {
                 == Some(self.to_tag.as_str())
     }
 
-    async fn frame(&mut self, profile: &StreamProfile) -> io::Result<()> {
+    fn is_completed(&self) -> bool {
+        self.total_duration_ms
+            .is_some_and(|total| self.elapsed_media_ms >= total)
+    }
+
+    fn snapshot(&self, profile: &StreamProfile) -> StreamSnapshot {
+        StreamSnapshot {
+            call_id: self.invite.call_id.clone(),
+            channel_id: self.channel_id.clone(),
+            stream_type: self.mode.as_str(),
+            protocol: if self.is_tcp { "TCP" } else { "UDP" },
+            destination: self.destination.to_string(),
+            local_port: self.local_port,
+            ssrc: format!("{:010}", self.ssrc),
+            codec: "H264/PS",
+            media_file: profile.clip.id.clone(),
+            fps: profile.fps,
+            bitrate_kbps: profile.effective_bitrate_kbps(),
+            speed: self.speed,
+            paused: self.paused,
+            start_time: self.start_time.clone(),
+            end_time: self.end_time.clone(),
+            frames_sent: self.frames_sent,
+            bytes_sent: self.bytes_sent,
+            started_at_ms: self.started_at_ms,
+        }
+    }
+
+    async fn frame(&mut self, profile: &StreamProfile, now: Instant) -> io::Result<()> {
+        let effective_fps = f64::from(profile.fps) * self.speed;
+        let stride = if effective_fps > 120.0 {
+            (effective_fps / 60.0).ceil() as usize
+        } else {
+            1
+        };
+
+        let unit_count = profile.clip.units.len();
         let (nalus, is_key_frame) = profile.frame_nalus(self.index);
         let slices: Vec<&[u8]> = nalus.iter().map(Vec::as_slice).collect();
         let ps = mux_h264_to_ps(&slices, is_key_frame, self.timestamp, self.timestamp);
         let packets = self.packetizer.program_stream(&ps, self.timestamp as u32);
-        timeout(SEND_WINDOW, async {
+        let sent_bytes = timeout(SEND_WINDOW, async {
+            let mut total = 0usize;
             for packet in packets {
-                self.sink.send_packet(&packet).await?;
+                total += self.sink.send_packet(&packet).await?;
             }
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(total)
         })
         .await??;
-        self.index = (self.index + 1) % profile.clip.units.len();
-        self.timestamp += u64::from(profile.rtp_ticks_per_frame());
+
+        self.frames_sent = self.frames_sent.saturating_add(1);
+        self.bytes_sent = self.bytes_sent.saturating_add(sent_bytes as u64);
+        self.index = (self.index + stride) % unit_count;
+        self.timestamp += u64::from(profile.rtp_ticks_per_frame()) * (stride as u64);
+        self.elapsed_media_ms += (1000.0 / f64::from(profile.fps)) * (stride as f64);
+
+        let period_secs = (stride as f64) / effective_fps.max(0.1);
+        let interval = Duration::from_secs_f64(period_secs.clamp(0.002, 5.0));
+        self.next_frame_at = if self.next_frame_at + interval < now {
+            now + interval
+        } else {
+            self.next_frame_at + interval
+        };
         Ok(())
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn transaction(message: &SipMessage) -> Option<Transaction> {
@@ -1294,6 +1795,23 @@ fn reply(request: &SipMessage, status: &str) -> SipMessage {
     }
 }
 
+fn reply_with_body(
+    request: &SipMessage,
+    status: &str,
+    content_type: &str,
+    body: String,
+) -> SipMessage {
+    let mut msg = reply(request, status);
+    msg.headers
+        .retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
+    msg.headers
+        .push(("Content-Type".into(), content_type.into()));
+    msg.headers
+        .push(("Content-Length".into(), body.len().to_string()));
+    msg.body = body;
+    msg
+}
+
 fn supported_challenge(message: &SipMessage) -> Option<DigestAuthParams> {
     let mut auth = parse_401_challenge(message).ok()?;
     let allowed = |s: &str| {
@@ -1324,7 +1842,7 @@ fn supported_challenge(message: &SipMessage) -> Option<DigestAuthParams> {
     Some(auth)
 }
 
-fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAddrV4, u32, bool)> {
+fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<MediaOffer> {
     if !message
         .get_header("Content-Type")?
         .split(';')
@@ -1335,8 +1853,16 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAd
         return None;
     }
     let offer = SdpSession::parse(&message.body).ok()?;
-    if !offer.session_name.eq_ignore_ascii_case("Play")
-        || offer.media.len() != 1
+    let mode = if offer.session_name.eq_ignore_ascii_case("Play") {
+        StreamMode::Play
+    } else if offer.session_name.eq_ignore_ascii_case("Playback") {
+        StreamMode::Playback
+    } else if offer.session_name.eq_ignore_ascii_case("Download") {
+        StreamMode::Download
+    } else {
+        return None;
+    };
+    if offer.media.len() != 1
         || message
             .body
             .lines()
@@ -1358,7 +1884,8 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAd
         return None;
     }
     let media = &offer.media[0];
-    let is_tcp = media.proto.eq_ignore_ascii_case("TCP/RTP/AVP");
+    let is_tcp = media.proto.eq_ignore_ascii_case("TCP/RTP/AVP")
+        || media.proto.eq_ignore_ascii_case("RTP/AVP/TCP");
     if media.media_type != "video"
         || (!media.proto.eq_ignore_ascii_case("RTP/AVP") && !is_tcp)
         || !media.payload_types.contains(&96)
@@ -1372,15 +1899,51 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<(SocketAd
     {
         return None;
     }
-    Some((
-        SocketAddrV4::new(*upstream.ip(), media.port),
-        offer.ssrc?,
+    let initial_speed = if mode == StreamMode::Download {
+        media
+            .attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("downloadspeed"))
+            .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_SPEED, MAX_SPEED))
+            .unwrap_or(4.0)
+    } else {
+        1.0
+    };
+    Some(MediaOffer {
+        destination: SocketAddrV4::new(*upstream.ip(), media.port),
+        ssrc: offer.ssrc?,
         is_tcp,
-    ))
+        mode,
+        start_secs: offer.start_secs,
+        end_secs: offer.end_secs,
+        initial_speed,
+    })
 }
 
-fn query_fields(body: &str, id: &str) -> Option<(String, u32)> {
-    let document = roxmltree::Document::parse(body).ok()?;
+fn strip_xml_decl(body: &str) -> &str {
+    let trimmed = body.trim_start();
+    let Some(rest) = trimmed.strip_prefix("<?xml") else {
+        return trimmed;
+    };
+    match rest.find("?>") {
+        Some(end) => rest[end + 2..].trim_start(),
+        None => trimmed,
+    }
+}
+
+struct QueryRequest {
+    cmd_type: String,
+    sn: u32,
+    device_id: String,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    record_type: Option<String>,
+}
+
+fn parse_query(body: &str, device_id: &str, channels: &[String]) -> Option<QueryRequest> {
+    let document = roxmltree::Document::parse(strip_xml_decl(body)).ok()?;
     let root = document.root_element();
     if !root.has_tag_name("Query") {
         return None;
@@ -1391,8 +1954,266 @@ fn query_fields(body: &str, id: &str) -> Option<(String, u32)> {
             .and_then(|n| n.text())
             .or_else(|| root.attribute(key))
             .map(str::trim)
+            .filter(|s| !s.is_empty())
     };
-    (field("DeviceID")? == id).then_some((field("CmdType")?.to_owned(), field("SN")?.parse().ok()?))
+    let req_id = field("DeviceID")?;
+    if req_id != device_id && !channels.iter().any(|ch| ch == req_id) {
+        return None;
+    }
+    Some(QueryRequest {
+        cmd_type: field("CmdType")?.to_owned(),
+        sn: field("SN")?.parse().ok()?,
+        device_id: req_id.to_owned(),
+        start_time: field("StartTime").map(str::to_owned),
+        end_time: field("EndTime").map(str::to_owned),
+        record_type: field("Type").map(str::to_owned),
+    })
+}
+
+fn parse_mansrtsp_control(body: &str) -> Option<(PlaybackControl, u32)> {
+    let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let method = first.split_ascii_whitespace().next()?;
+    let mut cseq: u32 = 1;
+    let mut scale: Option<f64> = None;
+    let mut seek_secs: Option<f64> = None;
+
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("CSeq") {
+            if let Ok(parsed) = v.parse::<u32>() {
+                cseq = parsed;
+            }
+        } else if k.eq_ignore_ascii_case("Scale") {
+            if let Ok(parsed) = v.parse::<f64>()
+                && parsed.is_finite()
+                && parsed > 0.0
+            {
+                scale = Some(parsed);
+            }
+        } else if k.eq_ignore_ascii_case("Range") {
+            seek_secs = parse_npt_start(v);
+        }
+    }
+
+    let control = if method.eq_ignore_ascii_case("PAUSE") {
+        PlaybackControl::Pause
+    } else if method.eq_ignore_ascii_case("PLAY") {
+        PlaybackControl::Play {
+            speed: scale,
+            seek_secs,
+        }
+    } else if method.eq_ignore_ascii_case("TEARDOWN") {
+        PlaybackControl::Teardown
+    } else {
+        return None;
+    };
+    Some((control, cseq))
+}
+
+fn parse_npt_start(range_val: &str) -> Option<f64> {
+    let rest = range_val
+        .trim()
+        .strip_prefix("npt=")
+        .or_else(|| range_val.trim().strip_prefix("NPT="))?;
+    let start_part = rest.split('-').next()?.trim();
+    if start_part.is_empty() || start_part.eq_ignore_ascii_case("now") {
+        return None;
+    }
+    start_part
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn xml_child_text<'a>(node: roxmltree::Node<'a, 'a>, key: &str) -> Option<&'a str> {
+    node.children()
+        .find(|n| n.has_tag_name(key))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_xml_playback_control(body: &str) -> Option<PlaybackControl> {
+    let document = roxmltree::Document::parse(strip_xml_decl(body)).ok()?;
+    let root = document.root_element();
+    if !root.has_tag_name("Control") {
+        return None;
+    }
+    if xml_child_text(root, "CmdType")? != "PlaybackControl" {
+        return None;
+    }
+    let info = root.children().find(|n| n.has_tag_name("Info"))?;
+    let value = xml_child_text(info, "ControlValue")?;
+    let speed = xml_child_text(info, "Speed")
+        .or_else(|| xml_child_text(info, "Scale"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    if value.eq_ignore_ascii_case("PAUSE") {
+        Some(PlaybackControl::Pause)
+    } else if value.eq_ignore_ascii_case("PLAY") {
+        Some(PlaybackControl::Play {
+            speed,
+            seek_secs: None,
+        })
+    } else {
+        None
+    }
+}
+
+struct SimulatedRecord {
+    file_name: String,
+    start_str: String,
+    end_str: String,
+    file_size: u64,
+}
+
+fn build_simulated_records(
+    start_raw: Option<&str>,
+    end_raw: Option<&str>,
+    bitrate_kbps: u32,
+) -> Vec<SimulatedRecord> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let parsed_start = start_raw.and_then(parse_gb_datetime);
+    let parsed_end = end_raw.and_then(parse_gb_datetime);
+    let suffix = parsed_start
+        .as_ref()
+        .or(parsed_end.as_ref())
+        .map(|(_, s)| s.as_str())
+        .unwrap_or("");
+
+    let (start_sec, end_sec) = match (&parsed_start, &parsed_end) {
+        (Some((s, _)), Some((e, _))) => (*s, *e),
+        (Some((s, _)), None) => (*s, *s + 3600),
+        (None, Some((e, _))) => (*e - 3600, *e),
+        (None, None) => (now_secs - 3600, now_secs),
+    };
+    if end_sec <= start_sec {
+        return Vec::new();
+    }
+
+    let span = end_sec - start_sec;
+    let seg_len = if span <= 600 {
+        span
+    } else if span <= 3600 {
+        900
+    } else {
+        ((span + MAX_RECORD_ITEMS as i64 - 1) / MAX_RECORD_ITEMS as i64).max(600)
+    };
+
+    let mut out = Vec::new();
+    let mut cursor = start_sec;
+    while cursor < end_sec && out.len() < MAX_RECORD_ITEMS {
+        let seg_end = if out.len() + 1 == MAX_RECORD_ITEMS {
+            end_sec
+        } else {
+            (cursor + seg_len).min(end_sec)
+        };
+        let duration = (seg_end - cursor).max(1) as u64;
+        let file_size = (u64::from(bitrate_kbps.max(64)) * 1000 / 8) * duration;
+        let start_str = format_gb_datetime(cursor, suffix);
+        let end_str = format_gb_datetime(seg_end, suffix);
+        let file_name = format!(
+            "{}_{}.mp4",
+            format_compact_datetime(cursor),
+            format_compact_datetime(seg_end)
+        );
+        out.push(SimulatedRecord {
+            file_name,
+            start_str,
+            end_str,
+            file_size,
+        });
+        cursor = seg_end;
+    }
+    out
+}
+
+fn parse_gb_datetime(raw: &str) -> Option<(i64, String)> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let tail = &s[19..];
+    let suffix = if tail.ends_with('Z') || tail.ends_with('z') {
+        "Z".to_owned()
+    } else {
+        String::new()
+    };
+    Some((secs, suffix))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+fn format_gb_datetime(secs: i64, suffix: &str) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let h = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}{suffix}")
+}
+
+fn format_compact_datetime(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let h = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{y:04}{m:02}{d:02}{h:02}{min:02}{s:02}")
+}
+
+fn format_unix_gb_time(secs: u64) -> String {
+    format_gb_datetime(secs as i64, "")
 }
 
 fn xml_name(name: &str) -> String {

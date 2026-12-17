@@ -196,15 +196,7 @@ async fn put_gb_settings(
     State(state): State<ApiState>,
     Json(mut input): Json<GbSettings>,
 ) -> Result<Json<GbSettings>, ApiError> {
-    input.upstream = input.upstream.trim().to_owned();
-    input.platform_id = input.platform_id.trim().to_owned();
-    input.domain = input.domain.trim().to_owned();
-    input.password = input.password.trim().to_owned();
-    input.transport = if input.transport.trim().eq_ignore_ascii_case("tcp") {
-        "tcp".into()
-    } else {
-        "udp".into()
-    };
+    input.normalize();
     sim_proto::validate_gb_settings(&input)
         .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
     let serialized = serde_json::to_value(&input)
