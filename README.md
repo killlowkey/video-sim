@@ -6,6 +6,8 @@ VideoSim 是一个可通过 Web 控制台或 MCP 操作的桌面端视频设备�
 
 解压发行包，Windows 双击 `start.cmd`，macOS 打开 `start.command`，Linux 执行 `./start.sh`。随后访问 <http://127.0.0.1:8088>。启动脚本默认监听 `0.0.0.0`，请只在可信网络中使用；仅在本机使用时，设置 `VIDEOSIM_HOST=127.0.0.1`。默认数据库为运行目录下的 `data/videosim.db`。可设置 `VIDEOSIM_PORT` 或 `VIDEOSIM_DB` 自定义端口和数据库文件。重启保留配置，设备需手动启动。
 
+从 v0.1.7 起，Linux x64 和 ARM64 请下载文件名以 `linux-musl.tar.gz` 结尾的对应架构发行包。Linux 发行包采用静态链接，无需安装或升级 glibc。
+
 源码构建需要 Rust 1.94+、Node.js 24 和 npm。源码目录的 `scripts/start.cmd` 或 `scripts/start.sh` 可自动构建，也可以手动运行：
 
 ```sh

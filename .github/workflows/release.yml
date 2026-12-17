@@ -53,9 +53,9 @@ jobs:
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
           - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
           - runner: macos-15
             target: x86_64-apple-darwin
           - runner: macos-15
@@ -78,6 +78,12 @@ jobs:
           rustup toolchain install 1.94.0 --profile minimal --no-self-update
           rustup target add --toolchain 1.94.0 "$TARGET"
 
+      - name: Install musl compiler for bundled SQLite
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
@@ -85,14 +91,31 @@ jobs:
       - name: Build and verify binary
         run: |
           executable=videosim
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            export RUSTFLAGS='-C target-feature=+crt-static'
-            executable+=.exe
-          fi
+          case "$RUNNER_OS" in
+            Windows)
+              export RUSTFLAGS='-C target-feature=+crt-static'
+              executable+=.exe
+              ;;
+            Linux)
+              export RUSTFLAGS='-C target-feature=+crt-static'
+              export CC=musl-gcc
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+          esac
           cargo +1.94.0 build --locked --release --package videosim --target "$TARGET"
           bin="target/$TARGET/release/$executable"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            file "$bin"
+            headers=$(readelf -lW "$bin")
+            dynamic=$(readelf -dW "$bin")
+            if [[ "$headers" == *INTERP* || "$dynamic" == *'(NEEDED)'* ]]; then
+              printf 'Linux release must not require a dynamic loader or shared libraries: %s\n' "$bin" >&2
+              exit 1
+            fi
+          fi
           host=$(rustc +1.94.0 -vV | awk '/^host:/ { print $2 }')
-          if [[ "$host" == "$TARGET" ]]; then
+          if [[ "$RUNNER_OS" == Linux || "$host" == "$TARGET" ]]; then
             "$bin" --help
             "$bin" benchmark
             node scripts/smoke.mjs "$bin"
