@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -21,5 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 
 [profile.release]
-lto = "thin"
+opt-level = 2
+lto = false
+codegen-units = 16
 strip = true

@@ -28,11 +28,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(version, about = "VideoSim 模拟设备控制台")]
 struct Cli {
-    #[arg(long, default_value_t = Ipv4Addr::LOCALHOST)]
+    #[arg(long, env = "VIDEOSIM_HOST", default_value_t = Ipv4Addr::LOCALHOST)]
     host: Ipv4Addr,
-    #[arg(long, default_value_t = 8080)]
+    #[arg(short = 'p', long, env = "VIDEOSIM_PORT", default_value_t = 8080)]
     port: u16,
-    #[arg(long, default_value = "data/videosim.db")]
+    #[arg(long, env = "VIDEOSIM_DB", default_value = "data/videosim.db")]
     db: PathBuf,
     #[command(subcommand)]
     command: Option<Command>,
@@ -84,10 +84,6 @@ async fn main() -> anyhow::Result<()> {
         .await;
     }
 
-    ensure!(
-        cli.host.is_loopback(),
-        "control plane must bind to loopback"
-    );
     let media_dir = if let Some(parent) = cli.db.parent().filter(|dir| !dir.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent).context("create database directory")?;
@@ -180,21 +176,28 @@ fn app(
 }
 
 async fn local_request(State(local): State<LocalHttp>, req: Request, next: Next) -> Response {
-    let valid_host = req
+    let host_header = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
-        .is_some_and(|h| {
-            (h.host().eq_ignore_ascii_case("localhost") || h.host() == local.host)
-                && h.port_u16().unwrap_or(80) == local.port
-        });
+        .and_then(|s| s.parse::<axum::http::uri::Authority>().ok());
+    let is_loopback_bind = local.host == "127.0.0.1" || local.host == "localhost";
+    let valid_host = host_header.as_ref().is_some_and(|h| {
+        let port_ok = h.port_u16().unwrap_or(80) == local.port;
+        if is_loopback_bind {
+            (h.host().eq_ignore_ascii_case("localhost") || h.host() == local.host) && port_ok
+        } else {
+            port_ok
+        }
+    });
     if !valid_host {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let host_authority = host_header.as_ref().map(|h| h.as_str()).unwrap_or_default();
         let valid_origin = origin.to_str().ok().is_some_and(|s| {
-            s == format!("http://{}:{}", local.host, local.port)
+            s == format!("http://{host_authority}")
+                || s == format!("http://{}:{}", local.host, local.port)
                 || s == format!("http://localhost:{}", local.port)
                 || (local.port == 80
                     && (s == "http://localhost" || s == format!("http://{}", local.host)))

@@ -37,8 +37,20 @@ export interface PagedDevices {
   page_size: number
   total_pages: number
   counts_by_driver: Record<string, number>
+  counts_by_status: Record<string, number>
   total_all: number
   running_count: number
+}
+
+export interface BatchFailure {
+  id: string
+  name: string
+  error: string
+}
+
+export interface BatchResult {
+  succeeded: number
+  failed: BatchFailure[]
 }
 
 export interface GbSettings {
@@ -142,16 +154,26 @@ export const api = {
   mcpInfo: (signal?: AbortSignal) => request<McpInfo>('/mcp/info', 'GET', undefined, signal),
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
   devicesPaged: (
-    params: { page: number; pageSize: number; driver?: string; q?: string },
+    params: { page: number; pageSize: number; driver?: string; status?: string; q?: string },
     signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams()
     qs.set('page', String(params.page))
     qs.set('page_size', String(params.pageSize))
     if (params.driver) qs.set('driver', params.driver)
+    if (params.status) qs.set('status', params.status)
     if (params.q?.trim()) qs.set('q', params.q.trim())
     return request<PagedDevices>(`/devices?${qs.toString()}`, 'GET', undefined, signal)
   },
+  device: (id: string, signal?: AbortSignal) => request<DeviceWithState>(devicePath(id), 'GET', undefined, signal),
+  batch: (body: {
+    action: 'start' | 'stop' | 'delete'
+    ids?: string[]
+    all?: boolean
+    driver?: string
+    status?: string
+    q?: string
+  }) => request<BatchResult>('/devices/batch', 'POST', body),
   state: (id: string, signal?: AbortSignal) => request<DeviceState>(`${devicePath(id)}/state`, 'GET', undefined, signal),
   create: (device: { name: string; driver: string; config: JsonObject }) => request<Device>('/devices', 'POST', device),
   update: (id: string, patch: { name?: string; config?: JsonObject }) => request<Device>(devicePath(id), 'PUT', patch),

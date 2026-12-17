@@ -188,6 +188,10 @@ code, .mono {
   background: var(--good-dot);
 }
 
+.mini-dot.info {
+  background: var(--info-dot);
+}
+
 .health-indicator.error .health-dot {
   background: var(--warn-dot);
 }
@@ -435,6 +439,197 @@ code, .mono {
   width: 1%;
   white-space: nowrap;
 }
+
+.col-check {
+  width: 36px;
+  padding-right: 4px !important;
+}
+
+.col-check input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.sub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.status-filter-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.status-tab {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: border-color 0.12s, background-color 0.12s, color 0.12s;
+}
+
+.status-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.status-tab.active {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.status-tab-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.quick-batch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.batch-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+}
+
+.batch-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gb);
+  margin-right: 4px;
+}
+
+/* Dedicated Device Detail Page */
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+  margin-bottom: 6px;
+}
+
+.back-link:hover { color: var(--ink); }
+
+.detail-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding-bottom: 4px;
+}
+
+.detail-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.detail-title-row h1 {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.detail-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.detail-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.03);
+}
+
+.detail-card h2 {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.detail-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.detail-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.raw-disclosure-card summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+}
+
+.raw-disclosure-card summary::-webkit-details-marker { display: none; }
+.raw-disclosure-card[open] summary svg { transform: rotate(180deg); }
 
 .cell-name {
   display: flex;
@@ -1375,6 +1570,10 @@ code, .mono {
 .toast.success { color: var(--good); border: 1px solid #bbf7d0; }
 .toast.error { color: var(--warn); border: 1px solid #fecaca; }
 .toast span { color: var(--ink); }
+
+@media (max-width: 900px) {
+  .detail-grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 @media (max-width: 720px) {
   .topbar-inner { padding: 0 14px; }

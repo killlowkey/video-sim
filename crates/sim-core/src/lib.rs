@@ -71,8 +71,38 @@ pub struct PagedDevices {
     pub page_size: usize,
     pub total_pages: usize,
     pub counts_by_driver: BTreeMap<String, usize>,
+    pub counts_by_status: BTreeMap<String, usize>,
     pub total_all: usize,
     pub running_count: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchDevicesRequest {
+    pub action: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchFailure {
+    pub id: String,
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BatchResult {
+    pub succeeded: usize,
+    pub failed: Vec<BatchFailure>,
 }
 
 pub fn default_gb_transport() -> String {

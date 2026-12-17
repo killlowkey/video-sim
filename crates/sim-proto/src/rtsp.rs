@@ -337,9 +337,9 @@ fn match_stream_path(target: &str, channels: u16) -> (bool, bool) {
 fn channels(transport: &str) -> Option<(u8, u8)> {
     for alternative in transport.split(',') {
         let mut fields = alternative.trim().split(';').map(str::trim);
-        if !fields
+        if fields
             .next()
-            .is_some_and(|f| f.eq_ignore_ascii_case("RTP/AVP/TCP"))
+            .is_none_or(|f| !f.eq_ignore_ascii_case("RTP/AVP/TCP"))
         {
             continue;
         }
@@ -355,7 +355,7 @@ fn channels(transport: &str) -> Option<(u8, u8)> {
                 let pair = value
                     .split_once('-')
                     .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)));
-                if !pair.is_some_and(|(a, b)| a.checked_add(1) == Some(b)) || channels.is_some() {
+                if pair.is_none_or(|(a, b)| a.checked_add(1) != Some(b)) || channels.is_some() {
                     valid = false;
                 }
                 channels = pair;

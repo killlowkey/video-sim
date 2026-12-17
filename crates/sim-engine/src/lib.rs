@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use sim_db::Repository;
 use sim_sdk::{
-    CreateDevice, DeviceInstance, DeviceSpec, DeviceWithState, DriverDescriptor, DriverError,
-    DriverRegistry, PagedDevices, RuntimeSnapshot, UpdateDevice,
+    BatchDevicesRequest, BatchFailure, BatchResult, CreateDevice, DeviceInstance, DeviceSpec,
+    DeviceWithState, DriverDescriptor, DriverError, DriverRegistry, PagedDevices, RuntimeSnapshot,
+    UpdateDevice,
 };
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
@@ -43,6 +44,14 @@ struct Lifecycle {
     running: Instances,
 }
 
+fn normalized_status(raw: &str) -> &'static str {
+    match raw.to_ascii_lowercase().as_str() {
+        "running" => "running",
+        "starting" | "stopping" => "starting",
+        _ => "stopped",
+    }
+}
+
 impl Engine {
     pub fn new(registry: DriverRegistry, repo: Repository) -> Self {
         Self {
@@ -60,31 +69,80 @@ impl Engine {
         Ok(self.repo.list().await?)
     }
 
+    pub async fn get_with_state(&self, id: &str) -> Result<DeviceWithState, Error> {
+        let spec = self.repo.get(id).await?.ok_or(Error::Missing)?;
+        let lifecycle = self.lifecycle.lock().await;
+        let state = if let Some(instance) = lifecycle.running.get(id) {
+            instance.snapshot().await
+        } else {
+            stopped()
+        };
+        Ok(DeviceWithState {
+            id: spec.id,
+            name: spec.name,
+            driver: spec.driver,
+            config: spec.config,
+            state,
+        })
+    }
+
     pub async fn list_paged(
         &self,
         page: usize,
         page_size: usize,
         driver: Option<&str>,
+        status: Option<&str>,
         query: Option<&str>,
     ) -> Result<PagedDevices, Error> {
         let all = self.repo.list().await?;
         let total_all = all.len();
         let mut counts_by_driver: BTreeMap<String, usize> = BTreeMap::new();
-        for d in &all {
-            *counts_by_driver.entry(d.driver.clone()).or_insert(0) += 1;
+        let mut counts_by_status: BTreeMap<String, usize> = BTreeMap::from([
+            ("running".into(), 0),
+            ("starting".into(), 0),
+            ("stopped".into(), 0),
+        ]);
+
+        let lifecycle = self.lifecycle.lock().await;
+        let mut enriched = Vec::with_capacity(all.len());
+        let mut running_count = 0usize;
+
+        for spec in all {
+            *counts_by_driver.entry(spec.driver.clone()).or_insert(0) += 1;
+            let state = if let Some(instance) = lifecycle.running.get(&spec.id) {
+                instance.snapshot().await
+            } else {
+                stopped()
+            };
+            let bucket = normalized_status(&state.status);
+            *counts_by_status.entry(bucket.into()).or_insert(0) += 1;
+            if bucket == "running" || bucket == "starting" {
+                running_count += 1;
+            }
+            enriched.push((spec, state, bucket));
         }
+        drop(lifecycle);
 
         let driver_filter = driver.map(str::trim).filter(|s| !s.is_empty());
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let term = query
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
 
-        let filtered: Vec<DeviceSpec> = all
+        let filtered: Vec<DeviceWithState> = enriched
             .into_iter()
-            .filter(|d| {
+            .filter(|(d, _, bucket)| {
                 if let Some(df) = driver_filter
                     && d.driver != df
+                {
+                    return false;
+                }
+                if let Some(ref sf) = status_filter
+                    && bucket != sf
                 {
                     return false;
                 }
@@ -97,6 +155,13 @@ impl Engine {
                 }
                 true
             })
+            .map(|(spec, state, _)| DeviceWithState {
+                id: spec.id,
+                name: spec.name,
+                driver: spec.driver,
+                config: spec.config,
+                state,
+            })
             .collect();
 
         let page_size = page_size.clamp(1, 200);
@@ -104,29 +169,11 @@ impl Engine {
         let total_pages = total.div_ceil(page_size).max(1);
         let page = page.clamp(1, total_pages);
         let start = (page - 1) * page_size;
-        let slice = if start < total {
-            &filtered[start..(start + page_size).min(total)]
+        let items = if start < total {
+            filtered[start..(start + page_size).min(total)].to_vec()
         } else {
-            &[]
+            Vec::new()
         };
-
-        let lifecycle = self.lifecycle.lock().await;
-        let running_count = lifecycle.running.len();
-        let mut items = Vec::with_capacity(slice.len());
-        for spec in slice {
-            let state = if let Some(instance) = lifecycle.running.get(&spec.id) {
-                instance.snapshot().await
-            } else {
-                stopped()
-            };
-            items.push(DeviceWithState {
-                id: spec.id.clone(),
-                name: spec.name.clone(),
-                driver: spec.driver.clone(),
-                config: spec.config.clone(),
-                state,
-            });
-        }
 
         Ok(PagedDevices {
             items,
@@ -135,9 +182,68 @@ impl Engine {
             page_size,
             total_pages,
             counts_by_driver,
+            counts_by_status,
             total_all,
             running_count,
         })
+    }
+
+    pub async fn batch(&self, req: BatchDevicesRequest) -> Result<BatchResult, Error> {
+        let action = req.action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "start" | "stop" | "delete") {
+            return Err(DriverError::Invalid("批量操作仅支持 start、stop 或 delete".into()).into());
+        }
+
+        let targets: Vec<DeviceSpec> = if req.all {
+            let paged = self
+                .list_paged(
+                    1,
+                    MAX_DEVICES,
+                    req.driver.as_deref(),
+                    req.status.as_deref(),
+                    req.q.as_deref(),
+                )
+                .await?;
+            paged
+                .items
+                .into_iter()
+                .map(|d| DeviceSpec {
+                    id: d.id,
+                    name: d.name,
+                    driver: d.driver,
+                    config: d.config,
+                })
+                .collect()
+        } else {
+            let all = self.repo.list().await?;
+            let id_set: std::collections::HashSet<&str> =
+                req.ids.iter().map(String::as_str).collect();
+            all.into_iter()
+                .filter(|d| id_set.contains(d.id.as_str()))
+                .collect()
+        };
+
+        let mut succeeded = 0usize;
+        let mut failed = Vec::new();
+
+        for dev in targets {
+            let outcome = match action.as_str() {
+                "start" => self.start(&dev.id).await.map(|_| ()),
+                "stop" => self.stop(&dev.id).await.map(|_| ()),
+                "delete" => self.delete(&dev.id).await,
+                _ => Ok(()),
+            };
+            match outcome {
+                Ok(()) => succeeded += 1,
+                Err(err) => failed.push(BatchFailure {
+                    id: dev.id,
+                    name: dev.name,
+                    error: err.to_string(),
+                }),
+            }
+        }
+
+        Ok(BatchResult { succeeded, failed })
     }
 
     pub async fn create(&self, mut input: CreateDevice) -> Result<DeviceSpec, Error> {
@@ -336,12 +442,42 @@ mod tests {
         assert_eq!(updated.name, "改名设备");
         assert_eq!(engine.snapshot(&d.id).await.unwrap().details["label"], "v2");
 
-        let paged = engine.list_paged(1, 10, None, Some("改名")).await.unwrap();
-        assert_eq!(paged.total, 1);
-        assert_eq!(paged.items[0].name, "改名设备");
+        let single = engine.get_with_state(&d.id).await.unwrap();
+        assert_eq!(single.state.status, "running");
 
-        assert_eq!(engine.stop(&d.id).await.unwrap().status, "stopped");
-        engine.delete(&d.id).await.unwrap();
+        let paged = engine
+            .list_paged(1, 10, None, Some("running"), Some("改名"))
+            .await
+            .unwrap();
+        assert_eq!(paged.total, 1);
+        assert_eq!(paged.counts_by_status["running"], 1);
+
+        let batch_stop = engine
+            .batch(BatchDevicesRequest {
+                action: "stop".into(),
+                ids: vec![d.id.clone()],
+                all: false,
+                driver: None,
+                status: None,
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(batch_stop.succeeded, 1);
+        assert_eq!(engine.snapshot(&d.id).await.unwrap().status, "stopped");
+
+        let batch_del = engine
+            .batch(BatchDevicesRequest {
+                action: "delete".into(),
+                ids: vec![],
+                all: true,
+                driver: None,
+                status: Some("stopped".into()),
+                q: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(batch_del.succeeded, 1);
         assert!(engine.list().await.unwrap().is_empty());
     }
 }

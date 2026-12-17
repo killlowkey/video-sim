@@ -4,15 +4,15 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_engine::{Engine, Error};
 use sim_media::MediaLibrary;
 use sim_sdk::{
-    CreateDevice, DeviceSpec, DriverDescriptor, DriverError, GbSettings, MediaFileInfo,
-    RuntimeSnapshot, UpdateDevice,
+    BatchDevicesRequest, BatchResult, CreateDevice, DeviceSpec, DeviceWithState, DriverDescriptor,
+    DriverError, GbSettings, MediaFileInfo, RuntimeSnapshot, UpdateDevice,
 };
 use std::sync::{Arc, RwLock};
 
@@ -39,7 +39,11 @@ pub fn routes(state: ApiState) -> Router {
         )
         .route("/api/v1/drivers", get(drivers))
         .route("/api/v1/devices", get(list).post(create))
-        .route("/api/v1/devices/{id}", put(update).delete(remove))
+        .route("/api/v1/devices/batch", post(batch))
+        .route(
+            "/api/v1/devices/{id}",
+            get(get_one).put(update).delete(remove),
+        )
         .route("/api/v1/devices/{id}/state", get(state_handler))
         .route("/api/v1/devices/{id}/start", post(start))
         .route("/api/v1/devices/{id}/stop", post(stop))
@@ -79,6 +83,7 @@ struct ListParams {
     page: Option<usize>,
     page_size: Option<usize>,
     driver: Option<String>,
+    status: Option<String>,
     q: Option<String>,
 }
 
@@ -98,6 +103,7 @@ async fn list(
     if params.page.is_some()
         || params.page_size.is_some()
         || params.driver.is_some()
+        || params.status.is_some()
         || params.q.is_some()
     {
         let paged = state
@@ -106,6 +112,7 @@ async fn list(
                 params.page.unwrap_or(1),
                 params.page_size.unwrap_or(20),
                 params.driver.as_deref(),
+                params.status.as_deref(),
                 params.q.as_deref(),
             )
             .await?;
@@ -113,6 +120,20 @@ async fn list(
     } else {
         Ok(Json(state.engine.list().await?).into_response())
     }
+}
+
+async fn get_one(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<DeviceWithState>, ApiError> {
+    Ok(Json(state.engine.get_with_state(&id).await?))
+}
+
+async fn batch(
+    State(state): State<ApiState>,
+    Json(input): Json<BatchDevicesRequest>,
+) -> Result<Json<BatchResult>, ApiError> {
+    Ok(Json(state.engine.batch(input).await?))
 }
 
 async fn create(

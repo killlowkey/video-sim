@@ -8,10 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,11 +36,12 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-1.94.0
+
       - name: Check formatting
         run: cargo +1.94.0 fmt --all -- --check
-
-      - name: Check Rust
-        run: cargo +1.94.0 check --locked --workspace --all-targets
 
       - name: Lint Rust
         run: cargo +1.94.0 clippy --locked --workspace --all-targets -- -D warnings

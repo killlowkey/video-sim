@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "sim-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "sim-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sea-orm",
  "sea-orm-migration",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "sim-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sea-orm",
  "serde_json",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "sim-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2464,14 +2464,14 @@ dependencies = [
 
 [[package]]
 name = "sim-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
 ]
 
 [[package]]
 name = "sim-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gb28181-rs",
  "md-5",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "sim-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -3204,7 +3204,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "videosim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",

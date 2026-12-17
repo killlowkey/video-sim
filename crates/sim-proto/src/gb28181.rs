@@ -540,6 +540,7 @@ impl DeviceInstance for GbInstance {
             details: json!({
                 "device_id": self.device_id,
                 "channels": self.channels.len(),
+                "channel_ids": self.channels,
                 "upstream": self.upstream.to_string(),
                 "platform_id": self.platform_id,
                 "local_sip": self.local.to_string(),

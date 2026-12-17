@@ -136,12 +136,20 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     assert_eq!(snap["details"]["media_file"], "demo.h264");
     assert_eq!(snap["details"]["fps"], 15);
 
-    // Paginated list returns items + counts + live states
+    // Fetch single device with live state
+    let single_res = app
+        .clone()
+        .oneshot(request(Method::GET, &format!("{path}/{onvif_id}"), None))
+        .await?;
+    assert_eq!(single_res.status(), 200);
+    assert_eq!(body(single_res).await["state"]["status"], "running");
+
+    // Paginated list with status filter returns items + counts + live states
     let paged_res = app
         .clone()
         .oneshot(request(
             Method::GET,
-            "/api/v1/devices?page=1&page_size=10",
+            "/api/v1/devices?page=1&page_size=10&status=running",
             None,
         ))
         .await?;
@@ -149,11 +157,30 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
     let paged = body(paged_res).await;
     assert_eq!(paged["total"], 1);
     assert_eq!(paged["running_count"], 1);
+    assert_eq!(paged["counts_by_status"]["running"], 1);
 
-    let _ = app
+    // Batch stop & delete
+    let batch_stop = app
         .clone()
-        .oneshot(request(Method::DELETE, &format!("{path}/{onvif_id}"), None))
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/batch",
+            Some(json!({"action": "stop", "ids": [onvif_id]})),
+        ))
         .await?;
+    assert_eq!(batch_stop.status(), 200);
+    assert_eq!(body(batch_stop).await["succeeded"], 1);
+
+    let batch_del = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/batch",
+            Some(json!({"action": "delete", "ids": [onvif_id]})),
+        ))
+        .await?;
+    assert_eq!(batch_del.status(), 200);
+    assert_eq!(body(batch_del).await["succeeded"], 1);
 
     let response = app
         .clone()

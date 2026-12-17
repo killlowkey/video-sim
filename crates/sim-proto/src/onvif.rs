@@ -250,11 +250,19 @@ impl DeviceInstance for OnvifInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         let stopped = self.worker.finished().await || self.rtsp.finished().await;
         let ptz = self.ctx.ptz.lock().unwrap().clone();
+        let stream_urls: Vec<String> = if self.ctx.cfg.channels <= 1 {
+            vec![self.rtsp.url.clone()]
+        } else {
+            (1..=self.ctx.cfg.channels)
+                .map(|ch| format!("rtsp://127.0.0.1:{}/live/ch{ch}", self.ctx.rtsp_port))
+                .collect()
+        };
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
                 "xaddr": format!("http://127.0.0.1:{}/onvif/device_service", self.ctx.http_port),
                 "rtsp_url": self.rtsp.url,
+                "stream_urls": stream_urls,
                 "username": self.ctx.cfg.username,
                 "channels": self.ctx.cfg.channels,
                 "manufacturer": self.ctx.cfg.manufacturer,
