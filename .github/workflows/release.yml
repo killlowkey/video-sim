@@ -99,7 +99,8 @@ jobs:
             Linux)
               export RUSTFLAGS='-C target-feature=+crt-static'
               export CC=musl-gcc
-              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              # Rust's x86_64 musl target uses static PIE; musl-gcc injects a loader for it.
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
               export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
               ;;
           esac

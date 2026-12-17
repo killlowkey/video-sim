@@ -1247,10 +1247,10 @@ impl ItcContext {
                 {
                     for crop in crops {
                         if let Some(cm) = crop.as_object_mut()
-                            && !cm
+                            && cm
                                 .get("ImgBase64")
                                 .and_then(Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
+                                .is_none_or(str::is_empty)
                         {
                             cm.insert("ImgBase64".into(), json!(b64));
                         }
@@ -1264,10 +1264,10 @@ impl ItcContext {
                 {
                     for target in targets {
                         if let Some(tm) = target.as_object_mut()
-                            && !tm
+                            && tm
                                 .get("ImgDataBase64")
                                 .and_then(Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
+                                .is_none_or(str::is_empty)
                         {
                             tm.insert("ImgLen".into(), json!(len));
                             tm.insert("ImgDataBase64".into(), json!(b64));
