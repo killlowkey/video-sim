@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,10 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, interval, sleep, timeout};
 
+use crate::itc_events::{
+    MAX_UPLOAD_IMAGE_BYTES, apply_alarm_overrides, build_classroom_head, resolve_custom_image,
+    resolve_event, scenario_events,
+};
 use crate::rtsp::{RtspServer, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, runtime};
 
@@ -148,634 +152,6 @@ impl Config {
             _ => 1,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct EventDef {
-    key: &'static str,
-    command: u32,
-    event_name: &'static str,
-    label: &'static str,
-}
-
-const KNOWN_EVENTS: &[EventDef] = &[
-    // Basic alarms (0x1000 - 0x10FF)
-    EventDef {
-        key: "motion_detect",
-        command: 0x1001,
-        event_name: "MotionDetect",
-        label: "移动侦测",
-    },
-    EventDef {
-        key: "occlusion",
-        command: 0x1002,
-        event_name: "Occlusion",
-        label: "视频遮挡",
-    },
-    EventDef {
-        key: "anomaly",
-        command: 0x1003,
-        event_name: "Anomaly",
-        label: "通用异常报警",
-    },
-    EventDef {
-        key: "audio",
-        command: 0x1004,
-        event_name: "AudioAlarm",
-        label: "声音报警",
-    },
-    EventDef {
-        key: "alarm_input",
-        command: 0x1005,
-        event_name: "AlarmInput",
-        label: "IO报警输入",
-    },
-    EventDef {
-        key: "alarm_output",
-        command: 0x1006,
-        event_name: "AlarmOutput",
-        label: "IO报警输出",
-    },
-    EventDef {
-        key: "flash",
-        command: 0x1007,
-        event_name: "FlashAlarm",
-        label: "闪光灯报警",
-    },
-    EventDef {
-        key: "pir",
-        command: 0x1008,
-        event_name: "PirAlarm",
-        label: "PIR红外报警",
-    },
-    // Rule alarms (0x2000 - 0x20FF)
-    EventDef {
-        key: "line_crossing",
-        command: 0x2001,
-        event_name: "LineCrossing",
-        label: "越界侦测",
-    },
-    EventDef {
-        key: "intrusion",
-        command: 0x2002,
-        event_name: "Intrusion",
-        label: "区域入侵",
-    },
-    EventDef {
-        key: "enter_region",
-        command: 0x2003,
-        event_name: "EnterRegion",
-        label: "进入区域",
-    },
-    EventDef {
-        key: "leave_region",
-        command: 0x2004,
-        event_name: "LeaveRegion",
-        label: "离开区域",
-    },
-    EventDef {
-        key: "object_removal",
-        command: 0x2005,
-        event_name: "ObjectRemoval",
-        label: "物品拿取",
-    },
-    EventDef {
-        key: "unattended_object",
-        command: 0x2006,
-        event_name: "UnattendedObject",
-        label: "物品遗留",
-    },
-    EventDef {
-        key: "key_area_stay",
-        command: 0x2007,
-        event_name: "KeyAreaAbnormalStay",
-        label: "重点区域异常滞留",
-    },
-    EventDef {
-        key: "danger_zone_stay",
-        command: 0x2008,
-        event_name: "DangerZoneStay",
-        label: "危险区域滞留",
-    },
-    EventDef {
-        key: "danger_zone_approach",
-        command: 0x2009,
-        event_name: "DangerZoneApproach",
-        label: "危险区域靠近",
-    },
-    EventDef {
-        key: "kitchen_unrelated",
-        command: 0x200A,
-        event_name: "KitchenUnrelatedPerson",
-        label: "后厨无关人员进入",
-    },
-    EventDef {
-        key: "access_control_abnormal",
-        command: 0x200B,
-        event_name: "AccessControlAbnormal",
-        label: "门禁异常通行",
-    },
-    EventDef {
-        key: "rooftop_stay",
-        command: 0x200C,
-        event_name: "RooftopStay",
-        label: "天台滞留",
-    },
-    // AI person & face alarms (0x3001 - 0x3008)
-    EventDef {
-        key: "face_detect",
-        command: 0x3001,
-        event_name: "FaceDetect",
-        label: "人脸侦测",
-    },
-    EventDef {
-        key: "face_capture",
-        command: 0x3002,
-        event_name: "FaceCapture",
-        label: "人脸抓拍",
-    },
-    EventDef {
-        key: "crowd_gathering",
-        command: 0x3003,
-        event_name: "CrowdGathering",
-        label: "人员聚集",
-    },
-    EventDef {
-        key: "loitering",
-        command: 0x3004,
-        event_name: "Loitering",
-        label: "徘徊侦测",
-    },
-    EventDef {
-        key: "person_fall",
-        command: 0x3005,
-        event_name: "PersonFall",
-        label: "人员倒地",
-    },
-    EventDef {
-        key: "running",
-        command: 0x3006,
-        event_name: "Running",
-        label: "快速奔跑",
-    },
-    EventDef {
-        key: "face_compare",
-        command: 0x3007,
-        event_name: "FaceCompare",
-        label: "人脸比对",
-    },
-    EventDef {
-        key: "parking_detect",
-        command: 0x3008,
-        event_name: "ParkingDetect",
-        label: "停车侦测",
-    },
-    // AI behavior / safety / campus / city (0x3020 - 0x3044)
-    EventDef {
-        key: "sleep_on_duty",
-        command: 0x3020,
-        event_name: "SleepOnDuty",
-        label: "睡岗",
-    },
-    EventDef {
-        key: "leave_post",
-        command: 0x3021,
-        event_name: "LeavePost",
-        label: "离岗",
-    },
-    EventDef {
-        key: "smoking",
-        command: 0x3022,
-        event_name: "Smoking",
-        label: "抽烟",
-    },
-    EventDef {
-        key: "phone_usage",
-        command: 0x3023,
-        event_name: "PhoneUsage",
-        label: "玩手机",
-    },
-    EventDef {
-        key: "helmet_missing",
-        command: 0x3024,
-        event_name: "HelmetMissing",
-        label: "未戴安全帽",
-    },
-    EventDef {
-        key: "no_reflective_vest",
-        command: 0x3025,
-        event_name: "NoReflectiveVest",
-        label: "未穿反光衣",
-    },
-    EventDef {
-        key: "smoke_fire",
-        command: 0x3026,
-        event_name: "SmokeFire",
-        label: "烟火检测",
-    },
-    EventDef {
-        key: "person_trip",
-        command: 0x3027,
-        event_name: "PersonTrip",
-        label: "人员绊倒",
-    },
-    EventDef {
-        key: "ebike_elevator",
-        command: 0x3028,
-        event_name: "ElectricVehicleInElevator",
-        label: "电瓶车进电梯",
-    },
-    EventDef {
-        key: "garbage_exposure",
-        command: 0x3029,
-        event_name: "GarbageExposure",
-        label: "垃圾暴露",
-    },
-    EventDef {
-        key: "garbage_overflow",
-        command: 0x302A,
-        event_name: "GarbageOverflow",
-        label: "垃圾满溢",
-    },
-    EventDef {
-        key: "manhole_cover",
-        command: 0x302B,
-        event_name: "ManholeCoverAbnormal",
-        label: "井盖异常",
-    },
-    EventDef {
-        key: "fence_climbing",
-        command: 0x302C,
-        event_name: "FenceClimbing",
-        label: "翻越围栏",
-    },
-    EventDef {
-        key: "bare_soil",
-        command: 0x302D,
-        event_name: "BareSoil",
-        label: "黄土裸露",
-    },
-    EventDef {
-        key: "hole_protection_bar",
-        command: 0x302E,
-        event_name: "HoleProtectionBar",
-        label: "洞口防护栏",
-    },
-    EventDef {
-        key: "pedestrian_intrusion",
-        command: 0x302F,
-        event_name: "PedestrianIntrusion",
-        label: "行人入侵",
-    },
-    EventDef {
-        key: "high_altitude_seatbelt",
-        command: 0x3030,
-        event_name: "HighAltitudeSeatbelt",
-        label: "高空安全带",
-    },
-    EventDef {
-        key: "construction_occupy_road",
-        command: 0x3031,
-        event_name: "ConstructionOccupyRoad",
-        label: "施工占道",
-    },
-    EventDef {
-        key: "emergency_lane_occupancy",
-        command: 0x3032,
-        event_name: "EmergencyLaneOccupancy",
-        label: "应急车道占用",
-    },
-    EventDef {
-        key: "reverse_direction",
-        command: 0x3033,
-        event_name: "ReverseDirection",
-        label: "逆行识别",
-    },
-    EventDef {
-        key: "non_motor_intrusion",
-        command: 0x3034,
-        event_name: "NonMotorVehicleIntrusion",
-        label: "非机动车入侵",
-    },
-    EventDef {
-        key: "road_ponding",
-        command: 0x3035,
-        event_name: "RoadPonding",
-        label: "道路积水",
-    },
-    EventDef {
-        key: "congestion",
-        command: 0x3036,
-        event_name: "Congestion",
-        label: "拥堵识别",
-    },
-    EventDef {
-        key: "illegal_lane_change",
-        command: 0x3037,
-        event_name: "IllegalLaneChange",
-        label: "违法变道",
-    },
-    EventDef {
-        key: "scene_change",
-        command: 0x3038,
-        event_name: "SceneChange",
-        label: "场景变更",
-    },
-    EventDef {
-        key: "open_flame",
-        command: 0x3039,
-        event_name: "OpenFlame",
-        label: "明火识别",
-    },
-    EventDef {
-        key: "climb_detection",
-        command: 0x303A,
-        event_name: "ClimbDetection",
-        label: "攀爬识别",
-    },
-    EventDef {
-        key: "open_flame_leave",
-        command: 0x303B,
-        event_name: "OpenFlameLeave",
-        label: "明火离人",
-    },
-    EventDef {
-        key: "long_time_stay",
-        command: 0x303C,
-        event_name: "LongTimeStay",
-        label: "长时间滞留",
-    },
-    EventDef {
-        key: "channel_occupation",
-        command: 0x303D,
-        event_name: "ChannelOccupation",
-        label: "通道占用",
-    },
-    EventDef {
-        key: "queue_crowding",
-        command: 0x303E,
-        event_name: "QueueCrowding",
-        label: "排队拥堵",
-    },
-    EventDef {
-        key: "social_relationship",
-        command: 0x303F,
-        event_name: "SocialRelationship",
-        label: "社交关系分析",
-    },
-    EventDef {
-        key: "fight_detection",
-        command: 0x3040,
-        event_name: "FightDetection",
-        label: "打架斗殴",
-    },
-    EventDef {
-        key: "fire_equipment_abnormal",
-        command: 0x3041,
-        event_name: "FireEquipmentAbnormal",
-        label: "消防设施异常",
-    },
-    EventDef {
-        key: "mouse_infestation",
-        command: 0x3042,
-        event_name: "MouseInfestation",
-        label: "鼠患识别",
-    },
-    EventDef {
-        key: "kitchen_clothing",
-        command: 0x3043,
-        event_name: "KitchenClothing",
-        label: "后厨穿戴规范",
-    },
-    EventDef {
-        key: "pet_recognition",
-        command: 0x3044,
-        event_name: "PetRecognition",
-        label: "宠物识别",
-    },
-    // AI audio (0x3050 - 0x3052)
-    EventDef {
-        key: "audio_anomaly",
-        command: 0x3050,
-        event_name: "AudioAnomaly",
-        label: "音频异常",
-    },
-    EventDef {
-        key: "audio_sudden_rise",
-        command: 0x3051,
-        event_name: "AudioSuddenRise",
-        label: "声强陡升",
-    },
-    EventDef {
-        key: "audio_sudden_drop",
-        command: 0x3052,
-        event_name: "AudioSuddenDrop",
-        label: "声强突降",
-    },
-    // Traffic / plate (0x4000 - 0x40FF)
-    EventDef {
-        key: "plate_recognition",
-        command: 0x4001,
-        event_name: "PlateRecognition",
-        label: "车牌识别",
-    },
-    EventDef {
-        key: "illegal_parking",
-        command: 0x4002,
-        event_name: "IllegalParking",
-        label: "违章停车",
-    },
-    EventDef {
-        key: "traffic_congestion",
-        command: 0x4003,
-        event_name: "TrafficCongestion",
-        label: "交通拥堵",
-    },
-    // Device exceptions (0x5000 - 0x50FF)
-    EventDef {
-        key: "disk_full",
-        command: 0x5001,
-        event_name: "DiskFull",
-        label: "硬盘满",
-    },
-    EventDef {
-        key: "disk_error",
-        command: 0x5002,
-        event_name: "DiskError",
-        label: "硬盘坏",
-    },
-    EventDef {
-        key: "net_broken",
-        command: 0x5003,
-        event_name: "NetBroken",
-        label: "网络断开",
-    },
-    EventDef {
-        key: "ip_conflict",
-        command: 0x5004,
-        event_name: "IpConflict",
-        label: "IP冲突",
-    },
-    EventDef {
-        key: "video_loss",
-        command: 0x5005,
-        event_name: "VideoLoss",
-        label: "视频丢失",
-    },
-    // Statistics (0x6000 - 0x60FF)
-    EventDef {
-        key: "people_flow",
-        command: 0x6001,
-        event_name: "PeopleFlowStatistics",
-        label: "人流统计",
-    },
-    EventDef {
-        key: "people_density",
-        command: 0x6002,
-        event_name: "PeopleDensityStatistics",
-        label: "人员密度统计",
-    },
-    // Capture (0x6100 - 0x61FF)
-    EventDef {
-        key: "capture_people",
-        command: 0x6101,
-        event_name: "CapturePeople",
-        label: "行人抓拍",
-    },
-    EventDef {
-        key: "capture_face",
-        command: 0x6102,
-        event_name: "CaptureFace",
-        label: "人脸抓拍",
-    },
-    EventDef {
-        key: "capture_vehicle",
-        command: 0x6103,
-        event_name: "CaptureVehicle",
-        label: "机动车抓拍",
-    },
-    EventDef {
-        key: "capture_non_motor",
-        command: 0x6104,
-        event_name: "CaptureNonMotor",
-        label: "非机动车抓拍",
-    },
-    EventDef {
-        key: "capture_social",
-        command: 0x6105,
-        event_name: "CaptureSocial",
-        label: "社交关系抓拍",
-    },
-    // Channel status notify (0x7001)
-    EventDef {
-        key: "channel_status",
-        command: 0x7001,
-        event_name: "ChannelStatus",
-        label: "通道上下线",
-    },
-];
-
-fn scenario_events(scenario: &str) -> &'static [&'static str] {
-    match scenario.trim().to_ascii_lowercase().as_str() {
-        "security" => &[
-            "motion_detect",
-            "line_crossing",
-            "intrusion",
-            "enter_region",
-            "fence_climbing",
-            "unattended_object",
-        ],
-        "campus" => &[
-            "fight_detection",
-            "climb_detection",
-            "person_fall",
-            "rooftop_stay",
-            "danger_zone_stay",
-            "smoking",
-            "kitchen_unrelated",
-            "kitchen_clothing",
-            "open_flame",
-            "crowd_gathering",
-        ],
-        "traffic" => &[
-            "plate_recognition",
-            "illegal_parking",
-            "traffic_congestion",
-            "reverse_direction",
-            "emergency_lane_occupancy",
-            "capture_vehicle",
-        ],
-        "ai_all" => &[
-            "smoke_fire",
-            "open_flame",
-            "helmet_missing",
-            "no_reflective_vest",
-            "person_fall",
-            "smoking",
-            "phone_usage",
-            "sleep_on_duty",
-            "leave_post",
-            "ebike_elevator",
-            "face_compare",
-            "fight_detection",
-        ],
-        "capture" => &[
-            "capture_face",
-            "capture_people",
-            "capture_vehicle",
-            "capture_non_motor",
-            "face_compare",
-            "people_flow",
-            "people_density",
-        ],
-        _ => &[
-            "motion_detect",
-            "line_crossing",
-            "intrusion",
-            "smoke_fire",
-            "helmet_missing",
-            "plate_recognition",
-            "face_compare",
-            "capture_face",
-            "people_flow",
-        ],
-    }
-}
-
-fn resolve_event(raw: &str) -> Result<(u32, String, String), DriverError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(DriverError::Invalid("事件类型不能为空".into()));
-    }
-    if let Some(def) = KNOWN_EVENTS
-        .iter()
-        .find(|d| d.key.eq_ignore_ascii_case(trimmed) || d.event_name.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok((def.command, def.event_name.into(), def.label.into()));
-    }
-    let parsed = if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        trimmed.parse::<u32>().ok()
-    };
-    let Some(cmd) = parsed else {
-        return Err(DriverError::Invalid(format!(
-            "不支持的事件类型 {trimmed}，请使用预设名称或 0x1001–0x70FF 命令码"
-        )));
-    };
-    if !(0x1000..=0x70FF).contains(&cmd) {
-        return Err(DriverError::Invalid(
-            "自定义事件命令码须在 0x1000–0x70FF 之间".into(),
-        ));
-    }
-    if let Some(def) = KNOWN_EVENTS.iter().find(|d| d.command == cmd) {
-        return Ok((def.command, def.event_name.into(), def.label.into()));
-    }
-    let hex_name = format!("Custom_0x{cmd:04X}");
-    Ok((cmd, hex_name.clone(), hex_name))
 }
 
 #[derive(Clone, Serialize)]
@@ -1050,8 +426,33 @@ impl ItcContext {
         self.platform.read().unwrap().display_host().to_owned()
     }
 
+    fn resolve_host(&self, req: &ParsedRequest, local_ip: IpAddr) -> String {
+        if let Some(configured) = self.platform.read().unwrap().configured_host() {
+            return configured.to_owned();
+        }
+        if let Some(host_hdr) = req.headers.get("host") {
+            let trimmed = host_hdr.trim();
+            let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                trimmed.split(':').next().unwrap_or("")
+            }
+            .trim();
+            if !host_only.is_empty() && host_only != "0.0.0.0" {
+                return host_only.to_owned();
+            }
+        }
+        if !local_ip.is_unspecified() {
+            return local_ip.to_string();
+        }
+        "127.0.0.1".into()
+    }
+
     fn channel_stream_url(&self, channel: u16) -> String {
-        let host = self.display_host();
+        self.channel_stream_url_for(&self.display_host(), channel)
+    }
+
+    fn channel_stream_url_for(&self, host: &str, channel: u16) -> String {
         if self.cfg.channels <= 1 {
             format!("rtsp://{host}:{}/live", self.rtsp_port)
         } else {
@@ -1059,8 +460,7 @@ impl ItcContext {
         }
     }
 
-    fn channel_replay_url(&self, channel: u16, session_id: Option<&str>) -> String {
-        let host = self.display_host();
+    fn channel_replay_url_for(&self, host: &str, channel: u16, session_id: Option<&str>) -> String {
         let ch = channel.clamp(1, self.cfg.channels.max(1));
         let base = if self.cfg.channels <= 1 {
             format!("rtsp://{host}:{}/replay", self.rtsp_port)
@@ -1075,6 +475,15 @@ impl ItcContext {
     }
 
     fn build_channel_info(&self, channel: u32, online_override: Option<bool>) -> Value {
+        self.build_channel_info_for(&self.display_host(), channel, online_override)
+    }
+
+    fn build_channel_info_for(
+        &self,
+        host: &str,
+        channel: u32,
+        online_override: Option<bool>,
+    ) -> Value {
         let online = online_override.unwrap_or_else(|| {
             *self
                 .channel_online
@@ -1090,7 +499,7 @@ impl ItcContext {
             .get(&channel)
             .unwrap_or(&1);
         let ch_u16 = u16::try_from(channel).unwrap_or(1);
-        let url = self.channel_stream_url(ch_u16);
+        let url = self.channel_stream_url_for(host, ch_u16);
         json!({
             "Channel": channel,
             "Enable": 1,
@@ -1108,7 +517,7 @@ impl ItcContext {
             "DevType": self.cfg.device_type.to_uppercase(),
             "SerialNum": self.serial_number,
             "FirmwareVersion": "VideoSim-1.0.0",
-            "DeviceIP": self.display_host(),
+            "DeviceIP": host,
             "Mac": self.mac_address,
             "SubnetMask": "255.255.255.0",
             "MfrsName": "ITC",
@@ -1118,13 +527,27 @@ impl ItcContext {
         })
     }
 
-    fn alarmer_json(&self) -> Value {
-        json!({
+    fn alarmer_json(&self, custom: Option<&Value>) -> Value {
+        let mut obj = json!({
             "SerialNumber": self.serial_number,
             "DeviceName": self.name.chars().take(31).collect::<String>(),
             "MacAddress": self.mac_address,
             "DeviceIP": self.display_host(),
-        })
+        });
+        if let Some(Value::Object(extra)) = custom
+            && let Some(dst) = obj.as_object_mut()
+        {
+            for (k, v) in extra {
+                if let Some(s) = v.as_str() {
+                    if !s.trim().is_empty() {
+                        dst.insert(k.clone(), json!(s.trim()));
+                    }
+                } else if !v.is_null() {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        obj
     }
 
     fn emit_event(
@@ -1132,7 +555,7 @@ impl ItcContext {
         req: &TriggerEventInput,
         source: &str,
     ) -> Result<EventRecord, DriverError> {
-        let (cmd, event_name, label) = resolve_event(&req.event_type)?;
+        let (cmd, event_name, label, payload_kind) = resolve_event(&req.event_type)?;
         let channel = req.channel.unwrap_or(1);
         if channel == 0 || channel > u32::from(self.cfg.channels) {
             return Err(DriverError::Invalid(format!(
@@ -1143,27 +566,105 @@ impl ItcContext {
         let ts = now_unix_ms();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let confidence = req.confidence.unwrap_or(0.95).clamp(0.0, 1.0);
-        let include_image = req.include_image.unwrap_or(true);
         let object_type = req.object_type.unwrap_or(1);
+        let stay_duration = req.stay_duration_sec.unwrap_or(0);
+        let left = req.left.unwrap_or(140);
+        let top = req.top.unwrap_or(110);
+        let right = req.right.unwrap_or(440);
+        let bottom = req.bottom.unwrap_or(520);
+
+        let custom_panorama =
+            resolve_custom_image(req.panorama_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+        let custom_target =
+            resolve_custom_image(req.target_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+        let custom_lib_face =
+            resolve_custom_image(req.lib_face_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+        let custom_cap_face =
+            resolve_custom_image(req.cap_face_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+        let custom_plate =
+            resolve_custom_image(req.plate_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+
+        let has_any_custom_image = custom_panorama.is_some()
+            || custom_target.is_some()
+            || custom_lib_face.is_some()
+            || custom_cap_face.is_some()
+            || custom_plate.is_some();
+        let include_image = req.include_image.unwrap_or(true) || has_any_custom_image;
+
+        let panorama_pair = |fallback: bool| -> Option<(&str, usize)> {
+            if let Some((ref b64, len)) = custom_panorama {
+                Some((b64.as_str(), len))
+            } else if fallback {
+                Some((SAMPLE_PANORAMA_JPG_B64, SAMPLE_PANORAMA_JPG_LEN))
+            } else {
+                None
+            }
+        };
+        let target_pair = |fallback: bool| -> Option<(&str, usize)> {
+            if let Some((ref b64, len)) = custom_target {
+                Some((b64.as_str(), len))
+            } else if fallback {
+                Some((SAMPLE_CROP_JPG_B64, SAMPLE_CROP_JPG_LEN))
+            } else {
+                None
+            }
+        };
+
         let mut detail_summary: Option<String> = None;
 
+        // Collect merged overrides from both `custom_alarm_info` and `fields`
+        let mut merged_overrides = serde_json::Map::new();
+        if let Some(Value::Object(m)) = &req.custom_alarm_info {
+            for (k, v) in m {
+                merged_overrides.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(Value::Object(m)) = &req.fields {
+            for (k, v) in m {
+                merged_overrides.insert(k.clone(), v.clone());
+            }
+        }
+
         let payload = if cmd == 0x7001 {
-            let online = req.online.unwrap_or(true);
+            let online = req
+                .online
+                .or_else(|| merged_overrides.get("Online").and_then(Value::as_bool))
+                .or_else(|| {
+                    merged_overrides
+                        .get("Online")
+                        .and_then(Value::as_i64)
+                        .map(|n| n != 0)
+                })
+                .unwrap_or(true);
             self.channel_online.lock().unwrap().insert(channel, online);
             detail_summary = Some(if online {
                 "上线".into()
             } else {
                 "离线".into()
             });
+            let mut ch_info = self.build_channel_info(channel, Some(online));
+            if let Some(dst) = ch_info.as_object_mut() {
+                for (k, v) in &merged_overrides {
+                    if k == "Online" {
+                        dst.insert(k.clone(), json!(if online { 1 } else { 0 }));
+                    } else if let Some(s) = v.as_str() {
+                        if !s.trim().is_empty() {
+                            dst.insert(k.clone(), json!(s.trim()));
+                        }
+                    } else if !v.is_null() {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
             json!({
                 "Command": cmd,
                 "Event": event_name,
                 "enqueue_ts": ts,
-                "ChannelInfo": self.build_channel_info(channel, Some(online)),
+                "ChannelInfo": ch_info,
             })
         } else {
-            let mut alarm_info = match cmd {
-                0x1000..=0x10FF => {
+            let mut alarm_info = match payload_kind {
+                "basic" => {
                     let mut ch_flags =
                         vec![0u8; usize::from(self.cfg.channels).max(channel as usize)];
                     if let Some(slot) = ch_flags.get_mut((channel - 1) as usize) {
@@ -1174,48 +675,101 @@ impl ItcContext {
                         "AlarmInputNumber": channel,
                         "AlarmOutputNumber": [1],
                         "AlarmRelateChannel": ch_flags,
-                        "Channel": [channel],
+                        "Channel": ch_flags,
+                        "DiskNumber": [0],
                         "TimestampMs": ts,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
                     }
                     obj
                 }
-                0x2000..=0x20FF => {
+                "rule" => {
                     let rule_name = req
                         .rule_name
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("警戒区1");
+                    let rule_id = req.rule_id.unwrap_or(1);
+                    let target_id = req.target_id.unwrap_or(seq as u32);
                     detail_summary = Some(format!("{rule_name} · {:.0}%", confidence * 100.0));
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
-                        "RuleID": 1,
+                        "RuleID": rule_id,
                         "RuleType": cmd,
                         "RuleName": rule_name,
-                        "TargetID": seq as u32,
+                        "TargetID": target_id,
                         "ObjectType": object_type,
                         "Confidence": confidence,
-                        "Left": 120,
-                        "Top": 100,
-                        "Right": 420,
-                        "Bottom": 480,
+                        "StayDurationSec": stay_duration,
+                        "Left": req.left.unwrap_or(120),
+                        "Top": req.top.unwrap_or(100),
+                        "Right": req.right.unwrap_or(420),
+                        "Bottom": req.bottom.unwrap_or(480),
                         "TimestampMs": ts,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
-                        m.insert("TargetImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
-                        m.insert("TargetImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                    if let Some(m) = obj.as_object_mut() {
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = target_pair(include_image) {
+                            m.insert("TargetImgLen".into(), json!(len));
+                            m.insert("TargetImgBase64".into(), json!(b64));
+                        }
                     }
                     obj
                 }
-                0x3007 => {
-                    // NET_ALARM_FACE_COMPARE -> NET_AlarmFaceCompareInfo_S
+                "region_trigger" => {
+                    let obj_id = req
+                        .object_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("sim-obj-{seq}"));
+                    let people = req
+                        .people_count
+                        .unwrap_or(if cmd == 0x3003 { 6 } else { 3 });
+                    detail_summary = Some(format!("{people} 人 · {:.0}%", confidence * 100.0));
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "RegionCount": 1,
+                        "ObjectType": object_type,
+                        "Confidence": confidence,
+                        "Left": left,
+                        "Top": top,
+                        "Right": right,
+                        "Bottom": bottom,
+                        "ObjectID": obj_id,
+                        "Regions": [{
+                            "RuleID": req.rule_id.unwrap_or(1),
+                            "PeopleCount": people,
+                            "PointCount": 4,
+                            "PointX": [100.0, 900.0, 900.0, 100.0],
+                            "PointY": [100.0, 100.0, 700.0, 700.0],
+                        }],
+                        "TimestampMs": ts,
+                    });
+                    if let Some(m) = obj.as_object_mut() {
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = target_pair(include_image) {
+                            m.insert("ImgLen".into(), json!(len));
+                            m.insert("ImgDataBase64".into(), json!(b64));
+                        }
+                    }
+                    obj
+                }
+                "face_compare" => {
                     let face_name = req
                         .face_name
                         .as_deref()
@@ -1229,56 +783,170 @@ impl ItcContext {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("重点人员库");
                     let similarity = req.similarity.unwrap_or(92).min(100);
-                    let compare_result = if similarity >= 60 { 1 } else { 0 };
+                    let compare_result =
+                        req.compare_result
+                            .unwrap_or(if similarity >= 60 { 1 } else { 0 });
+                    let event_id = req.event_id.unwrap_or(seq as i32);
+                    let face_id = req.face_id.unwrap_or((1000 + (seq % 9000)) as i32);
                     detail_summary = Some(format!("{face_name} ({lib_name}) {similarity}%"));
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "TimestampMs": ts,
-                        "EventId": seq as i32,
+                        "EventId": event_id,
                         "CompareResult": compare_result,
                         "Similarity": similarity,
-                        "FaceID": (1000 + (seq % 9000)) as i32,
+                        "FaceID": face_id,
                         "FaceName": face_name,
                         "FaceLibName": lib_name,
                         "LibFacePath": format!("/faces/lib/{seq}.jpg"),
                         "CapFacePath": format!("/faces/cap/{seq}.jpg"),
                         "CapImagePath": format!("/faces/full/{seq}.jpg"),
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("LibFaceImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
-                        m.insert("LibFaceImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
-                        m.insert("CapFaceImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
-                        m.insert("CapFaceImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some(m) = obj.as_object_mut() {
+                        let lib_img = custom_lib_face
+                            .as_ref()
+                            .map(|(b, l)| (b.as_str(), *l))
+                            .or_else(|| target_pair(include_image));
+                        let cap_img = custom_cap_face
+                            .as_ref()
+                            .map(|(b, l)| (b.as_str(), *l))
+                            .or_else(|| target_pair(include_image));
+                        if let Some((b64, len)) = lib_img {
+                            m.insert("LibFaceImgLen".into(), json!(len));
+                            m.insert("LibFaceImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = cap_img {
+                            m.insert("CapFaceImgLen".into(), json!(len));
+                            m.insert("CapFaceImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
                     }
                     obj
                 }
-                0x3000..=0x3FFF => {
-                    let obj_id = format!("sim-obj-{seq}");
-                    detail_summary = Some(format!("置信度 {:.0}%", confidence * 100.0));
+                "flow_heat" => {
+                    let people = req.people_count.unwrap_or(5);
+                    detail_summary = Some(format!("客流 {people} 人"));
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
-                        "ObjectType": object_type,
-                        "Confidence": confidence,
-                        "Left": 140,
-                        "Top": 110,
-                        "Right": 440,
-                        "Bottom": 520,
-                        "ObjectID": obj_id,
+                        "TargetCount": 2,
+                        "PeopleCount": people,
+                        "Targets": [
+                            { "ObjectType": 1, "Confidence": confidence, "Left": 160, "Top": 120, "Right": 240, "Bottom": 220, "TrackId": (seq as i32) * 10 + 1 },
+                            { "ObjectType": 1, "Confidence": (confidence - 0.03).clamp(0.0, 1.0), "Left": 420, "Top": 150, "Right": 500, "Bottom": 260, "TrackId": (seq as i32) * 10 + 2 },
+                        ],
                         "TimestampMs": ts,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
-                        m.insert("ImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
-                        m.insert("ImgDataBase64".into(), json!(SAMPLE_CROP_JPG_B64));
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
                     }
                     obj
                 }
-                0x4000..=0x40FF => {
+                "bar_counter" => {
+                    detail_summary = Some("吧台卫生异常".into());
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "RegionCount": 1,
+                        "TargetCount": 1,
+                        "Regions": [{
+                            "RuleID": req.rule_id.unwrap_or(1),
+                            "PointCount": 4,
+                            "PointX": [120.0, 760.0, 760.0, 120.0],
+                            "PointY": [200.0, 200.0, 620.0, 620.0],
+                            "Category": "吧台杂物",
+                        }],
+                        "Targets": [{
+                            "ObjectType": object_type,
+                            "Confidence": confidence,
+                            "Left": 220,
+                            "Top": 260,
+                            "Right": 360,
+                            "Bottom": 420,
+                            "TrackId": seq as i32,
+                        }],
+                        "TimestampMs": ts,
+                    });
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
+                    }
+                    obj
+                }
+                "region_stay" => {
+                    let stay_sec = req.stay_duration_sec.unwrap_or(45);
+                    let people = req.people_count.unwrap_or(2);
+                    detail_summary = Some(format!("停留 {stay_sec}s · {people} 人"));
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "StayDurationSec": stay_sec,
+                        "TargetCount": 1,
+                        "PeopleCount": people,
+                        "Targets": [{
+                            "ObjectType": object_type,
+                            "Confidence": confidence,
+                            "Left": left,
+                            "Top": top,
+                            "Right": right,
+                            "Bottom": bottom,
+                            "TrackId": seq as i32,
+                        }],
+                        "TimestampMs": ts,
+                    });
+                    if let Some(m) = obj.as_object_mut() {
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = target_pair(include_image) {
+                            m.insert("TargetImgLen".into(), json!(len));
+                            m.insert("TargetImgBase64".into(), json!(b64));
+                        }
+                    }
+                    obj
+                }
+                "shelf_placement" => {
+                    detail_summary = Some("缺货 1 / 错放 1".into());
+                    let mut obj = json!({
+                        "AlarmType": cmd,
+                        "Channel": channel,
+                        "OutOfStockCount": 1,
+                        "MisplacedCount": 1,
+                        "OutOfStock": [{
+                            "RuleID": 1,
+                            "PointCount": 4,
+                            "PointX": [80.0, 420.0, 420.0, 80.0],
+                            "PointY": [120.0, 120.0, 420.0, 420.0],
+                            "Category": "矿泉水",
+                        }],
+                        "Misplaced": [{
+                            "RuleID": 2,
+                            "PointCount": 4,
+                            "PointX": [460.0, 820.0, 820.0, 460.0],
+                            "PointY": [120.0, 120.0, 420.0, 420.0],
+                            "Category": "零食区混放",
+                        }],
+                        "TimestampMs": ts,
+                    });
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
+                    }
+                    obj
+                }
+                "plate" => {
                     let plate = req
                         .plate_number
                         .as_deref()
@@ -1290,22 +958,30 @@ impl ItcContext {
                         "AlarmType": cmd,
                         "Channel": channel,
                         "PlateNumber": plate,
-                        "PlateColor": 1,
-                        "VehicleType": 1,
+                        "PlateColor": req.plate_color.unwrap_or(1),
+                        "VehicleType": req.vehicle_type.unwrap_or(1),
                         "Confidence": confidence,
-                        "Speed": 36,
-                        "LaneNo": 1,
+                        "Speed": req.speed.unwrap_or(36),
+                        "LaneNo": req.lane_no.unwrap_or(1),
                         "TimestampMs": ts,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PlateImgLen".into(), json!(SAMPLE_CROP_JPG_LEN));
-                        m.insert("PlateImgBase64".into(), json!(SAMPLE_CROP_JPG_B64));
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some(m) = obj.as_object_mut() {
+                        let plate_img = custom_plate
+                            .as_ref()
+                            .map(|(b, l)| (b.as_str(), *l))
+                            .or_else(|| target_pair(include_image));
+                        if let Some((b64, len)) = plate_img {
+                            m.insert("PlateImgLen".into(), json!(len));
+                            m.insert("PlateImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
                     }
                     obj
                 }
-                0x5000..=0x50FF => {
+                "exception" => {
                     let status = req.status.unwrap_or(1).min(1);
                     detail_summary = Some(if status == 1 {
                         "触发".into()
@@ -1315,21 +991,39 @@ impl ItcContext {
                     json!({
                         "AlarmType": cmd,
                         "Channel": channel,
-                        "DiskNo": 1,
+                        "DiskNo": req.disk_no.unwrap_or(1),
                         "Status": status,
                         "TimestampMs": ts,
                     })
                 }
-                0x6000..=0x60FF => {
+                "statistics" => {
                     let enter = req.enter_count.unwrap_or(12);
                     let leave = req.leave_count.unwrap_or(8);
                     let current = req.current_people.unwrap_or(enter.saturating_sub(leave));
                     detail_summary = Some(format!("进 {enter} / 出 {leave} · 当前 {current} 人"));
+                    let mut target_item = json!({
+                        "TrackID": seq as u32,
+                        "RuleID": req.rule_id.unwrap_or(1),
+                        "SnapshotType": 1,
+                        "Left": left,
+                        "Top": top,
+                        "Right": right,
+                        "Bottom": bottom,
+                        "TimestampMs": ts,
+                        "Direction": 1,
+                        "Confidence": confidence,
+                    });
+                    if let Some((b64, len)) = target_pair(include_image)
+                        && let Some(tm) = target_item.as_object_mut()
+                    {
+                        tm.insert("ImgLen".into(), json!(len));
+                        tm.insert("ImgDataBase64".into(), json!(b64));
+                    }
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
                         "StatisticsType": if cmd == 0x6002 { 2 } else { 1 },
-                        "RuleID": 1,
+                        "RuleID": req.rule_id.unwrap_or(1),
                         "TimestampMs": ts,
                         "ReportSeq": seq as u32,
                         "EnterCount": enter,
@@ -1338,20 +1032,17 @@ impl ItcContext {
                         "CurrentPeopleCount": current,
                         "AverageStayTimeSec": 35,
                         "TargetCount": 1,
-                        "Targets": [{
-                            "TrackID": seq as u32,
-                            "SnapshotType": 1,
-                            "Direction": 1,
-                            "Confidence": confidence,
-                        }],
+                        "Targets": [target_item],
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
                     }
                     obj
                 }
-                0x6100..=0x61FF => {
+                "capture_people" | "capture_face" | "capture_vehicle" => {
                     let capture_type = (cmd - 0x6100).max(1);
                     let plate = req
                         .plate_number
@@ -1370,6 +1061,7 @@ impl ItcContext {
                                 "Mask": 0,
                                 "EmotionLabel": 1,
                                 "FaceExpression": 1,
+                                "TargetRegion": { "PointCount": 4, "PointX": [20.0, 50.0, 50.0, 20.0], "PointY": [15.0, 15.0, 60.0, 60.0] },
                             })
                         }
                         0x6103 | 0x6104 => {
@@ -1379,6 +1071,7 @@ impl ItcContext {
                                 "VehicleColor": 1,
                                 "VehicleBrand": "ITC-Sim",
                                 "LicensePlateNumber": plate,
+                                "TargetRegion": { "PointCount": 4, "PointX": [15.0, 75.0, 75.0, 15.0], "PointY": [30.0, 30.0, 85.0, 85.0] },
                             })
                         }
                         _ => {
@@ -1389,21 +1082,25 @@ impl ItcContext {
                                 "Bag": 1,
                                 "TopColorLabel": 2,
                                 "BottomColorLabel": 1,
+                                "TargetRegion": { "PointCount": 4, "PointX": [25.0, 55.0, 55.0, 25.0], "PointY": [15.0, 15.0, 85.0, 85.0] },
                             })
                         }
                     };
-                    let crops = if include_image {
+                    let crops = if let Some((b64, _)) = target_pair(include_image) {
                         json!([{
                             "CropX": 140,
                             "CropY": 90,
                             "CropWidth": 96,
                             "CropHeight": 96,
                             "TargetType": capture_type,
-                            "ImgBase64": SAMPLE_CROP_JPG_B64,
+                            "Confidence": confidence,
+                            "TrackID": seq as i32,
+                            "ImgBase64": b64,
                         }])
                     } else {
                         json!([])
                     };
+                    let crop_count = crops.as_array().map_or(0, Vec::len);
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
@@ -1411,35 +1108,171 @@ impl ItcContext {
                         "TimestampMs": ts,
                         "PanoramaWidth": 1920,
                         "PanoramaHeight": 1080,
-                        "CropCount": if include_image { 1 } else { 0 },
+                        "CropCount": crop_count,
                         "Crops": crops,
                         "ExtraInfo": extra,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some((b64, len)) = panorama_pair(include_image)
+                        && let Some(m) = obj.as_object_mut()
+                    {
+                        m.insert("PanoramaImgLen".into(), json!(len));
+                        m.insert("PanoramaImgBase64".into(), json!(b64));
                     }
                     obj
                 }
+                "classroom_counters" => {
+                    let present = req.people_count.unwrap_or(42) as i32;
+                    detail_summary = Some(format!("到课 {present} 人 · 专注度 86%"));
+                    let mut map = build_classroom_head(1, 312, 0x9B, channel, seq, ts, 2);
+                    map.insert("PresentNum".into(), json!(present));
+                    map.insert("NamedNum".into(), json!((present - 2).max(0)));
+                    map.insert("ExpectedNum".into(), json!(45));
+                    map.insert("AbsentNum".into(), json!((45 - present).max(0)));
+                    map.insert("AttendFlags".into(), json!(0x9Bu32));
+                    map.insert("ClassStartWallMs".into(), json!(ts.saturating_sub(60_000)));
+                    map.insert("PersonMax".into(), json!(present + 1));
+                    map.insert("PersonNum".into(), json!(present));
+                    map.insert("StudentNum".into(), json!((present - 1).max(0)));
+                    map.insert("TeacherNum".into(), json!(1));
+                    map.insert("StuEvidence".into(), json!((present - 4).max(0)));
+                    map.insert("ActionBegin".into(), json!([5, 10, 2, 4, 1, 3]));
+                    map.insert("ExprBegin".into(), json!([0, 0, 0, 12, 28, 1, 1]));
+                    map.insert("TeachBegin".into(), json!([1, 1, 1, 2, 1]));
+                    map.insert(
+                        "TeachActiveMs".into(),
+                        json!([60000, 10000, 15000, 20000, 12000]),
+                    );
+                    map.insert("StudyBegin".into(), json!([30, 5, 1, 4, 2]));
+                    map.insert(
+                        "StudyActiveMs".into(),
+                        json!([180000, 30000, 5000, 20000, 10000]),
+                    );
+                    map.insert(
+                        "AlertBegin".into(),
+                        json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                    );
+                    map.insert("LeftMid".into(), json!(0));
+                    map.insert("StuAttentionPct".into(), json!(86));
+                    map.insert("DisciplinePct".into(), json!(4));
+                    map.insert("GatherNum".into(), json!(0));
+                    map.insert("DeskLeanNum".into(), json!(2));
+                    map.insert("PatrolAgeSec".into(), json!(30));
+                    map.insert("AlertActiveMask".into(), json!(0u32));
+                    Value::Object(map)
+                }
+                "classroom_segments" => {
+                    detail_summary = Some("行为段上报 · 1 条".into());
+                    let mut map = build_classroom_head(2, 1352, 0, channel, seq, ts, 2);
+                    map.insert("Count".into(), json!(1));
+                    map.insert(
+                        "Items".into(),
+                        json!([{
+                            "Kind": 1,
+                            "Phase": 1,
+                            "Behavior": 107,
+                            "PersonID": 0,
+                            "SeatID": -1,
+                            "ExprClass": -1,
+                            "BeginWallMs": ts.saturating_sub(5000),
+                            "EndWallMs": ts,
+                            "DurationMs": 5000,
+                            "EventSeq": seq,
+                        }]),
+                    );
+                    Value::Object(map)
+                }
+                "classroom_alerts" => {
+                    detail_summary = Some("课堂 AI 预警 · 1 条".into());
+                    let mut map = build_classroom_head(3, 328, 0, channel, seq, ts, 2);
+                    map.insert("Count".into(), json!(1));
+                    map.insert(
+                        "Items".into(),
+                        json!([{
+                            "Type": 1,
+                            "Phase": 1,
+                            "Value": 3,
+                            "WallMs": ts,
+                            "BeginWallMs": ts.saturating_sub(3000),
+                            "DurationMs": 0,
+                            "EventSeq": 0,
+                        }]),
+                    );
+                    Value::Object(map)
+                }
                 _ => {
+                    // Default: NET_AlarmAiObjectInfo_S
+                    let obj_id = req
+                        .object_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("sim-obj-{seq}"));
+                    detail_summary = Some(format!("置信度 {:.0}%", confidence * 100.0));
                     let mut obj = json!({
                         "AlarmType": cmd,
                         "Channel": channel,
+                        "ObjectType": object_type,
+                        "Confidence": confidence,
+                        "Left": left,
+                        "Top": top,
+                        "Right": right,
+                        "Bottom": bottom,
+                        "ObjectID": obj_id,
+                        "StayDurationSec": stay_duration,
                         "TimestampMs": ts,
                     });
-                    if include_image && let Some(m) = obj.as_object_mut() {
-                        m.insert("PanoramaImgLen".into(), json!(SAMPLE_PANORAMA_JPG_LEN));
-                        m.insert("PanoramaImgBase64".into(), json!(SAMPLE_PANORAMA_JPG_B64));
+                    if let Some(m) = obj.as_object_mut() {
+                        if let Some((b64, len)) = panorama_pair(include_image) {
+                            m.insert("PanoramaImgLen".into(), json!(len));
+                            m.insert("PanoramaImgBase64".into(), json!(b64));
+                        }
+                        if let Some((b64, len)) = target_pair(include_image) {
+                            m.insert("ImgLen".into(), json!(len));
+                            m.insert("ImgDataBase64".into(), json!(b64));
+                        }
                     }
                     obj
                 }
             };
 
-            if let Some(Value::Object(extra_map)) = &req.custom_alarm_info
-                && let Some(alarm_map) = alarm_info.as_object_mut()
-            {
-                for (k, v) in extra_map {
-                    alarm_map.insert(k.clone(), v.clone());
+            if !merged_overrides.is_empty() {
+                apply_alarm_overrides(&mut alarm_info, &merged_overrides, ts)?;
+                // For capture events, if user edited Crops without ImgBase64, inject target crop image
+                if matches!(
+                    payload_kind,
+                    "capture_people" | "capture_face" | "capture_vehicle"
+                ) && let Some((b64, _)) = target_pair(include_image)
+                    && let Some(crops) = alarm_info.get_mut("Crops").and_then(Value::as_array_mut)
+                {
+                    for crop in crops {
+                        if let Some(cm) = crop.as_object_mut()
+                            && !cm
+                                .get("ImgBase64")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            cm.insert("ImgBase64".into(), json!(b64));
+                        }
+                    }
+                }
+                // For statistics events, if user edited Targets without ImgDataBase64, inject target image
+                if payload_kind == "statistics"
+                    && let Some((b64, len)) = target_pair(include_image)
+                    && let Some(targets) =
+                        alarm_info.get_mut("Targets").and_then(Value::as_array_mut)
+                {
+                    for target in targets {
+                        if let Some(tm) = target.as_object_mut()
+                            && !tm
+                                .get("ImgDataBase64")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            tm.insert("ImgLen".into(), json!(len));
+                            tm.insert("ImgDataBase64".into(), json!(b64));
+                        }
+                    }
                 }
             }
 
@@ -1447,10 +1280,22 @@ impl ItcContext {
                 "Command": cmd,
                 "Event": event_name,
                 "enqueue_ts": ts,
-                "Alarmer": self.alarmer_json(),
+                "Alarmer": self.alarmer_json(req.custom_alarmer.as_ref()),
                 "AlarmInfo": alarm_info,
             })
         };
+
+        let has_image = payload
+            .get("AlarmInfo")
+            .and_then(Value::as_object)
+            .is_some_and(|m| {
+                m.contains_key("PanoramaImgBase64")
+                    || m.contains_key("TargetImgBase64")
+                    || m.contains_key("ImgDataBase64")
+                    || m.contains_key("LibFaceImgBase64")
+                    || m.contains_key("CapFaceImgBase64")
+                    || m.contains_key("PlateImgBase64")
+            });
 
         let wire_json = serde_json::to_string(&payload).map_err(runtime)?;
         let delivered = self.event_tx.send(wire_json).unwrap_or(0);
@@ -1464,7 +1309,7 @@ impl ItcContext {
             channel,
             delivered_listeners: delivered,
             timestamp_ms: ts,
-            has_image: include_image && cmd != 0x7001 && !(0x5000..=0x50FF).contains(&cmd),
+            has_image,
             source: source.to_owned(),
             detail: detail_summary,
             payload_preview: Some(preview),
@@ -1578,9 +1423,7 @@ impl ItcContext {
                             enter_count: Some(10 + idx as u32),
                             leave_count: Some(6 + (idx as u32 / 2)),
                             current_people: Some(4 + (idx as u32 % 8)),
-                            count: None,
-                            interval_ms: None,
-                            custom_alarm_info: None,
+                            ..Default::default()
                         };
                         let _ = ctx.emit_event(&req, "auto");
                         idx = idx.wrapping_add(1);
@@ -1649,7 +1492,7 @@ fn compact_preview(payload: &Value) -> Value {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TriggerEventInput {
     event_type: String,
@@ -1658,9 +1501,33 @@ struct TriggerEventInput {
     #[serde(default)]
     include_image: Option<bool>,
     #[serde(default)]
+    rule_id: Option<u32>,
+    #[serde(default)]
     rule_name: Option<String>,
     #[serde(default)]
+    target_id: Option<u32>,
+    #[serde(default)]
+    object_id: Option<String>,
+    #[serde(default)]
+    stay_duration_sec: Option<u32>,
+    #[serde(default)]
+    left: Option<i32>,
+    #[serde(default)]
+    top: Option<i32>,
+    #[serde(default)]
+    right: Option<i32>,
+    #[serde(default)]
+    bottom: Option<i32>,
+    #[serde(default)]
     plate_number: Option<String>,
+    #[serde(default)]
+    plate_color: Option<u32>,
+    #[serde(default)]
+    vehicle_type: Option<u32>,
+    #[serde(default)]
+    speed: Option<u32>,
+    #[serde(default)]
+    lane_no: Option<u32>,
     #[serde(default)]
     face_name: Option<String>,
     #[serde(default)]
@@ -1668,11 +1535,19 @@ struct TriggerEventInput {
     #[serde(default)]
     similarity: Option<u32>,
     #[serde(default)]
+    compare_result: Option<i32>,
+    #[serde(default)]
+    face_id: Option<i32>,
+    #[serde(default)]
+    event_id: Option<i32>,
+    #[serde(default)]
     object_type: Option<u32>,
     #[serde(default)]
     online: Option<bool>,
     #[serde(default)]
     status: Option<u32>,
+    #[serde(default)]
+    disk_no: Option<u32>,
     #[serde(default)]
     confidence: Option<f64>,
     #[serde(default)]
@@ -1682,11 +1557,27 @@ struct TriggerEventInput {
     #[serde(default)]
     current_people: Option<u32>,
     #[serde(default)]
+    people_count: Option<u32>,
+    #[serde(default)]
     count: Option<u32>,
     #[serde(default)]
     interval_ms: Option<u64>,
     #[serde(default)]
+    panorama_image_base64: Option<String>,
+    #[serde(default)]
+    target_image_base64: Option<String>,
+    #[serde(default)]
+    lib_face_image_base64: Option<String>,
+    #[serde(default)]
+    cap_face_image_base64: Option<String>,
+    #[serde(default)]
+    plate_image_base64: Option<String>,
+    #[serde(default)]
+    fields: Option<Value>,
+    #[serde(default)]
     custom_alarm_info: Option<Value>,
+    #[serde(default)]
+    custom_alarmer: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1742,33 +1633,59 @@ impl ProtocolDriver for ItcNetTvDriver {
                 ActionDescriptor {
                     id: "trigger_event".into(),
                     description:
-                        "向所有已订阅 AlarmListen 的 ItcNetTVSDK 客户端推送一条或多条模拟告警/状态事件（支持 70+ 预设类型或 0x1001–0x70FF 命令码，可附带 JPEG 抓拍图与自定义字段）。"
+                        "向所有已订阅 AlarmListen 的 ItcNetTVSDK 客户端推送一条或多条模拟告警/状态事件（对齐最新 1216 SDK 全部 95 种事件或 0x1001–0x70FF 命令码，支持自定义事件每个字段及上传本地图片/Base64）。"
                             .into(),
-                    input_schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["event_type"],
-                        "properties": {
-                            "event_type": { "type": "string", "default": "motion_detect" },
-                            "channel": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
-                            "include_image": { "type": "boolean", "default": true },
-                            "rule_name": { "type": "string", "maxLength": 64 },
-                            "plate_number": { "type": "string", "maxLength": 32 },
-                            "face_name": { "type": "string", "maxLength": 64 },
-                            "face_lib_name": { "type": "string", "maxLength": 64 },
-                            "similarity": { "type": "integer", "minimum": 0, "maximum": 100 },
-                            "object_type": { "type": "integer", "minimum": 0, "maximum": 10 },
-                            "online": { "type": "boolean" },
-                            "status": { "type": "integer", "minimum": 0, "maximum": 1 },
-                            "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                            "enter_count": { "type": "integer", "minimum": 0 },
-                            "leave_count": { "type": "integer", "minimum": 0 },
-                            "current_people": { "type": "integer", "minimum": 0 },
-                            "count": { "type": "integer", "minimum": 1, "maximum": 50, "default": 1 },
-                            "interval_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 },
-                            "custom_alarm_info": { "type": "object" }
-                        }
-                    }),
+                    input_schema: {
+                        let mut props = serde_json::Map::new();
+                        props.insert("event_type".into(), json!({ "type": "string", "default": "motion_detect" }));
+                        props.insert("channel".into(), json!({ "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 }));
+                        props.insert("include_image".into(), json!({ "type": "boolean", "default": true }));
+                        props.insert("rule_id".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("rule_name".into(), json!({ "type": "string", "maxLength": 64 }));
+                        props.insert("target_id".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("object_id".into(), json!({ "type": "string", "maxLength": 64 }));
+                        props.insert("stay_duration_sec".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("left".into(), json!({ "type": "integer" }));
+                        props.insert("top".into(), json!({ "type": "integer" }));
+                        props.insert("right".into(), json!({ "type": "integer" }));
+                        props.insert("bottom".into(), json!({ "type": "integer" }));
+                        props.insert("plate_number".into(), json!({ "type": "string", "maxLength": 32 }));
+                        props.insert("plate_color".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("vehicle_type".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("speed".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("lane_no".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("face_name".into(), json!({ "type": "string", "maxLength": 64 }));
+                        props.insert("face_lib_name".into(), json!({ "type": "string", "maxLength": 64 }));
+                        props.insert("similarity".into(), json!({ "type": "integer", "minimum": 0, "maximum": 100 }));
+                        props.insert("compare_result".into(), json!({ "type": "integer", "minimum": 0, "maximum": 1 }));
+                        props.insert("face_id".into(), json!({ "type": "integer" }));
+                        props.insert("event_id".into(), json!({ "type": "integer" }));
+                        props.insert("object_type".into(), json!({ "type": "integer", "minimum": 0, "maximum": 20 }));
+                        props.insert("online".into(), json!({ "type": "boolean" }));
+                        props.insert("status".into(), json!({ "type": "integer", "minimum": 0, "maximum": 1 }));
+                        props.insert("disk_no".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("confidence".into(), json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 }));
+                        props.insert("enter_count".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("leave_count".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("current_people".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("people_count".into(), json!({ "type": "integer", "minimum": 0 }));
+                        props.insert("count".into(), json!({ "type": "integer", "minimum": 1, "maximum": 50, "default": 1 }));
+                        props.insert("interval_ms".into(), json!({ "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 }));
+                        props.insert("panorama_image_base64".into(), json!({ "type": "string" }));
+                        props.insert("target_image_base64".into(), json!({ "type": "string" }));
+                        props.insert("lib_face_image_base64".into(), json!({ "type": "string" }));
+                        props.insert("cap_face_image_base64".into(), json!({ "type": "string" }));
+                        props.insert("plate_image_base64".into(), json!({ "type": "string" }));
+                        props.insert("fields".into(), json!({ "type": "object" }));
+                        props.insert("custom_alarm_info".into(), json!({ "type": "object" }));
+                        props.insert("custom_alarmer".into(), json!({ "type": "object" }));
+                        json!({
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["event_type"],
+                            "properties": Value::Object(props),
+                        })
+                    },
                 },
                 ActionDescriptor {
                     id: "start_auto_events".into(),
@@ -1777,7 +1694,7 @@ impl ProtocolDriver for ItcNetTvDriver {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "scenario": { "type": "string", "enum": ["security", "campus", "traffic", "ai_all", "capture", "custom"], "default": "security" },
+                            "scenario": { "type": "string", "enum": ["security", "campus", "traffic", "retail", "warehouse", "classroom", "ai_all", "capture", "custom"], "default": "security" },
                             "events": { "type": "array", "items": { "type": "string" } },
                             "interval_ms": { "type": "integer", "minimum": 500, "maximum": 300000, "default": 3000 },
                             "channel": { "type": "integer", "minimum": 0, "maximum": MAX_CHANNELS, "default": 0 },
@@ -2020,21 +1937,8 @@ impl DeviceInstance for ItcInstance {
                         event_type: "channel_status".into(),
                         channel: input.channel,
                         include_image: Some(false),
-                        rule_name: None,
-                        plate_number: None,
-                        face_name: None,
-                        face_lib_name: None,
-                        similarity: None,
-                        object_type: None,
                         online: Some(input.online),
-                        status: None,
-                        confidence: None,
-                        enter_count: None,
-                        leave_count: None,
-                        current_people: None,
-                        count: None,
-                        interval_ms: None,
-                        custom_alarm_info: None,
+                        ..Default::default()
                     },
                     "manual",
                 )?;
@@ -2302,6 +2206,10 @@ async fn handle_connection(
     mut shutdown: broadcast::Receiver<()>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
+    let local_ip = stream
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
     loop {
         let req = {
@@ -2386,8 +2294,9 @@ async fn handle_connection(
             continue;
         }
 
+        let host = ctx.resolve_host(&req, local_ip);
         let (status_code, status_text, extra_headers, payload) =
-            dispatch_rpc(&ctx, peer_addr, &req);
+            dispatch_rpc(&ctx, peer_addr, &host, &req);
         write_json(
             &mut stream,
             status_code,
@@ -2729,7 +2638,7 @@ fn build_record_find_results(
     (find_echo, results)
 }
 
-fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
+fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> Value {
     let body = req.json_body();
     let ch = req
         .param_i32(body.as_ref(), &["Channel", "channel", "ChnId"])
@@ -2769,7 +2678,7 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
             } else {
                 req_sid
             };
-            let url = ctx.channel_replay_url(ch as u16, Some(&sid));
+            let url = ctx.channel_replay_url_for(host, ch as u16, Some(&sid));
             sessions.insert(
                 sid.clone(),
                 ReplaySession {
@@ -2798,7 +2707,7 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
             let url = removed
                 .as_ref()
                 .map(|s| s.url.clone())
-                .unwrap_or_else(|| ctx.channel_replay_url(ch as u16, None));
+                .unwrap_or_else(|| ctx.channel_replay_url_for(host, ch as u16, None));
             (req_sid, url, 1.0, 0, start_time, end_time)
         }
         _ => {
@@ -2819,7 +2728,8 @@ fn handle_replay_control(ctx: &ItcContext, req: &ParsedRequest) -> Value {
                     sess.end_time.clone(),
                 )
             } else {
-                let url = ctx.channel_replay_url(
+                let url = ctx.channel_replay_url_for(
+                    host,
                     ch as u16,
                     (!req_sid.is_empty()).then_some(req_sid.as_str()),
                 );
@@ -2864,6 +2774,18 @@ async fn handle_record_frame_stream_start(
         .param_i32(body.as_ref(), &["channel", "Channel", "uChannel"])
         .unwrap_or(1)
         .clamp(1, i32::from(ctx.cfg.channels.max(1)));
+    let start_sec = req
+        .param_str(body.as_ref(), &["startTime", "StartTime"])
+        .as_deref()
+        .and_then(parse_hms_to_sec);
+    let end_sec = req
+        .param_str(body.as_ref(), &["endTime", "EndTime"])
+        .as_deref()
+        .and_then(parse_hms_to_sec);
+    let duration_secs: usize = match (start_sec, end_sec) {
+        (Some(s), Some(e)) if e > s => ((e - s) as usize).clamp(5, 3600),
+        _ => 60,
+    };
     let listener = match bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
         Ok(l) => l,
         Err(err) => {
@@ -2896,7 +2818,9 @@ async fn handle_record_frame_stream_start(
         let _ = sock.set_nodelay(true);
         let ssrc: u32 = rand::random();
         let fps = profile.fps.max(1);
-        let max_frames = (fps as usize * 5).clamp(20, 150);
+        let max_frames = (fps as usize)
+            .saturating_mul(duration_secs)
+            .clamp(25, 108_000);
         let mut ticker = interval(profile.frame_period());
         let mut ts: u32 = 0;
 
@@ -2992,21 +2916,22 @@ fn build_record_frame_header(
     payload_len: u32,
     flags: u32,
 ) -> [u8; 20] {
-    // Matches C struct NET_RecordFrameRtpHeader_S (little-endian on x86_64 MSVC/Linux)
+    // Matches C struct NET_RecordFrameRtpHeader_S (network byte order / big-endian, 20 bytes)
     let mut hdr = [0u8; 20];
     hdr[0] = 2; // byVersion
     hdr[1] = payload_type;
-    hdr[2..4].copy_from_slice(&seq.to_le_bytes());
-    hdr[4..8].copy_from_slice(&timestamp.to_le_bytes());
-    hdr[8..12].copy_from_slice(&ssrc.to_le_bytes());
-    hdr[12..16].copy_from_slice(&payload_len.to_le_bytes());
-    hdr[16..20].copy_from_slice(&flags.to_le_bytes());
+    hdr[2..4].copy_from_slice(&seq.to_be_bytes());
+    hdr[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    hdr[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    hdr[12..16].copy_from_slice(&payload_len.to_be_bytes());
+    hdr[16..20].copy_from_slice(&flags.to_be_bytes());
     hdr
 }
 
 fn dispatch_rpc(
     ctx: &ItcContext,
     peer_addr: SocketAddr,
+    host: &str,
     req: &ParsedRequest,
 ) -> (u16, &'static str, Vec<(String, String)>, Value) {
     if req.path == "/TVAPI/V1.0/Basic/Login" {
@@ -3116,26 +3041,33 @@ fn dispatch_rpc(
                     "AlarmOutPortNum": 1,
                     "HardDiskCount": 1,
                     "HardDiskStatus": 1,
-                    "IPv4Address": ctx.display_host(),
+                    "IPv4Address": host,
                     "MacAddress": ctx.mac_address,
                 }),
                 122 => {
+                    let body = req.json_body();
                     let ch = u16::try_from(ch_clamped).unwrap_or(1);
-                    let url = ctx.channel_stream_url(ch);
+                    let stream_index = req
+                        .param_i32(body.as_ref(), &["StreamIndex", "streamIndex"])
+                        .unwrap_or(0);
+                    let url = ctx.channel_stream_url_for(host, ch);
                     json!({
                         "Channel": ch,
+                        "StreamIndex": stream_index,
+                        "RtspUrl": url,
                         "PreviewMainUrl": url,
                         "PreviewSubUrl": url,
                     })
                 }
                 123 => {
+                    let body = req.json_body();
                     let ch = u16::try_from(ch_clamped).unwrap_or(1);
-                    let url = ctx.channel_replay_url(ch, None);
+                    let url = ctx.channel_replay_url_for(host, ch, None);
                     let start_time = req
-                        .param_str(None, &["StartTime", "startTime"])
+                        .param_str(body.as_ref(), &["StartTime", "startTime"])
                         .unwrap_or_default();
                     let end_time = req
-                        .param_str(None, &["EndTime", "endTime"])
+                        .param_str(body.as_ref(), &["EndTime", "endTime"])
                         .unwrap_or_default();
                     json!({
                         "Channel": ch,
@@ -3149,10 +3081,10 @@ fn dispatch_rpc(
                 300 | 301 => {
                     let channels: Vec<Value> =
                         if channel >= 1 && channel <= i32::from(ctx.cfg.channels) {
-                            vec![ctx.build_channel_info(channel as u32, None)]
+                            vec![ctx.build_channel_info_for(host, channel as u32, None)]
                         } else {
                             (1..=u32::from(ctx.cfg.channels))
-                                .map(|ch| ctx.build_channel_info(ch, None))
+                                .map(|ch| ctx.build_channel_info_for(host, ch, None))
                                 .collect()
                         };
                     json!({
@@ -3281,7 +3213,7 @@ fn dispatch_rpc(
                 .unwrap_or(0);
             let body = req.json_body();
             let data = match command {
-                125 => handle_replay_control(ctx, req),
+                125 => handle_replay_control(ctx, host, req),
                 473 | 522 => {
                     let ch = req
                         .param_i32(body.as_ref(), &["Channel", "ChnId", "channel"])
@@ -3318,7 +3250,7 @@ fn dispatch_rpc(
             let end_time = req
                 .param_str(body.as_ref(), &["EndTime", "endTime"])
                 .unwrap_or_default();
-            let url = ctx.channel_replay_url(ch, None);
+            let url = ctx.channel_replay_url_for(host, ch, None);
             (
                 200,
                 "OK",
@@ -3346,7 +3278,7 @@ fn dispatch_rpc(
             )
         }
         "/TVAPI/V1.0/Replay/Control" => {
-            let data = handle_replay_control(ctx, req);
+            let data = handle_replay_control(ctx, host, req);
             (
                 200,
                 "OK",
@@ -3750,9 +3682,159 @@ mod tests {
         )
         .await;
         assert_eq!(ctrl_res["Code"], 0);
-        let replay_url = ctrl_res["Data"]["Url"].as_str().unwrap();
+        let replay_url = ctrl_res["Data"]["Url"].as_str().unwrap().to_owned();
         assert!(replay_url.contains("/replay/ch2"));
         assert!(!ctrl_res["Data"]["SessionId"].as_str().unwrap().is_empty());
+
+        // Verify RTSP playback works end-to-end on the EXACT replay_url (with ?session=...)
+        {
+            let rtsp_port = snap.details["rtsp_port"].as_u64().unwrap() as u16;
+            let mut rtsp =
+                BufReader::new(TcpStream::connect(("127.0.0.1", rtsp_port)).await.unwrap());
+            let describe = format!(
+                "DESCRIBE {replay_url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
+            );
+            rtsp.get_mut().write_all(describe.as_bytes()).await.unwrap();
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                rtsp.read_line(&mut line).await.unwrap();
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(head.starts_with("RTSP/1.0 200 OK"), "{head}");
+            let content_base = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Base: "))
+                .unwrap()
+                .trim()
+                .to_owned();
+            assert!(
+                !content_base.contains('?'),
+                "Content-Base must strip query: {content_base}"
+            );
+            let cl: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut sdp = vec![0u8; cl];
+            rtsp.read_exact(&mut sdp).await.unwrap();
+            assert!(String::from_utf8_lossy(&sdp).contains("a=control:trackID=0"));
+
+            let setup_url = format!("{content_base}trackID=0");
+            let setup = format!(
+                "SETUP {setup_url} RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+            );
+            rtsp.get_mut().write_all(setup.as_bytes()).await.unwrap();
+            let mut setup_head = String::new();
+            loop {
+                let mut line = String::new();
+                rtsp.read_line(&mut line).await.unwrap();
+                setup_head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(setup_head.starts_with("RTSP/1.0 200 OK"), "{setup_head}");
+            let rtsp_sess = setup_head
+                .lines()
+                .find_map(|l| l.strip_prefix("Session: "))
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .to_owned();
+
+            let play = format!(
+                "PLAY {replay_url} RTSP/1.0\r\nCSeq: 3\r\nSession: {rtsp_sess}\r\nScale: 2.0\r\n\r\n"
+            );
+            rtsp.get_mut().write_all(play.as_bytes()).await.unwrap();
+            let mut play_head = String::new();
+            loop {
+                let mut line = String::new();
+                rtsp.read_line(&mut line).await.unwrap();
+                play_head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(play_head.starts_with("RTSP/1.0 200 OK"), "{play_head}");
+            let mut prefix = [0u8; 4];
+            timeout(Duration::from_secs(2), rtsp.read_exact(&mut prefix))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prefix[0], b'$');
+
+            let pause =
+                format!("PAUSE {replay_url} RTSP/1.0\r\nCSeq: 4\r\nSession: {rtsp_sess}\r\n\r\n");
+            rtsp.get_mut().write_all(pause.as_bytes()).await.unwrap();
+            let teardown = format!(
+                "TEARDOWN {replay_url} RTSP/1.0\r\nCSeq: 5\r\nSession: {rtsp_sess}\r\n\r\n"
+            );
+            rtsp.get_mut().write_all(teardown.as_bytes()).await.unwrap();
+        }
+
+        // Verify RecordFrameStream sends network byte order (big-endian) 20-byte headers
+        {
+            let rfs = http_json_call(
+                port,
+                "POST",
+                &format!("/TVAPI/V1.0/RecordFrameStream/Start?session_id={session_id}"),
+                Some(&json!({"channel": 2, "startTime": "2026-12-17 00:00:00", "endTime": "2026-12-17 00:01:00"})),
+            )
+            .await;
+            assert_eq!(rfs["Code"], 0);
+            let tcp_port = rfs["Data"]["tcpPort"].as_u64().unwrap() as u16;
+            let stream_id = rfs["Data"]["streamId"].as_str().unwrap().to_owned();
+            let mut fstream = TcpStream::connect(("127.0.0.1", tcp_port)).await.unwrap();
+            let mut hdr = [0u8; 20];
+            timeout(Duration::from_secs(2), fstream.read_exact(&mut hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hdr[0], 2);
+            assert_eq!(hdr[1], 96);
+            let payload_len = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+            assert!(
+                payload_len > 0 && payload_len < 1_000_000,
+                "unexpected big-endian len: {payload_len}"
+            );
+            let mut frame_data = vec![0u8; payload_len as usize];
+            fstream.read_exact(&mut frame_data).await.unwrap();
+            assert_eq!(&frame_data[..4], &[0, 0, 0, 1]);
+            let _ = http_json_call(
+                port,
+                "POST",
+                &format!("/TVAPI/V1.0/RecordFrameStream/Stop?session_id={session_id}"),
+                Some(&json!({"streamId": stream_id})),
+            )
+            .await;
+        }
+
+        // Verify GetDevConfig(122) returns RtspUrl
+        let rtsp_cfg = http_json_call(
+            port,
+            "GET",
+            &format!(
+                "/TVAPI/V1.0/Device/GetDevConfig?channel=2&command=122&session_id={session_id}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(rtsp_cfg["Code"], 0);
+        assert!(
+            rtsp_cfg["Data"]["RtspUrl"]
+                .as_str()
+                .unwrap()
+                .contains("/live/ch2")
+        );
 
         // Verify download endpoint returns real video bytes
         let mut dl_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

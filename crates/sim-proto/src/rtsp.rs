@@ -29,7 +29,7 @@ const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 8192;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(65);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER";
+const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, PAUSE";
 
 pub(crate) struct RtspDriver {
     pub(crate) media: Arc<MediaLibrary>,
@@ -98,6 +98,8 @@ struct RtspLiveStream {
     fps: u32,
     bitrate_kbps: u32,
     started_at_ms: u64,
+    speed_bits: AtomicU64,
+    paused: AtomicBool,
     frames_sent: AtomicU64,
     bytes_sent: AtomicU64,
     cancelled: AtomicBool,
@@ -181,6 +183,8 @@ impl RtspPeers {
             fps: profile.fps,
             bitrate_kbps: profile.effective_bitrate_kbps(),
             started_at_ms: now_unix_ms(),
+            speed_bits: AtomicU64::new(1.0f64.to_bits()),
+            paused: AtomicBool::new(false),
             frames_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -235,8 +239,8 @@ impl RtspPeers {
                 media_file: s.media_file.clone(),
                 fps: s.fps,
                 bitrate_kbps: s.bitrate_kbps,
-                speed: 1.0,
-                paused: false,
+                speed: f64::from_bits(s.speed_bits.load(Ordering::Relaxed)),
+                paused: s.paused.load(Ordering::Relaxed),
                 frames_sent: s.frames_sent.load(Ordering::Relaxed),
                 bytes_sent: s.bytes_sent.load(Ordering::Relaxed),
                 started_at_ms: s.started_at_ms,
@@ -445,7 +449,18 @@ async fn serve(
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted.map_err(runtime)?;
                 if clients.len() < MAX_CLIENTS {
-                    let host = platform.read().unwrap().display_host().to_owned();
+                    let host = {
+                        let plat = platform.read().unwrap();
+                        if let Some(configured) = plat.configured_host() {
+                            configured.to_owned()
+                        } else if let Ok(local) = stream.local_addr()
+                            && !local.ip().is_unspecified()
+                        {
+                            local.ip().to_string()
+                        } else {
+                            "127.0.0.1".into()
+                        }
+                    };
                     let base = format!("rtsp://{host}:{bound_port}/live");
                     let prof = profile.clone();
                     let peer_id = peers.register(peer_addr);
@@ -574,10 +589,15 @@ fn path(target: &str) -> &str {
 }
 
 fn match_stream_path(target: &str, channels: u16) -> (bool, bool) {
+    let trailing_track_after_query = target.contains('?') && target.ends_with("/trackID=0");
     let clean = target.split('?').next().unwrap_or(target);
     for prefix in ["/live", "/replay"] {
         if clean == prefix || clean == format!("{prefix}/") {
-            return (true, false);
+            return if trailing_track_after_query {
+                (false, true)
+            } else {
+                (true, false)
+            };
         }
         if clean == format!("{prefix}/trackID=0") {
             return (false, true);
@@ -590,7 +610,11 @@ fn match_stream_path(target: &str, channels: u16) -> (bool, bool) {
             }
             let num = rest.trim_end_matches('/');
             let valid = num.parse::<u16>().is_ok_and(|n| n >= 1 && n <= channels);
-            return (valid, false);
+            return if trailing_track_after_query {
+                (false, valid)
+            } else {
+                (valid, false)
+            };
         }
     }
     (false, false)
@@ -790,7 +814,8 @@ async fn client(
             "DESCRIBE" if aggregate => {
                 peers.update(peer_id, Some("协商拉流"), Some(target.to_owned()));
                 let req_base = if request.target.starts_with("rtsp://") {
-                    format!("{}/", request.target.trim_end_matches('/'))
+                    let no_query = request.target.split('?').next().unwrap_or(&request.target);
+                    format!("{}/", no_query.trim_end_matches('/'))
                 } else {
                     format!("{base}/")
                 };
@@ -844,30 +869,72 @@ async fn client(
                 respond(&mut writer, cseq, "200 OK", &transport, "").await?;
                 active_stream = Some(new);
             }
-            "PLAY" if aggregate => {
+            "PLAY" if aggregate || track => {
                 let Some(session) = session else {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 };
+                let scale = request
+                    .headers
+                    .get("scale")
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| s.clamp(0.25, 16.0));
+                if let Some(spd) = scale {
+                    let base_ns = session.profile.frame_period().as_nanos() as f64;
+                    let scaled_ns = (base_ns / spd).clamp(2_000_000.0, 2_000_000_000.0) as u64;
+                    ticker = interval(Duration::from_nanos(scaled_ns));
+                    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                }
+                let scale_hdr = scale
+                    .map(|s| format!("Scale: {s:.2}\r\n"))
+                    .unwrap_or_default();
                 let info = format!(
-                    "Session: {}\r\nRange: npt=0.000-\r\nRTP-Info: url={content_base}trackID=0;seq={};rtptime={}\r\n",
+                    "Session: {}\r\nRange: npt=0.000-\r\n{scale_hdr}RTP-Info: url={content_base}trackID=0;seq={};rtptime={}\r\n",
                     session.session,
                     session.packetizer.next_sequence(),
                     session.timestamp
                 );
                 respond(&mut writer, cseq, "200 OK", &info, "").await?;
-                if !session.playing {
-                    ticker.reset_immediately();
+                if live_stats.is_none() {
+                    let clean_target = target.split('?').next().unwrap_or(target);
                     live_stats = Some(peers.start_stream(
                         peer_id,
                         session.session.clone(),
-                        target.to_owned(),
+                        clean_target.to_owned(),
                         session.packetizer.ssrc,
                         &session.profile,
                     ));
                 }
+                if let Some(ref stats) = live_stats {
+                    stats.paused.store(false, Ordering::Relaxed);
+                    if let Some(spd) = scale {
+                        stats.speed_bits.store(spd.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                if !session.playing {
+                    ticker.reset_immediately();
+                }
                 session.playing = true;
                 peers.update(peer_id, Some("拉流播放"), Some(target.to_owned()));
+            }
+            "PAUSE" if aggregate || track => {
+                let Some(session) = session else {
+                    respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
+                    continue;
+                };
+                session.playing = false;
+                if let Some(ref stats) = live_stats {
+                    stats.paused.store(true, Ordering::Relaxed);
+                }
+                respond(
+                    &mut writer,
+                    cseq,
+                    "200 OK",
+                    &format!("Session: {}\r\n", session.session),
+                    "",
+                )
+                .await?;
             }
             "GET_PARAMETER" | "TEARDOWN" => {
                 if let Some(session) = session {

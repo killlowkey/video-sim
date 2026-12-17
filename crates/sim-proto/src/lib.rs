@@ -1,6 +1,7 @@
 //! Protocol simulator drivers: RTSP, GB/T 28181, ONVIF Profile S, and ItcNetTVSDK.
 
 mod gb28181;
+mod itc_events;
 mod itc_nettv;
 mod onvif;
 mod rtsp;
@@ -34,6 +35,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 pub use gb28181::{gb_settings_from_env, validate_gb_settings};
+pub use itc_events::{itc_sdk_event_catalog, itc_sdk_event_schema};
 
 /// Built-in driver implementations with default in-memory context (used in unit tests).
 pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {

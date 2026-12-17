@@ -1884,33 +1884,57 @@ tr:hover .row-chevron {
 
 .event-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(138px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
   gap: 7px;
 }
 
+.event-grid-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.event-chip-item {
+  display: flex;
+  align-items: stretch;
+  border-radius: 9px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  transition: background-color 0.14s, border-color 0.14s;
+}
+
+.event-chip-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .event-btn {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--line-soft);
-  background: var(--bg-subtle);
+  padding: 7px 9px;
+  border: none;
+  background: transparent;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--ink-primary);
-  transition: background-color 0.14s, border-color 0.14s, transform 0.1s;
+  text-align: left;
+  transition: color 0.14s;
 }
 
-.event-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: rgba(0, 122, 255, 0.25);
+.event-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.event-btn:hover:not(:disabled),
+.event-btn.active {
   color: var(--accent);
-}
-
-.event-btn:active:not(:disabled) {
-  transform: scale(0.975);
 }
 
 .event-btn:disabled {
@@ -1918,9 +1942,137 @@ tr:hover .row-chevron {
   cursor: not-allowed;
 }
 
+.event-quick-fire {
+  flex-shrink: 0;
+  width: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-left: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--ink-tertiary);
+  transition: background-color 0.14s, color 0.14s;
+}
+
+.event-quick-fire:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+
+.event-quick-fire:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .event-code {
   font-size: 11px;
   color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+.event-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.event-json-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.event-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.event-field-key {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-tertiary);
+  background: var(--bg-subtle);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+.event-field-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-tertiary);
+  line-height: 1.35;
+}
+
+.event-image-section {
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line-soft);
+  background: var(--bg-subtle);
+}
+
+.event-image-slots {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.event-image-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-elevated);
+}
+
+.event-image-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.event-image-slot-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.event-image-slot-key {
+  font-size: 10.5px;
+  color: var(--ink-tertiary);
+}
+
+.event-image-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.event-image-preview img {
+  width: 68px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: #000;
+  flex-shrink: 0;
+}
+
+.event-image-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 
 .custom-event-row {

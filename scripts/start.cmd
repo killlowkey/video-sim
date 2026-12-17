@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 
 set "SCRIPT_DIR=%~dp0"
-if "%VIDEOSIM_HOST%"=="" set "VIDEOSIM_HOST=127.0.0.1"
+if "%VIDEOSIM_HOST%"=="" set "VIDEOSIM_HOST=0.0.0.0"
 if "%VIDEOSIM_PORT%"=="" set "VIDEOSIM_PORT=8088"
 if "%VIDEOSIM_DB%"=="" set "VIDEOSIM_DB=%SCRIPT_DIR%data\videosim.db"
 

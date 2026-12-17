@@ -1,6 +1,6 @@
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -21,15 +21,17 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sim_engine::Engine;
-use sim_sdk::{CreateDevice, McpSettings, empty_config};
+use sim_sdk::{BatchDevicesRequest, CreateDevice, McpSettings, UpdateDevice, empty_config};
 use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
+
+const MAX_MCP_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Simulator {
@@ -46,12 +48,146 @@ struct DeviceId {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct UpdateDeviceInput {
+    /// Device ID to update.
+    id: String,
+    /// Optional new display name.
+    #[serde(default)]
+    name: Option<String>,
+    /// Optional new driver configuration JSON object.
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DeviceAction {
     id: String,
     /// Action listed in the device driver's descriptor.
     action: String,
     #[serde(default = "empty_config")]
     params: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListSdkEventsInput {
+    /// Optional category filter (e.g. basic, rule, ai_safety, ai_city, ai_retail, ai_warehouse, face_traffic, capture_stats, classroom, device).
+    #[serde(default)]
+    category: Option<String>,
+    /// Optional search keyword matching event key, name, label, or hex code (e.g. "0x3048", "shelf").
+    #[serde(default)]
+    query: Option<String>,
+    /// Include full payload field schemas for every payload_kind (default: false to keep listing compact; use get_sdk_event_schema for one event).
+    #[serde(default)]
+    include_schemas: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetSdkEventSchemaInput {
+    /// Event key, SDK event name, Chinese label, or hex command code (e.g. "region_stay", "ShelfPlacement", "0x6200").
+    event_type: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SimulateEventInput {
+    /// Running ItcNetTVSDK device ID.
+    id: String,
+    /// Event key, event name, Chinese label, or hex command code 0x1001–0x70FF (call list_sdk_events to inspect all 95 latest SDK events).
+    event_type: String,
+    /// Channel number (1-based, default 1).
+    #[serde(default)]
+    channel: Option<u32>,
+    /// Attach JPEG snapshot images (default true). Automatically enabled if any custom image is provided.
+    #[serde(default)]
+    include_image: Option<bool>,
+    /// Number of events to fire (1–50, default 1).
+    #[serde(default)]
+    count: Option<u32>,
+    /// Interval in ms between burst events (0–5000).
+    #[serde(default)]
+    interval_ms: Option<u64>,
+    /// Arbitrary field overrides merged directly into AlarmInfo (or ChannelInfo for 0x7001). Supports every field of the SDK struct; call get_sdk_event_schema to inspect all fields.
+    #[serde(default)]
+    fields: Option<Value>,
+    /// Alias of fields: raw AlarmInfo JSON object overrides.
+    #[serde(default)]
+    custom_alarm_info: Option<Value>,
+    /// Optional Alarmer overrides (SerialNumber, DeviceName, MacAddress, DeviceIP).
+    #[serde(default)]
+    custom_alarmer: Option<Value>,
+    /// Base64 or data:image/jpeg;base64,... string for PanoramaImg (up to 4 MiB decoded per image).
+    #[serde(default)]
+    panorama_image_base64: Option<String>,
+    /// Base64 or data URI for target/crop snapshot.
+    #[serde(default)]
+    target_image_base64: Option<String>,
+    /// Base64 or data URI for FaceCompare LibFaceImg.
+    #[serde(default)]
+    lib_face_image_base64: Option<String>,
+    /// Base64 or data URI for FaceCompare CapFaceImg.
+    #[serde(default)]
+    cap_face_image_base64: Option<String>,
+    /// Base64 or data URI for PlateInfo PlateImg.
+    #[serde(default)]
+    plate_image_base64: Option<String>,
+    /// Convenience shortcut for Confidence (0.0–1.0).
+    #[serde(default)]
+    confidence: Option<f64>,
+    /// Convenience shortcut for RuleName.
+    #[serde(default)]
+    rule_name: Option<String>,
+    /// Convenience shortcut for StayDurationSec.
+    #[serde(default)]
+    stay_duration_sec: Option<u32>,
+    /// Convenience shortcut for PlateNumber.
+    #[serde(default)]
+    plate_number: Option<String>,
+    /// Convenience shortcut for FaceName.
+    #[serde(default)]
+    face_name: Option<String>,
+    /// Convenience shortcut for FaceLibName.
+    #[serde(default)]
+    face_lib_name: Option<String>,
+    /// Convenience shortcut for Similarity (0–100).
+    #[serde(default)]
+    similarity: Option<u32>,
+    /// Convenience shortcut for PeopleCount.
+    #[serde(default)]
+    people_count: Option<u32>,
+    /// Convenience shortcut for channel online status (0x7001).
+    #[serde(default)]
+    online: Option<bool>,
+    /// Convenience shortcut for exception status (0=recover, 1=trigger).
+    #[serde(default)]
+    status: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StartAutoEventsMcpInput {
+    /// Running ItcNetTVSDK device ID.
+    id: String,
+    /// Scenario preset: security, campus, traffic, retail, warehouse, classroom, ai_all, capture, custom.
+    #[serde(default)]
+    scenario: Option<String>,
+    /// Optional explicit list of event keys or 0x command codes to cycle through.
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    /// Push interval in milliseconds (500–300000, default 3000).
+    #[serde(default)]
+    interval_ms: Option<u64>,
+    /// Channel number (0 = rotate across all channels, or 1..N for fixed channel).
+    #[serde(default)]
+    channel: Option<u32>,
+    /// Include JPEG snapshots (default true).
+    #[serde(default)]
+    include_image: Option<bool>,
+    /// Max number of events to emit (0 = unlimited).
+    #[serde(default)]
+    max_count: Option<u64>,
 }
 
 impl Simulator {
@@ -83,14 +219,67 @@ impl Simulator {
         result("list_protocol_drivers", Ok(self.engine.drivers()))
     }
 
-    #[tool(description = "List simulator device configurations.")]
+    #[tool(
+        description = "List all simulator devices with their configurations and live runtime states."
+    )]
     async fn list_devices(&self) -> CallToolResult {
-        result("list_devices", self.engine.list().await)
+        result("list_devices", self.engine.list_all_with_state().await)
     }
 
-    #[tool(description = "Create one stopped simulator device using a registered driver.")]
+    #[tool(description = "Get one simulator device's full configuration and live runtime state.")]
+    async fn get_device(&self, Parameters(input): Parameters<DeviceId>) -> CallToolResult {
+        result("get_device", self.engine.get_with_state(&input.id).await)
+    }
+
+    #[tool(
+        description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv)."
+    )]
     async fn create_device(&self, Parameters(input): Parameters<CreateDevice>) -> CallToolResult {
         result("create_device", self.engine.create(input).await)
+    }
+
+    #[tool(
+        description = "Update one simulator device's name and/or configuration (restarts automatically if running)."
+    )]
+    async fn update_device(
+        &self,
+        Parameters(input): Parameters<UpdateDeviceInput>,
+    ) -> CallToolResult {
+        result(
+            "update_device",
+            self.engine
+                .update(
+                    &input.id,
+                    UpdateDevice {
+                        name: input.name,
+                        config: input.config,
+                    },
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Delete one simulator device permanently (stops it first if currently running)."
+    )]
+    async fn delete_device(&self, Parameters(input): Parameters<DeviceId>) -> CallToolResult {
+        result(
+            "delete_device",
+            self.engine
+                .delete(&input.id)
+                .await
+                .map(|()| json!({"deleted": true, "id": input.id})),
+        )
+    }
+
+    #[tool(
+        description = "Batch start, stop, or delete multiple simulator devices by ID list or filter."
+    )]
+    async fn batch_devices(
+        &self,
+        Parameters(input): Parameters<BatchDevicesRequest>,
+    ) -> CallToolResult {
+        result("batch_devices", self.engine.batch(input).await)
     }
 
     #[tool(
@@ -122,16 +311,180 @@ impl Simulator {
                 .await,
         )
     }
+
+    #[tool(
+        description = "List all 95 latest ItcNetTVSDK (lib-msvc-new-1216) event types, hex command codes, categories, and struct names. Use get_sdk_event_schema to inspect every field of a specific event."
+    )]
+    fn list_sdk_events(&self, Parameters(input): Parameters<ListSdkEventsInput>) -> CallToolResult {
+        let mut catalog = sim_proto::itc_sdk_event_catalog();
+        let cat_filter = input
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+            .map(str::to_ascii_lowercase);
+        let q_filter = input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        if let Some(obj) = catalog.as_object_mut() {
+            if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
+                events.retain(|ev| {
+                    if let Some(ref cat) = cat_filter
+                        && ev.get("category").and_then(Value::as_str) != Some(cat.as_str())
+                    {
+                        return false;
+                    }
+                    if let Some(ref q) = q_filter {
+                        let hay = format!(
+                            "{} {} {} {} {}",
+                            ev.get("key").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("event_name").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("label").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("command_hex").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("struct_name").and_then(Value::as_str).unwrap_or(""),
+                        )
+                        .to_lowercase();
+                        return hay.contains(q);
+                    }
+                    true
+                });
+                let total = events.len();
+                obj.insert("total_events".into(), json!(total));
+            }
+            if !input.include_schemas {
+                obj.remove("schemas");
+            }
+        }
+        result("list_sdk_events", Ok(catalog))
+    }
+
+    #[tool(
+        description = "Get the full field schema, default values, and image slots for one ItcNetTVSDK event type (by key, event name, label, or 0x command code)."
+    )]
+    fn get_sdk_event_schema(
+        &self,
+        Parameters(input): Parameters<GetSdkEventSchemaInput>,
+    ) -> CallToolResult {
+        result(
+            "get_sdk_event_schema",
+            sim_proto::itc_sdk_event_schema(&input.event_type).map_err(sim_engine::Error::from),
+        )
+    }
+
+    #[tool(
+        description = "Simulate and push one or more ItcNetTVSDK events from a running itc_nettv device. Supports all 95 latest SDK events, overriding every single field via `fields`, and uploading local JPEGs as base64 from the client (`*_image_base64`)."
+    )]
+    async fn simulate_event(
+        &self,
+        Parameters(input): Parameters<SimulateEventInput>,
+    ) -> CallToolResult {
+        let mut params = Map::new();
+        params.insert("event_type".into(), json!(input.event_type));
+        macro_rules! put_opt {
+            ($name:literal, $val:expr) => {
+                if let Some(v) = $val {
+                    params.insert($name.into(), json!(v));
+                }
+            };
+        }
+        put_opt!("channel", input.channel);
+        put_opt!("include_image", input.include_image);
+        put_opt!("count", input.count);
+        put_opt!("interval_ms", input.interval_ms);
+        put_opt!("fields", input.fields);
+        put_opt!("custom_alarm_info", input.custom_alarm_info);
+        put_opt!("custom_alarmer", input.custom_alarmer);
+        put_opt!("panorama_image_base64", input.panorama_image_base64);
+        put_opt!("target_image_base64", input.target_image_base64);
+        put_opt!("lib_face_image_base64", input.lib_face_image_base64);
+        put_opt!("cap_face_image_base64", input.cap_face_image_base64);
+        put_opt!("plate_image_base64", input.plate_image_base64);
+        put_opt!("confidence", input.confidence);
+        put_opt!("rule_name", input.rule_name);
+        put_opt!("stay_duration_sec", input.stay_duration_sec);
+        put_opt!("plate_number", input.plate_number);
+        put_opt!("face_name", input.face_name);
+        put_opt!("face_lib_name", input.face_lib_name);
+        put_opt!("similarity", input.similarity);
+        put_opt!("people_count", input.people_count);
+        put_opt!("online", input.online);
+        put_opt!("status", input.status);
+
+        result(
+            "simulate_event",
+            self.engine
+                .action(&input.id, "trigger_event", Value::Object(params))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Start scheduled automatic event simulation on a running itc_nettv device."
+    )]
+    async fn start_auto_events(
+        &self,
+        Parameters(input): Parameters<StartAutoEventsMcpInput>,
+    ) -> CallToolResult {
+        let mut params = Map::new();
+        if let Some(v) = input.scenario {
+            params.insert("scenario".into(), json!(v));
+        }
+        if let Some(v) = input.events {
+            params.insert("events".into(), json!(v));
+        }
+        if let Some(v) = input.interval_ms {
+            params.insert("interval_ms".into(), json!(v));
+        }
+        if let Some(v) = input.channel {
+            params.insert("channel".into(), json!(v));
+        }
+        if let Some(v) = input.include_image {
+            params.insert("include_image".into(), json!(v));
+        }
+        if let Some(v) = input.max_count {
+            params.insert("max_count".into(), json!(v));
+        }
+        result(
+            "start_auto_events",
+            self.engine
+                .action(&input.id, "start_auto_events", Value::Object(params))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Stop scheduled automatic event simulation on a running itc_nettv device."
+    )]
+    async fn stop_auto_events(&self, Parameters(input): Parameters<DeviceId>) -> CallToolResult {
+        result(
+            "stop_auto_events",
+            self.engine
+                .action(&input.id, "stop_auto_events", json!({}))
+                .await,
+        )
+    }
 }
 
 fn server_info() -> ServerConfig {
-    ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-        .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
-        .with_instructions("Use list_protocol_drivers to discover available simulator capabilities before creating devices.")
+    ServerConfig::new(
+        ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build(),
+    )
+    .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
+    .with_instructions(
+        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger events.",
+    )
 }
 
 const DEVICES_URI: &str = "videosim://devices";
 const DRIVERS_URI: &str = "videosim://drivers";
+const SDK_EVENTS_URI: &str = "videosim://sdk-events";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Simulator {
@@ -147,6 +500,8 @@ impl ServerHandler for Simulator {
         Ok(ListResourcesResult::with_all_items(vec![
             Resource::new(DEVICES_URI, "Devices").with_mime_type("application/json"),
             Resource::new(DRIVERS_URI, "Drivers").with_mime_type("application/json"),
+            Resource::new(SDK_EVENTS_URI, "ItcNetTVSDK Events (lib-msvc-new-1216)")
+                .with_mime_type("application/json"),
         ]))
     }
 
@@ -158,11 +513,12 @@ impl ServerHandler for Simulator {
         let body = match input.uri.as_str() {
             DEVICES_URI => json!(
                 self.engine
-                    .list()
+                    .list_all_with_state()
                     .await
                     .map_err(|err| ErrorData::internal_error(err.to_string(), None))?
             ),
             DRIVERS_URI => json!(self.engine.drivers()),
+            SDK_EVENTS_URI => sim_proto::itc_sdk_event_catalog(),
             _ => return Err(ErrorData::invalid_params("Unknown resource", None)),
         };
         Ok(ReadResourceResult::new(vec![
@@ -208,11 +564,12 @@ pub fn http_routes_dynamic(
             .with_cancellation_token(cancel)
             .with_legacy_session_mode(false)
             .with_json_response(true)
-            .with_max_request_body_bytes(32 * 1024)
+            .with_max_request_body_bytes(MAX_MCP_BODY_BYTES)
             .enforce_origin_validation(),
     );
     Router::new()
         .route_service("/mcp", service)
+        .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(settings, authenticate))
 }
 

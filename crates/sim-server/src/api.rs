@@ -23,6 +23,7 @@ pub const PLATFORM_SETTINGS_KEY: &str = "platform_settings";
 pub const MCP_SETTINGS_KEY: &str = "mcp_settings";
 pub const TRAFFIC_STATS_KEY: &str = "traffic_stats";
 const MAX_MEDIA_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_ACTION_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -66,11 +67,16 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/media/{id}", delete(delete_media))
         .layer(DefaultBodyLimit::disable());
 
+    let device_actions = Router::new()
+        .route("/api/v1/devices/{id}/actions/{action}", post(action))
+        .layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES));
+
     Router::new()
         .route(
             "/api/v1/health",
             get(|| async { Json(json!({"status":"ok"})) }),
         )
+        .route("/api/v1/sdk/itc/events", get(sdk_itc_events))
         .route("/api/v1/mcp/info", get(get_mcp_info))
         .route("/api/v1/mcp/settings", put(put_mcp_settings))
         .route("/api/v1/drivers", get(drivers))
@@ -86,7 +92,6 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/start", post(start))
         .route("/api/v1/devices/{id}/stop", post(stop))
         .route("/api/v1/devices/{id}/streams/stop", post(stop_stream))
-        .route("/api/v1/devices/{id}/actions/{action}", post(action))
         .route(
             "/api/v1/settings/gb28181",
             get(get_gb_settings).put(put_gb_settings),
@@ -96,6 +101,7 @@ pub fn routes(state: ApiState) -> Router {
             get(get_platform_settings).put(put_platform_settings),
         )
         .route("/api/v1/network/interfaces", get(network_interfaces))
+        .merge(device_actions)
         .merge(media_upload)
         .with_state(state)
 }
@@ -149,6 +155,10 @@ struct UpdateMcpSettings {
 
 async fn drivers(State(state): State<ApiState>) -> Json<Vec<DriverDescriptor>> {
     Json(state.engine.drivers())
+}
+
+async fn sdk_itc_events() -> Json<Value> {
+    Json(sim_proto::itc_sdk_event_catalog())
 }
 
 async fn list(

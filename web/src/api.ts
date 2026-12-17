@@ -170,6 +170,51 @@ export interface GbChannelPresets {
   presets: GbPresetEntry[]
 }
 
+export interface ItcEventFieldSpec {
+  name: string
+  label: string
+  type: 'integer' | 'number' | 'string' | 'boolean' | 'json' | string
+  default: unknown
+  description: string
+}
+
+export interface ItcEventImageSlot {
+  key: string
+  label: string
+  base64_field: string
+  len_field: string
+  param_base64: string
+  max_bytes: number
+}
+
+export interface ItcPayloadSchema {
+  payload_kind: string
+  struct_name: string
+  fields: ItcEventFieldSpec[]
+  image_slots: ItcEventImageSlot[]
+}
+
+export interface ItcSdkEventDef {
+  key: string
+  command: number
+  command_hex: string
+  event_name: string
+  label: string
+  category: string
+  payload_kind: string
+  struct_name: string
+}
+
+export interface ItcSdkEventCatalog {
+  sdk_version: string
+  total_events: number
+  categories: Array<{ id: string; label: string }>
+  scenarios: Array<{ id: string; label: string }>
+  events: ItcSdkEventDef[]
+  schemas: Record<string, ItcPayloadSchema>
+  alarmer_fields: ItcEventFieldSpec[]
+}
+
 export interface ItcEventRecord {
   seq: number
   command: number
@@ -336,6 +381,8 @@ export const api = {
   networkInterfaces: (signal?: AbortSignal) =>
     request<NetworkInterface[]>('/network/interfaces', 'GET', undefined, signal),
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
+  itcSdkEvents: (signal?: AbortSignal) =>
+    request<ItcSdkEventCatalog>('/sdk/itc/events', 'GET', undefined, signal),
   devicesPaged: (
     params: { page: number; pageSize: number; driver?: string; status?: string; q?: string },
     signal?: AbortSignal,

@@ -13,7 +13,7 @@ if [ -f "$script_dir/videosim.env" ]; then
   . "$script_dir/videosim.env"
 fi
 
-HOST="${VIDEOSIM_HOST:-127.0.0.1}"
+HOST="${VIDEOSIM_HOST:-0.0.0.0}"
 PORT="${VIDEOSIM_PORT:-8088}"
 DB="${VIDEOSIM_DB:-$script_dir/data/videosim.db}"
 PID_FILE="${VIDEOSIM_PID_FILE:-$script_dir/data/videosim.pid}"
@@ -33,7 +33,7 @@ Commands:
   run       Run VideoSim in foreground (default when no command is given)
 
 Options (also configurable via videosim.env or env vars):
-  --host <ip>        Listen IPv4 address (default: 127.0.0.1, env: VIDEOSIM_HOST)
+  --host <ip>        Listen IPv4 address (default: 0.0.0.0, env: VIDEOSIM_HOST)
   -p, --port <port>  Listen port (default: 8088, env: VIDEOSIM_PORT)
   --db <path>        SQLite database path (default: data/videosim.db, env: VIDEOSIM_DB)
   --pid <path>       PID file path (env: VIDEOSIM_PID_FILE)

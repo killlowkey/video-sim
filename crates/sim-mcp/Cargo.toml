@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 sim-sdk = { path = "../sim-sdk" }
 sim-engine = { path = "../sim-engine" }
+sim-proto = { path = "../sim-proto" }
 rmcp = { version = "=3.15.0", default-features = false, features = ["client", "server", "macros", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "transport-io"] }
 anyhow.workspace = true
 axum.workspace = true
