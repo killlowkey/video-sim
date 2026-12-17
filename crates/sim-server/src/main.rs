@@ -1,6 +1,7 @@
 mod api;
 mod assets;
 mod benchmark;
+mod net;
 #[cfg(test)]
 mod tests;
 

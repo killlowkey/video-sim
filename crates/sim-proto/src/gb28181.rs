@@ -25,7 +25,7 @@ use sim_sdk::{
     RuntimeSnapshot, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
@@ -63,6 +63,8 @@ pub(crate) struct Config {
     pub(crate) channels: u16,
     #[serde(default)]
     pub(crate) transport: Option<String>,
+    #[serde(default)]
+    pub(crate) local_port: u16,
     #[serde(default)]
     pub(crate) upstream_host: Option<String>,
     #[serde(default)]
@@ -315,9 +317,7 @@ impl Operator {
     ) -> Result<Self, DriverError> {
         let upstream = upstream
             .ok_or_else(|| {
-                runtime(
-                    "尚未配置上级平台地址，请在顶部「国标设置」或设备配置中填写 IPv4 地址和端口",
-                )
+                runtime("尚未配置上级平台地址，请在「系统设置」或设备配置中填写 IPv4 地址和端口")
             })
             .and_then(|s| parse_ipv4_upstream(&s).map_err(|e| runtime(e.to_string())))?;
         let platform_id = match platform_id.as_deref().and_then(|s| non_empty(Some(s))) {
@@ -663,6 +663,7 @@ impl ProtocolDriver for GbDriver {
                     "device_id": { "type": "string", "pattern": "^[0-9]{20}$" },
                     "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
                     "transport": { "type": "string", "enum": ["udp", "tcp"] },
+                    "local_port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
                     "upstream_host": { "type": "string" },
                     "upstream_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": DEFAULT_GB_PORT },
                     "platform_id": { "type": "string", "pattern": "^[0-9]{20}$", "default": DEFAULT_GB_PLATFORM_ID },
@@ -750,10 +751,13 @@ enum SipLink {
 }
 
 impl SipLink {
-    async fn connect(operator: &Operator) -> Result<(Self, SocketAddrV4), DriverError> {
+    async fn connect(
+        operator: &Operator,
+        local_port: u16,
+    ) -> Result<(Self, SocketAddrV4), DriverError> {
         match operator.transport {
             SipTransport::Udp => {
-                let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port))
                     .await
                     .map_err(runtime)?;
                 socket.connect(operator.upstream).await.map_err(runtime)?;
@@ -769,7 +773,22 @@ impl SipLink {
                 ))
             }
             SipTransport::Tcp => {
-                let stream = timeout(CONNECT_WINDOW, TcpStream::connect(operator.upstream))
+                let connect_fut = async {
+                    if local_port > 0 {
+                        let sock = TcpSocket::new_v4()?;
+                        #[cfg(unix)]
+                        sock.set_reuseaddr(true)?;
+                        sock.bind(std::net::SocketAddr::V4(SocketAddrV4::new(
+                            Ipv4Addr::UNSPECIFIED,
+                            local_port,
+                        )))?;
+                        sock.connect(std::net::SocketAddr::V4(operator.upstream))
+                            .await
+                    } else {
+                        TcpStream::connect(operator.upstream).await
+                    }
+                };
+                let stream = timeout(CONNECT_WINDOW, connect_fut)
                     .await
                     .map_err(|_| runtime("连接国标 TCP 上级超时"))?
                     .map_err(runtime)?;
@@ -863,7 +882,7 @@ async fn start(
     profile: StreamProfile,
     platform: Arc<RwLock<PlatformSettings>>,
 ) -> Result<GbInstance, DriverError> {
-    let (link, local) = SipLink::connect(&operator).await?;
+    let (link, local) = SipLink::connect(&operator, cfg.local_port).await?;
     let status = Arc::new(Mutex::new(Status {
         registered: false,
         active_streams: 0,
@@ -1062,6 +1081,10 @@ impl DeviceInstance for GbInstance {
     async fn stop(&self) -> Result<(), DriverError> {
         self.worker.stop().await
     }
+
+    fn resolved_config_patch(&self) -> Option<Value> {
+        Some(json!({ "local_port": self.local.port() }))
+    }
 }
 
 struct Transaction {
@@ -1134,7 +1157,9 @@ impl Endpoint {
                             if self.operator.transport == SipTransport::Tcp {
                                 self.retry_registration();
                                 tokio::time::sleep(Duration::from_secs(1)).await;
-                                if let Ok((new_link, new_local)) = SipLink::connect(&self.operator).await {
+                                if let Ok((new_link, new_local)) =
+                                    SipLink::connect(&self.operator, self.local.port()).await
+                                {
                                     self.link = new_link;
                                     self.local = new_local;
                                 }

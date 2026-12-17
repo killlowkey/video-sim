@@ -60,9 +60,9 @@ export interface GbStreamInfo {
   call_id: string
   channel_id: string
   stream_type: 'Play' | 'Playback' | 'Download' | string
-  protocol: 'UDP' | 'TCP' | string
+  protocol: 'UDP' | 'TCP' | 'RTSP/TCP' | string
   destination: string
-  local_port: number
+  local_port?: number
   ssrc: string
   codec: string
   media_file: string
@@ -75,6 +75,84 @@ export interface GbStreamInfo {
   frames_sent: number
   bytes_sent: number
   started_at_ms: number
+}
+
+export interface DeviceStreamEntry extends GbStreamInfo {
+  device_id: string
+  device_name: string
+  driver: string
+}
+
+export interface DeviceChannelStream {
+  device_id: string
+  device_name: string
+  driver: string
+  status: string
+  channel_index: number
+  channel_label: string
+  endpoint: string
+  protocol: string
+  media_file: string
+  fps: number
+  bitrate_kbps: number
+  codec: string
+  active_count: number
+}
+
+export interface StreamsSummary {
+  active_count: number
+  streaming_devices: number
+  total_channels: number
+  total_bitrate_kbps: number
+  total_bytes_sent: number
+  total_frames_sent: number
+  by_driver: Record<string, number>
+}
+
+export interface StreamsPayload {
+  active: DeviceStreamEntry[]
+  channels: DeviceChannelStream[]
+  summary: StreamsSummary
+}
+
+export interface OverviewDevicePreview {
+  id: string
+  name: string
+  driver: string
+  status: string
+  active_streams: number
+  connections: number
+  details: unknown
+  config: JsonObject
+}
+
+export interface OverviewData {
+  devices: {
+    total: number
+    running: number
+    starting: number
+    stopped: number
+    streaming: number
+  }
+  counts_by_driver: Record<string, number>
+  running_by_driver: Record<string, number>
+  streams_by_driver: Record<string, number>
+  streams: {
+    active_count: number
+    total_bitrate_kbps: number
+    total_bytes_sent: number
+    total_frames_sent: number
+  }
+  peers: {
+    total_connections: number
+    unique_ips: number
+  }
+  media: {
+    count: number
+    total_bytes: number
+  }
+  active_streams: DeviceStreamEntry[]
+  devices_preview: OverviewDevicePreview[]
 }
 
 export interface GbPresetEntry {
@@ -125,6 +203,12 @@ export interface PlatformSettings {
   ip: string
 }
 
+export interface NetworkInterface {
+  name: string
+  ip: string
+  loopback: boolean
+}
+
 export interface MediaFileInfo {
   id: string
   name: string
@@ -164,7 +248,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
     })
   } catch (error) {
     if (signal?.aborted) throw error
-    throw new Error('无法连接本地仿真服务，请确认服务已启动')
+    throw new Error('服务未连接')
   }
 
   const text = await response.text()
@@ -172,7 +256,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   try {
     value = text ? JSON.parse(text) : undefined
   } catch {
-    if (response.ok) throw new Error('服务返回格式异常')
+    if (response.ok) throw new Error('响应格式异常')
   }
 
   if (!response.ok) {
@@ -195,7 +279,7 @@ async function uploadBinary<T>(path: string, file: File): Promise<T> {
       cache: 'no-store',
     })
   } catch {
-    throw new Error('上传失败，无法连接本地仿真服务')
+    throw new Error('上传失败')
   }
   const text = await response.text()
   let value: unknown
@@ -221,6 +305,8 @@ function devicePath(id: string) {
 
 export const api = {
   health: (signal?: AbortSignal) => request<Health>('/health', 'GET', undefined, signal),
+  overview: (signal?: AbortSignal) => request<OverviewData>('/overview', 'GET', undefined, signal),
+  streams: (signal?: AbortSignal) => request<StreamsPayload>('/streams', 'GET', undefined, signal),
   mcpInfo: (signal?: AbortSignal) => request<McpInfo>('/mcp/info', 'GET', undefined, signal),
   updateMcpSettings: (body: { enabled: boolean; token?: string; regenerate_token?: boolean }) =>
     request<McpInfo>('/mcp/settings', 'PUT', body),
@@ -228,6 +314,8 @@ export const api = {
     request<PlatformSettings>('/settings/platform', 'GET', undefined, signal),
   savePlatformSettings: (settings: PlatformSettings) =>
     request<PlatformSettings>('/settings/platform', 'PUT', settings),
+  networkInterfaces: (signal?: AbortSignal) =>
+    request<NetworkInterface[]>('/network/interfaces', 'GET', undefined, signal),
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
   devicesPaged: (
     params: { page: number; pageSize: number; driver?: string; status?: string; q?: string },
@@ -271,7 +359,7 @@ export function isObject(value: unknown): value is JsonObject {
 }
 
 export function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : '操作失败，请重试'
+  return error instanceof Error ? error.message : '操作失败'
 }
 
 export function jsonText(value: unknown) {
@@ -279,9 +367,27 @@ export function jsonText(value: unknown) {
 }
 
 export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+export function formatBitrate(kbps: number): string {
+  if (!Number.isFinite(kbps) || kbps <= 0) return '0 kbps'
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(2)} Mbps`
+  return `${Math.round(kbps)} kbps`
+}
+
+export function formatDurationSince(startedAtMs: number): string {
+  if (!startedAtMs || startedAtMs <= 0) return '—'
+  const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
 export function deviceStatus(readout?: Readout<DeviceState>): { label: string; tone: StatusTone; live: boolean; busy: boolean } {
@@ -293,7 +399,7 @@ export function deviceStatus(readout?: Readout<DeviceState>): { label: string; t
   if (raw === 'running') {
     if (details?.streaming === true) {
       const count = typeof details?.active_streams === 'number' ? details.active_streams : 0
-      return { label: count > 0 ? `推流中 (${count})` : '推流中', tone: 'good', live: true, busy: false }
+      return { label: count > 0 ? `推流中 · ${count}` : '推流中', tone: 'good', live: true, busy: false }
     }
     if (details?.registered === true) {
       return { label: '已注册', tone: 'good', live: true, busy: false }

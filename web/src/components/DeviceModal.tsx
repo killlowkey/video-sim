@@ -19,7 +19,7 @@ import {
   suggestDeviceName,
 } from '../schema'
 import { SchemaForm } from './SchemaForm'
-import { Modal, Notice } from './ui'
+import { AppleSwitch, Modal, Notice } from './ui'
 
 interface DeviceModalProps {
   drivers: Driver[]
@@ -71,7 +71,7 @@ export function DeviceModal({
   const [name, setName] = useState('')
   const [values, setValues] = useState<FormValues>(() => initialFormValues(fields, existingGbIds, gbGlobal))
   const [errors, setErrors] = useState<FormErrors>({})
-  const [autoStart, setAutoStart] = useState(false)
+  const [autoStart, setAutoStart] = useState(true)
   const [busy, setBusy] = useState(false)
   const [submitError, setSubmitError] = useState('')
 
@@ -132,8 +132,8 @@ export function DeviceModal({
       <form onSubmit={handleSubmit} noValidate>
         <div className="modal-body">
           <div className="field">
-            <label>协议类型</label>
-            <div className="proto-picker" role="radiogroup" aria-label="选择协议类型">
+            <label>协议</label>
+            <div className="proto-picker" role="radiogroup" aria-label="协议">
               {orderedDrivers.map(item => {
                 const visual = protocolMeta(item.id, item)
                 const active = item.id === driverId
@@ -148,7 +148,7 @@ export function DeviceModal({
                     onClick={() => selectDriver(item.id)}
                   >
                     <span className={`proto-dot ${visual.tone}`} aria-hidden="true" />
-                    <span className="proto-option-name">{visual.label}</span>
+                    <span>{visual.label}</span>
                   </button>
                 )
               })}
@@ -184,15 +184,15 @@ export function DeviceModal({
             }}
           />
 
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
+          <div className="switch-row">
+            <span>创建后立即启动</span>
+            <AppleSwitch
               checked={autoStart}
               disabled={busy}
-              onChange={e => setAutoStart(e.target.checked)}
+              label="创建后立即启动"
+              onChange={setAutoStart}
             />
-            <span>创建后立即启动</span>
-          </label>
+          </div>
 
           {submitError && <Notice>{submitError}</Notice>}
         </div>
@@ -203,7 +203,7 @@ export function DeviceModal({
           </button>
           <button type="submit" className="btn primary" disabled={busy || !driver}>
             <Plus size={15} />
-            <span>{busy ? '处理中…' : autoStart ? '创建并启动' : '创建设备'}</span>
+            <span>{busy ? '处理中…' : autoStart ? '创建并启动' : '创建'}</span>
           </button>
         </footer>
       </form>

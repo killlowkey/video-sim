@@ -6,8 +6,18 @@ mod onvif;
 mod rtsp;
 
 use std::future::Future;
+use std::io;
+use std::net::SocketAddrV4;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub(crate) fn bind_tcp_v4(addr: SocketAddrV4) -> io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(std::net::SocketAddr::V4(addr))?;
+    socket.listen(128)
+}
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()

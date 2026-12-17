@@ -392,10 +392,103 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         assert_eq!(body(result).await[field], expected);
     }
     assert_eq!(
-        app.oneshot(request(Method::DELETE, &format!("{path}/{id}"), None))
+        app.clone()
+            .oneshot(request(Method::DELETE, &format!("{path}/{id}"), None))
             .await?
             .status(),
         204
     );
+
+    // Verify network interfaces endpoint
+    let nics_res = app
+        .clone()
+        .oneshot(request(Method::GET, "/api/v1/network/interfaces", None))
+        .await?;
+    assert_eq!(nics_res.status(), 200);
+    let nics = body(nics_res).await;
+    assert!(nics.as_array().is_some_and(|arr| !arr.is_empty()));
+
+    // Verify random ports stay pinned across stop/start/update cycles
+    let onvif_pin_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            path,
+            Some(json!({"name": "PinTest", "driver": "onvif"})),
+        ))
+        .await?;
+    assert_eq!(onvif_pin_res.status(), 201);
+    let pin_id = body(onvif_pin_res).await["id"].as_str().unwrap().to_owned();
+
+    let first_start = body(
+        app.clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("{path}/{pin_id}/start"),
+                None,
+            ))
+            .await?,
+    )
+    .await;
+    let first_http = first_start["details"]["port"].as_u64().unwrap();
+    let first_rtsp = first_start["details"]["rtsp_port"].as_u64().unwrap();
+    assert!(first_http > 0 && first_rtsp > 0);
+
+    // Verify overview & streams endpoints see the running device
+    let ov = body(
+        app.clone()
+            .oneshot(request(Method::GET, "/api/v1/overview", None))
+            .await?,
+    )
+    .await;
+    assert_eq!(ov["devices"]["running"], 1);
+    let st = body(
+        app.clone()
+            .oneshot(request(Method::GET, "/api/v1/streams", None))
+            .await?,
+    )
+    .await;
+    assert!(st["channels"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // Stop, update config without ports, and start again -> ports MUST NOT change
+    let _ = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("{path}/{pin_id}/stop"),
+            None,
+        ))
+        .await?;
+    let _ = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            &format!("{path}/{pin_id}"),
+            Some(json!({"config": {"fps": 20}})),
+        ))
+        .await?;
+    let second_start = body(
+        app.clone()
+            .oneshot(request(
+                Method::POST,
+                &format!("{path}/{pin_id}/start"),
+                None,
+            ))
+            .await?,
+    )
+    .await;
+    assert_eq!(
+        second_start["details"]["port"].as_u64().unwrap(),
+        first_http
+    );
+    assert_eq!(
+        second_start["details"]["rtsp_port"].as_u64().unwrap(),
+        first_rtsp
+    );
+
+    let _ = app
+        .clone()
+        .oneshot(request(Method::DELETE, &format!("{path}/{pin_id}"), None))
+        .await?;
     Ok(())
 }

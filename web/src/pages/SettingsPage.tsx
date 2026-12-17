@@ -1,0 +1,484 @@
+import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { Eye, EyeOff, RefreshCw, RotateCcw, Save } from 'lucide-react'
+import {
+  api,
+  DEFAULT_GB_PLATFORM_ID,
+  DEFAULT_GB_PORT,
+  errorMessage,
+  type GbSettings,
+  type McpInfo,
+  type NetworkInterface,
+  type PlatformSettings,
+  type Readout,
+} from '../api'
+import { AppleSwitch, CopyChip, Notice, SegmentedControl } from '../components/ui'
+
+function splitLegacyUpstream(settings: GbSettings): { host: string; port: string } {
+  if (settings.upstream_host) {
+    return {
+      host: settings.upstream_host,
+      port: String(settings.upstream_port || DEFAULT_GB_PORT),
+    }
+  }
+  if (settings.upstream && settings.upstream.includes(':')) {
+    const idx = settings.upstream.lastIndexOf(':')
+    return {
+      host: settings.upstream.slice(0, idx).trim(),
+      port: settings.upstream.slice(idx + 1).trim() || String(DEFAULT_GB_PORT),
+    }
+  }
+  return { host: '', port: String(settings.upstream_port || DEFAULT_GB_PORT) }
+}
+
+function buildOrigin(platformIp?: string): string {
+  if (typeof window === 'undefined') {
+    return `http://${platformIp?.trim() || '127.0.0.1'}:8088`
+  }
+  const host = platformIp?.trim()
+  if (!host) return window.location.origin
+  const port = window.location.port ? `:${window.location.port}` : ''
+  return `${window.location.protocol}//${host}${port}`
+}
+
+export function SettingsPage({
+  platformSettings,
+  gbSettings,
+  mcpInfo,
+  onPlatformSaved,
+  onGbSaved,
+  onMcpUpdated,
+}: {
+  platformSettings: PlatformSettings
+  gbSettings: GbSettings
+  mcpInfo?: Readout<McpInfo>
+  onPlatformSaved: (saved: PlatformSettings) => void
+  onGbSaved: (saved: GbSettings) => void
+  onMcpUpdated: (saved: McpInfo, message: string) => void
+}) {
+  // Platform IP & NIC state
+  const [ip, setIp] = useState(platformSettings.ip || '')
+  const [interfaces, setInterfaces] = useState<NetworkInterface[]>([])
+  const [loadingNics, setLoadingNics] = useState(false)
+  const [platformBusy, setPlatformBusy] = useState(false)
+  const [platformError, setPlatformError] = useState('')
+
+  const loadInterfaces = useCallback(() => {
+    setLoadingNics(true)
+    void api
+      .networkInterfaces()
+      .then(list => setInterfaces(list))
+      .catch(() => {})
+      .finally(() => setLoadingNics(false))
+  }, [])
+
+  useEffect(() => {
+    loadInterfaces()
+  }, [loadInterfaces])
+
+  useEffect(() => {
+    setIp(platformSettings.ip || '')
+  }, [platformSettings.ip])
+
+  // GB28181 state
+  const [upstreamHost, setUpstreamHost] = useState(() => splitLegacyUpstream(gbSettings).host)
+  const [upstreamPort, setUpstreamPort] = useState(() => splitLegacyUpstream(gbSettings).port)
+  const [platformId, setPlatformId] = useState(gbSettings.platform_id || DEFAULT_GB_PLATFORM_ID)
+  const [domain, setDomain] = useState(gbSettings.domain)
+  const [password, setPassword] = useState(gbSettings.password)
+  const [transport, setTransport] = useState<'udp' | 'tcp'>(gbSettings.transport === 'tcp' ? 'tcp' : 'udp')
+  const [showPass, setShowPass] = useState(false)
+  const [gbBusy, setGbBusy] = useState(false)
+  const [gbError, setGbError] = useState('')
+
+  useEffect(() => {
+    const addr = splitLegacyUpstream(gbSettings)
+    setUpstreamHost(addr.host)
+    setUpstreamPort(addr.port)
+    setPlatformId(gbSettings.platform_id || DEFAULT_GB_PLATFORM_ID)
+    setDomain(gbSettings.domain)
+    setPassword(gbSettings.password)
+    setTransport(gbSettings.transport === 'tcp' ? 'tcp' : 'udp')
+  }, [gbSettings])
+
+  // MCP state
+  const [mcpBusy, setMcpBusy] = useState('')
+  const [mcpError, setMcpError] = useState('')
+  const [showToken, setShowToken] = useState(false)
+
+  const mcpEnabled = mcpInfo?.data?.enabled === true
+  const mcpEndpoint = mcpInfo?.data?.endpoint || '/mcp'
+  const mcpToken = mcpInfo?.data?.token || ''
+  const fullEndpoint = mcpEndpoint.startsWith('http')
+    ? mcpEndpoint
+    : `${buildOrigin(platformSettings.ip)}${mcpEndpoint}`
+  const cliCommand = `videosim mcp --endpoint ${fullEndpoint}`
+  const maskedToken = mcpToken
+    ? `${mcpToken.slice(0, 6)}${'•'.repeat(Math.max(8, Math.min(20, mcpToken.length - 10)))}${mcpToken.slice(-4)}`
+    : ''
+
+  const matchedNic = interfaces.some(iface => iface.ip === ip.trim()) ? ip.trim() : ''
+
+  async function savePlatform(event: FormEvent) {
+    event.preventDefault()
+    if (platformBusy) return
+    setPlatformError('')
+    setPlatformBusy(true)
+    try {
+      const saved = await api.savePlatformSettings({ ip: ip.trim() })
+      onPlatformSaved(saved)
+    } catch (err) {
+      setPlatformError(errorMessage(err))
+    } finally {
+      setPlatformBusy(false)
+    }
+  }
+
+  async function saveGb(event: FormEvent) {
+    event.preventDefault()
+    if (gbBusy) return
+    setGbError('')
+    const host = upstreamHost.trim()
+    const portNum = upstreamPort.trim() ? Number(upstreamPort.trim()) : DEFAULT_GB_PORT
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setGbError('端口须在 1–65535 之间')
+      return
+    }
+    setGbBusy(true)
+    try {
+      const saved = await api.saveGbSettings({
+        upstream_host: host,
+        upstream_port: portNum,
+        upstream: host ? `${host}:${portNum}` : '',
+        platform_id: platformId.trim() || DEFAULT_GB_PLATFORM_ID,
+        domain: domain.trim(),
+        password: password.trim(),
+        transport,
+      })
+      onGbSaved(saved)
+    } catch (err) {
+      setGbError(errorMessage(err))
+    } finally {
+      setGbBusy(false)
+    }
+  }
+
+  async function toggleMcp(next: boolean) {
+    if (mcpBusy) return
+    setMcpError('')
+    setMcpBusy(next ? 'enable' : 'disable')
+    try {
+      const saved = await api.updateMcpSettings({ enabled: next })
+      onMcpUpdated(saved, next ? '已开启 MCP' : '已关闭 MCP')
+    } catch (err) {
+      setMcpError(errorMessage(err))
+    } finally {
+      setMcpBusy('')
+    }
+  }
+
+  async function regenerateToken() {
+    if (mcpBusy) return
+    setMcpError('')
+    setMcpBusy('regen')
+    try {
+      const saved = await api.updateMcpSettings({ enabled: true, regenerate_token: true })
+      setShowToken(true)
+      onMcpUpdated(saved, '已重置 MCP 令牌')
+    } catch (err) {
+      setMcpError(errorMessage(err))
+    } finally {
+      setMcpBusy('')
+    }
+  }
+
+  return (
+    <div className="settings-grid">
+      <div className="settings-col">
+        <form className="settings-section" onSubmit={savePlatform} noValidate>
+          <h2 className="settings-section-title">平台地址</h2>
+          <div className="settings-group">
+            <div className="settings-row">
+              <label htmlFor="settings-nic-select" className="settings-row-label">
+                网卡地址
+              </label>
+              <div className="settings-row-control">
+                <select
+                  id="settings-nic-select"
+                  className="mono"
+                  disabled={platformBusy || loadingNics}
+                  value={matchedNic}
+                  onChange={e => {
+                    if (e.target.value) {
+                      setIp(e.target.value)
+                      if (platformError) setPlatformError('')
+                    }
+                  }}
+                >
+                  <option value="">
+                    {interfaces.length > 0 ? '从网卡选择' : '读取中…'}
+                  </option>
+                  {interfaces.map(iface => (
+                    <option key={`${iface.name}-${iface.ip}`} value={iface.ip}>
+                      {iface.ip} ({iface.name})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-icon sm"
+                  aria-label="刷新网卡"
+                  disabled={loadingNics}
+                  onClick={loadInterfaces}
+                >
+                  <RefreshCw size={14} className={loadingNics ? 'spin' : undefined} />
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-platform-ip" className="settings-row-label">
+                IP / 主机名
+              </label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-platform-ip"
+                  type="text"
+                  spellCheck={false}
+                  className="mono"
+                  disabled={platformBusy}
+                  value={ip}
+                  placeholder="127.0.0.1"
+                  onChange={e => {
+                    setIp(e.target.value)
+                    if (platformError) setPlatformError('')
+                  }}
+                />
+                {ip.trim() && (
+                  <button
+                    type="button"
+                    className="btn-icon sm"
+                    aria-label="重置"
+                    disabled={platformBusy}
+                    onClick={() => setIp('')}
+                  >
+                    <RotateCcw size={14} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {platformError && (
+              <div className="settings-row">
+                <Notice>{platformError}</Notice>
+              </div>
+            )}
+
+            <div className="settings-foot">
+              <button type="submit" className="btn primary sm" disabled={platformBusy}>
+                <Save size={13} />
+                <span>{platformBusy ? '保存中…' : '保存'}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <section className="settings-section" aria-label="MCP 服务">
+          <h2 className="settings-section-title">MCP 服务</h2>
+          <div className="settings-group">
+            <div className="settings-row">
+              <span className="settings-row-label">启用服务</span>
+              <div className="settings-row-control">
+                <AppleSwitch
+                  checked={mcpEnabled}
+                  disabled={Boolean(mcpBusy)}
+                  label="启用 MCP 服务"
+                  onChange={next => void toggleMcp(next)}
+                />
+              </div>
+            </div>
+
+            {mcpError && (
+              <div className="settings-row">
+                <Notice>{mcpError}</Notice>
+              </div>
+            )}
+
+            <div className="settings-row">
+              <span className="settings-row-label">HTTP 端点</span>
+              <div className="settings-row-control">
+                <CopyChip value={fullEndpoint} prominent />
+              </div>
+            </div>
+
+            {mcpEnabled && mcpToken && (
+              <div className="settings-row">
+                <span className="settings-row-label">Bearer 令牌</span>
+                <div className="settings-row-control">
+                  <CopyChip
+                    value={mcpToken}
+                    display={showToken ? mcpToken : maskedToken}
+                    prominent
+                  />
+                  <button
+                    type="button"
+                    className="btn-icon sm"
+                    aria-label={showToken ? '隐藏' : '显示'}
+                    disabled={Boolean(mcpBusy)}
+                    onClick={() => setShowToken(v => !v)}
+                  >
+                    {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon sm"
+                    aria-label="重置令牌"
+                    disabled={Boolean(mcpBusy)}
+                    onClick={() => void regenerateToken()}
+                  >
+                    <RefreshCw size={14} className={mcpBusy === 'regen' ? 'spin' : undefined} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="settings-row">
+              <span className="settings-row-label">Stdio 命令</span>
+              <div className="settings-row-control">
+                <CopyChip value={cliCommand} prominent />
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="settings-col">
+        <form className="settings-section" onSubmit={saveGb} noValidate>
+          <h2 className="settings-section-title">GB28181 全局上级平台</h2>
+          <div className="settings-group">
+            <div className="settings-row">
+              <label htmlFor="settings-gb-host" className="settings-row-label">上级地址</label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-gb-host"
+                  type="text"
+                  spellCheck={false}
+                  className="mono"
+                  disabled={gbBusy}
+                  value={upstreamHost}
+                  placeholder="192.168.1.10"
+                  onChange={e => setUpstreamHost(e.target.value)}
+                />
+                <input
+                  aria-label="上级端口"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  step={1}
+                  className="mono"
+                  style={{ width: 96, flexShrink: 0 }}
+                  disabled={gbBusy}
+                  value={upstreamPort}
+                  placeholder={String(DEFAULT_GB_PORT)}
+                  onChange={e => setUpstreamPort(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-gb-platform" className="settings-row-label">
+                服务器 SIP 编号
+              </label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-gb-platform"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={20}
+                  spellCheck={false}
+                  className="mono"
+                  disabled={gbBusy}
+                  value={platformId}
+                  placeholder={DEFAULT_GB_PLATFORM_ID}
+                  onChange={e => setPlatformId(e.target.value.replace(/\D/g, '').slice(0, 20))}
+                />
+                <span className={`char-count${platformId.length === 20 ? ' valid' : ''}`}>
+                  {platformId.length}/20
+                </span>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-gb-domain" className="settings-row-label">SIP 域</label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-gb-domain"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={10}
+                  spellCheck={false}
+                  className="mono"
+                  disabled={gbBusy}
+                  value={domain}
+                  placeholder={platformId.length >= 10 ? platformId.slice(0, 10) : '3402000000'}
+                  onChange={e => setDomain(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-gb-pass" className="settings-row-label">SIP 密码</label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-gb-pass"
+                  type={showPass ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  disabled={gbBusy}
+                  value={password}
+                  placeholder="可选"
+                  onChange={e => setPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-icon sm"
+                  aria-label={showPass ? '隐藏' : '显示'}
+                  onClick={() => setShowPass(v => !v)}
+                >
+                  {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <span className="settings-row-label">默认协议</span>
+              <div className="settings-row-control">
+                <SegmentedControl
+                  ariaLabel="默认连接协议"
+                  disabled={gbBusy}
+                  value={transport}
+                  onChange={setTransport}
+                  options={[
+                    { value: 'udp', label: 'UDP' },
+                    { value: 'tcp', label: 'TCP' },
+                  ]}
+                />
+              </div>
+            </div>
+
+            {gbError && (
+              <div className="settings-row">
+                <Notice>{gbError}</Notice>
+              </div>
+            )}
+
+            <div className="settings-foot">
+              <button type="submit" className="btn primary sm" disabled={gbBusy}>
+                <Save size={13} />
+                <span>{gbBusy ? '保存中…' : '保存'}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}

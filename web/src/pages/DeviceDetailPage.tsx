@@ -1,5 +1,18 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, BellRing, ChevronDown, LoaderCircle, Pencil, Play, Save, Server, Square, Trash2, Zap } from 'lucide-react'
+import {
+  ArrowLeft,
+  BellRing,
+  ChevronDown,
+  LoaderCircle,
+  Pencil,
+  Play,
+  Radio,
+  Save,
+  Server,
+  Square,
+  Trash2,
+  Zap,
+} from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   api,
@@ -8,7 +21,9 @@ import {
   type DriverAction,
   deviceStatus,
   errorMessage,
+  formatBitrate,
   formatBytes,
+  formatDurationSince,
   type GbSettings,
   isObject,
   type ItcEventRecord,
@@ -16,6 +31,8 @@ import {
   type MediaFileInfo,
   type Readout,
 } from '../api'
+import { SchemaForm } from '../components/SchemaForm'
+import { CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
 import {
   buildSchemaPayload,
   formatConfigEntries,
@@ -33,8 +50,6 @@ import {
   parseItcEvents,
   parseSchemaFields,
 } from '../schema'
-import { SchemaForm } from './SchemaForm'
-import { CopyChip, Notice, ProtocolTag, StatusBadge } from './ui'
 
 interface DeviceDetailPageProps {
   drivers: Driver[]
@@ -154,7 +169,7 @@ export function DeviceDetailPage({
     try {
       await api.remove(device.id)
       onNotify(`已删除 ${device.name}`)
-      navigate('/', { replace: true })
+      navigate('/devices', { replace: true })
     } catch (err) {
       onNotify(errorMessage(err), 'error')
       setBusy('')
@@ -198,35 +213,35 @@ export function DeviceDetailPage({
 
   if (!readout) {
     return (
-      <main className="main">
-        <Link to="/" className="back-link">
+      <>
+        <Link to="/devices" className="back-btn">
           <ArrowLeft size={15} />
-          <span>返回设备列表</span>
+          <span>设备管理</span>
         </Link>
-        <section className="surface">
-          <div className="empty-state" role="status">
+        <section className="card">
+          <div className="empty-box" role="status">
             <LoaderCircle size={20} className="spin" />
-            <span>正在加载设备详情…</span>
+            <span>加载中…</span>
           </div>
         </section>
-      </main>
+      </>
     )
   }
 
   if (readout.error || !device) {
     return (
-      <main className="main">
-        <Link to="/" className="back-link">
+      <>
+        <Link to="/devices" className="back-btn">
           <ArrowLeft size={15} />
-          <span>返回设备列表</span>
+          <span>设备管理</span>
         </Link>
-        <section className="surface">
-          <div className="empty-state">
+        <section className="card">
+          <div className="empty-box">
             <Notice>{readout.error || '设备不存在'}</Notice>
-            <Link to="/" className="btn secondary sm">返回设备列表</Link>
+            <Link to="/devices" className="btn secondary sm">返回设备列表</Link>
           </div>
         </section>
-      </main>
+      </>
     )
   }
 
@@ -247,7 +262,7 @@ export function DeviceDetailPage({
   const streamUrls = Array.isArray(detailObj?.stream_urls)
     ? detailObj.stream_urls.filter((v): v is string => typeof v === 'string')
     : []
-  const activeGbStreams = parseGbStreams(details)
+  const activeStreams = parseGbStreams(details)
   const gbPresets = parseGbPresets(details)
   const itcEvents = parseItcEvents(details)
   const connectedPeers = parseConnectedPeers(details)
@@ -258,7 +273,6 @@ export function DeviceDetailPage({
     : typeof device.config?.channels === 'number'
       ? device.config.channels
       : 1
-  const mediaLabel = formatMediaName(detailObj?.media_file ?? device.config?.media_file)
 
   const detailEntries = formatDetailEntries(details).filter(
     e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls'].includes(e.key),
@@ -267,22 +281,22 @@ export function DeviceDetailPage({
   const actions = driver?.actions ?? []
 
   return (
-    <main className="main">
-      <div className="detail-header">
-        <div className="detail-header-left">
-          <Link to="/" className="back-link">
+    <>
+      <div className="detail-topbar">
+        <div className="detail-topbar-left">
+          <Link to="/devices" className="back-btn">
             <ArrowLeft size={15} />
-            <span>返回设备列表</span>
+            <span>设备管理</span>
           </Link>
-          <div className="detail-title-row">
+          <div className="detail-heading">
             <h1>{device.name}</h1>
             <ProtocolTag driverId={device.driver} driver={driver} />
             <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
           </div>
-          <code className="muted-code">{device.id}</code>
+          <code className="detail-id">{device.id}</code>
         </div>
 
-        <div className="detail-header-actions">
+        <div className="row-actions">
           {isRunningOrStarting ? (
             <button
               type="button"
@@ -290,8 +304,8 @@ export function DeviceDetailPage({
               disabled={Boolean(busy)}
               onClick={() => void handleStop()}
             >
-              <Square size={13} />
-              <span>{busy === 'stop' ? '停止中…' : '停止'}</span>
+              <Square size={12} />
+              <span>{busy === 'stop' ? '停止中' : '停止'}</span>
             </button>
           ) : (
             <button
@@ -300,8 +314,8 @@ export function DeviceDetailPage({
               disabled={Boolean(busy)}
               onClick={() => void handleStart()}
             >
-              <Play size={13} />
-              <span>{busy === 'start' ? '启动中…' : '启动'}</span>
+              <Play size={12} />
+              <span>{busy === 'start' ? '启动中' : '启动'}</span>
             </button>
           )}
 
@@ -312,8 +326,8 @@ export function DeviceDetailPage({
               disabled={Boolean(busy)}
               onClick={startEdit}
             >
-              <Pencil size={13} />
-              <span>编辑配置</span>
+              <Pencil size={12} />
+              <span>编辑</span>
             </button>
           )}
 
@@ -321,11 +335,11 @@ export function DeviceDetailPage({
             <div className="confirm-inline">
               <button
                 type="button"
-                className="btn danger solid sm"
+                className="btn danger-solid sm"
                 disabled={Boolean(busy)}
                 onClick={() => void handleDelete()}
               >
-                {busy === 'delete' ? '删除中…' : '确认删除'}
+                {busy === 'delete' ? '删除中' : '确认删除'}
               </button>
               <button
                 type="button"
@@ -352,163 +366,152 @@ export function DeviceDetailPage({
 
       <div className="detail-grid">
         <div className="detail-col">
-          <section className="detail-card">
-            <div className="detail-card-head">
-              <h2>
-                <Server size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
-                已连接服务器 ({connectedPeers.length})
+          <section className="card">
+            <div className="card-head">
+              <h2 className="card-title">
+                <Radio size={15} style={{ color: 'var(--accent)' }} />
+                实时推流
+                <span className="sub-tag mono">{activeStreams.length}</span>
+              </h2>
+              <StatusBadge
+                tone={activeStreams.length > 0 ? 'good' : 'muted'}
+                label={activeStreams.length > 0 ? `${activeStreams.length} 路推流中` : '空闲'}
+                pulse={activeStreams.length > 0}
+              />
+            </div>
+            <div className="card-body">
+              {activeStreams.length > 0 ? (
+                <div className="stream-card-list">
+                  {activeStreams.map(stream => (
+                    <div key={stream.call_id} className="stream-card">
+                      <div className="stream-card-head">
+                        <div className="cell-stack">
+                          <span className={`stream-type-pill ${stream.stream_type.toLowerCase()}`}>
+                            {formatStreamType(stream.stream_type)}
+                          </span>
+                          <span className="sub-tag mono">{stream.protocol}</span>
+                          {(stream.paused || Math.abs(stream.speed - 1) >= 0.01) && (
+                            <span className="sub-tag mono">
+                              {formatStreamSpeed(stream.speed, stream.paused)}
+                            </span>
+                          )}
+                        </div>
+                        <span className="sub-tag mono">
+                          {stream.frames_sent.toLocaleString()} 帧 · {formatBytes(stream.bytes_sent)} · {formatDurationSince(stream.started_at_ms)}
+                        </span>
+                      </div>
+
+                      <dl className="kv-list">
+                        <div className="kv-row">
+                          <dt>推流目标</dt>
+                          <dd><CopyChip value={stream.destination} /></dd>
+                        </div>
+                        <div className="kv-row">
+                          <dt>通道 / 路径</dt>
+                          <dd><CopyChip value={stream.channel_id} /></dd>
+                        </div>
+                        {stream.ssrc && (
+                          <div className="kv-row">
+                            <dt>SSRC</dt>
+                            <dd><CopyChip value={stream.ssrc} /></dd>
+                          </div>
+                        )}
+                        <div className="kv-row">
+                          <dt>码流</dt>
+                          <dd className="mono">
+                            {formatMediaName(stream.media_file)} · {stream.codec} · {stream.fps}fps · {formatBitrate(stream.bitrate_kbps)}
+                          </dd>
+                        </div>
+                        {(stream.start_time || stream.end_time) && (
+                          <div className="kv-row">
+                            <dt>录像时段</dt>
+                            <dd className="mono">
+                              {stream.start_time ?? '—'} ~ {stream.end_time ?? '—'}
+                            </dd>
+                          </div>
+                        )}
+                      </dl>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty-inline">{isRunningOrStarting ? '暂无活跃推流' : '设备未启动'}</p>
+              )}
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <h2 className="card-title">
+                <Server size={15} style={{ color: 'var(--accent)' }} />
+                已连接主机
+                <span className="sub-tag mono">{connectedPeers.length}</span>
               </h2>
               <StatusBadge
                 tone={connectedPeers.some(p => p.active) ? 'good' : 'muted'}
-                label={
-                  uniqueServerIps.length > 0
-                    ? `${uniqueServerIps.length} 台服务器 · ${connectedPeers.length} 个连接`
-                    : '暂无连接'
-                }
+                label={uniqueServerIps.length > 0 ? `${uniqueServerIps.length} 台` : '无连接'}
               />
             </div>
-            <div className="detail-card-body">
+            <div className="card-body">
               {connectedPeers.length > 0 ? (
                 <div className="peer-list">
                   {connectedPeers.map((peer, idx) => (
                     <div key={`${peer.remote_addr}-${peer.protocol}-${idx}`} className="peer-row">
-                      <div className="peer-row-main">
+                      <div className="peer-main">
                         <span
-                          className={`mini-dot ${peer.active ? 'good' : 'muted'}`}
-                          title={peer.active ? '活跃连接' : '近期访问'}
-                          aria-hidden="true"
+                          className={`status-dot${peer.active ? '' : ''}`}
+                          style={{ color: peer.active ? 'var(--green)' : 'var(--ink-tertiary)' }}
                         />
                         <CopyChip value={peer.remote_addr} />
                         <span className="sub-tag mono">{peer.protocol}</span>
-                        <span className="peer-role">{peer.role}</span>
+                        <span>{peer.role}</span>
                       </div>
-                      <div className="peer-row-meta mono">
+                      <div className="peer-meta mono">
                         {peer.detail && <span>{peer.detail}</span>}
-                        {peer.last_seen_ms > 0 && (
-                          <span>最近活动 {formatEventTime(peer.last_seen_ms)}</span>
-                        )}
+                        {peer.last_seen_ms > 0 && <span>{formatEventTime(peer.last_seen_ms)}</span>}
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="empty-inline">
-                  {isRunningOrStarting
-                    ? '当前暂无外部服务器连接此设备'
-                    : '设备未启动'}
-                </p>
+                <p className="empty-inline">{isRunningOrStarting ? '暂无连接' : '设备未启动'}</p>
               )}
             </div>
           </section>
 
-          {device.driver === 'gb28181' && (
-            <section className="detail-card">
-              <div className="detail-card-head">
-                <h2>向服务器推流 ({activeGbStreams.length})</h2>
-                <StatusBadge
-                  tone={activeGbStreams.length > 0 ? 'good' : 'muted'}
-                  label={activeGbStreams.length > 0 ? `${activeGbStreams.length} 路推流中` : '当前空闲'}
-                />
-              </div>
-              <div className="detail-card-body">
-                {activeGbStreams.length > 0 ? (
-                  <div className="stream-card-list">
-                    {activeGbStreams.map(stream => (
-                      <div key={stream.call_id} className="stream-card">
-                        <div className="stream-card-head">
-                          <div className="stream-card-badges">
-                            <span className={`stream-type-tag ${stream.stream_type.toLowerCase()}`}>
-                              {formatStreamType(stream.stream_type)}
-                            </span>
-                            <span className="sub-tag mono">{stream.protocol}</span>
-                            {(stream.paused || Math.abs(stream.speed - 1) >= 0.01) && (
-                              <span className={`speed-tag${stream.paused ? ' paused' : ''}`}>
-                                {formatStreamSpeed(stream.speed, stream.paused)}
-                              </span>
-                            )}
-                          </div>
-                          <span className="stream-stats mono">
-                            {stream.frames_sent} 帧 · {formatBytes(stream.bytes_sent)}
-                          </span>
-                        </div>
-
-                        <dl className="kv-list">
-                          <div className="kv-row">
-                            <dt>推流目标</dt>
-                            <dd><CopyChip value={stream.destination} /></dd>
-                          </div>
-                          <div className="kv-row">
-                            <dt>通道编码</dt>
-                            <dd><CopyChip value={stream.channel_id} /></dd>
-                          </div>
-                          <div className="kv-row">
-                            <dt>SSRC</dt>
-                            <dd><CopyChip value={stream.ssrc} /></dd>
-                          </div>
-                          <div className="kv-row">
-                            <dt>码流内容</dt>
-                            <dd className="mono">
-                              {formatMediaName(stream.media_file)} · {stream.codec} · {stream.fps}fps · {stream.bitrate_kbps}kbps
-                            </dd>
-                          </div>
-                          {(stream.start_time || stream.end_time) && (
-                            <div className="kv-row">
-                              <dt>录像时间段</dt>
-                              <dd className="mono">
-                                {stream.start_time ?? '—'} ~ {stream.end_time ?? '—'}
-                              </dd>
-                            </div>
-                          )}
-                        </dl>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="empty-inline">
-                    {isRunningOrStarting
-                      ? `暂无活跃推流，等待上级平台点播或录像回放（媒体源：${mediaLabel}）`
-                      : `设备未启动（媒体源：${mediaLabel}）`}
-                  </p>
-                )}
-              </div>
-            </section>
-          )}
-
           {device.driver === 'gb28181' && gbPresets.length > 0 && (
-            <section className="detail-card">
-              <div className="detail-card-head">
-                <h2>
-                  预置位 ({gbPresets.reduce((sum, ch) => sum + ch.presets.length, 0)})
+            <section className="card">
+              <div className="card-head">
+                <h2 className="card-title">
+                  预置位
+                  <span className="sub-tag mono">
+                    {gbPresets.reduce((sum, ch) => sum + ch.presets.length, 0)}
+                  </span>
                 </h2>
               </div>
-              <div className="detail-card-body">
-                <div className="preset-channel-list">
-                  {gbPresets.map(ch => (
-                    <div key={ch.channel_id} className="preset-channel-block">
-                      {gbPresets.length > 1 && (
-                        <div className="preset-channel-head mono">{ch.channel_id}</div>
-                      )}
-                      {ch.presets.length > 0 ? (
-                        <div className="preset-chip-list">
-                          {ch.presets.map(preset => {
-                            const isActive = ch.active_preset === preset.id
-                            return (
-                              <span
-                                key={preset.id}
-                                className={`preset-chip${isActive ? ' active' : ''}`}
-                              >
-                                <span className="preset-id mono">#{preset.id}</span>
-                                <span>{preset.name}</span>
-                              </span>
-                            )
-                          })}
-                        </div>
-                      ) : (
-                        <p className="empty-inline">暂无预置位</p>
-                      )}
-                    </div>
-                  ))}
-                </div>
+              <div className="card-body">
+                {gbPresets.map(ch => (
+                  <div key={ch.channel_id} style={{ marginBottom: gbPresets.length > 1 ? 12 : 0 }}>
+                    {gbPresets.length > 1 && (
+                      <div className="event-group-title mono">{ch.channel_id}</div>
+                    )}
+                    {ch.presets.length > 0 ? (
+                      <div className="preset-list">
+                        {ch.presets.map(preset => (
+                          <span
+                            key={preset.id}
+                            className={`preset-chip${ch.active_preset === preset.id ? ' active' : ''}`}
+                          >
+                            <span className="mono">#{preset.id}</span>
+                            <span>{preset.name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="empty-inline">暂无预置位</p>
+                    )}
+                  </div>
+                ))}
               </div>
             </section>
           )}
@@ -526,35 +529,44 @@ export function DeviceDetailPage({
           )}
 
           {(xaddr || sdkUrl || streamUrl) && (
-            <section className="detail-card">
-              <h2>接入地址</h2>
-              <div className="detail-card-body">
-                {sdkUrl && (
-                  <div className="field">
-                    <label>ItcNetTVSDK 地址</label>
-                    <CopyChip value={sdkUrl} prominent />
-                  </div>
-                )}
-                {xaddr && (
-                  <div className="field">
-                    <label>ONVIF 服务地址</label>
-                    <CopyChip value={xaddr} prominent />
-                  </div>
-                )}
-                {streamUrl && (
-                  <div className="field">
-                    <label>RTSP 播放地址</label>
-                    <CopyChip value={streamUrl} prominent />
-                  </div>
-                )}
+            <section className="card">
+              <div className="card-head">
+                <h2 className="card-title">接入地址</h2>
+              </div>
+              <div className="card-body">
+                <div className="form-section">
+                  {sdkUrl && (
+                    <div className="field">
+                      <label>ItcNetTVSDK</label>
+                      <CopyChip value={sdkUrl} prominent />
+                    </div>
+                  )}
+                  {xaddr && (
+                    <div className="field">
+                      <label>ONVIF</label>
+                      <CopyChip value={xaddr} prominent />
+                    </div>
+                  )}
+                  {streamUrl && (
+                    <div className="field">
+                      <label>RTSP</label>
+                      <CopyChip value={streamUrl} prominent />
+                    </div>
+                  )}
+                </div>
               </div>
             </section>
           )}
 
           {(channelIds.length > 1 || streamUrls.length > 1) && (
-            <section className="detail-card">
-              <h2>通道列表 ({Math.max(channelIds.length, streamUrls.length)})</h2>
-              <div className="detail-card-body">
+            <section className="card">
+              <div className="card-head">
+                <h2 className="card-title">
+                  通道
+                  <span className="sub-tag mono">{Math.max(channelIds.length, streamUrls.length)}</span>
+                </h2>
+              </div>
+              <div className="card-body">
                 <dl className="kv-list">
                   {(channelIds.length > 1 ? channelIds : streamUrls).map((val, idx) => (
                     <div key={val} className="kv-row">
@@ -566,10 +578,14 @@ export function DeviceDetailPage({
               </div>
             </section>
           )}
+        </div>
 
-          <section className="detail-card">
-            <h2>运行状态</h2>
-            <div className="detail-card-body">
+        <div className="detail-col">
+          <section className="card">
+            <div className="card-head">
+              <h2 className="card-title">运行状态</h2>
+            </div>
+            <div className="card-body">
               {detailEntries.length > 0 ? (
                 <dl className="kv-list">
                   {detailEntries.map(entry => (
@@ -588,14 +604,14 @@ export function DeviceDetailPage({
                   ))}
                 </dl>
               ) : (
-                <p className="empty-inline">{isRunningOrStarting ? '运行正常' : '设备未启动'}</p>
+                <p className="empty-inline">{isRunningOrStarting ? '运行中' : '已停止'}</p>
               )}
             </div>
           </section>
 
-          <section className="detail-card">
-            <div className="detail-card-head">
-              <h2>设备配置</h2>
+          <section className="card">
+            <div className="card-head">
+              <h2 className="card-title">设备配置</h2>
               {!editing && driver && (
                 <button type="button" className="btn ghost xs" onClick={startEdit}>
                   <Pencil size={12} />
@@ -603,9 +619,9 @@ export function DeviceDetailPage({
                 </button>
               )}
             </div>
-            <div className="detail-card-body">
+            <div className="card-body">
               {editing ? (
-                <form className="drawer-edit-form" onSubmit={e => void handleSave(e)} noValidate>
+                <form className="form-section" onSubmit={e => void handleSave(e)} noValidate>
                   <div className="field">
                     <label htmlFor="detail-edit-name">设备名称</label>
                     <input
@@ -631,7 +647,7 @@ export function DeviceDetailPage({
                     }}
                   />
                   {saveError && <Notice>{saveError}</Notice>}
-                  <div className="drawer-edit-actions">
+                  <div className="row-actions">
                     <button
                       type="button"
                       className="btn secondary sm"
@@ -641,8 +657,8 @@ export function DeviceDetailPage({
                       取消
                     </button>
                     <button type="submit" className="btn primary sm" disabled={busy === 'save'}>
-                      <Save size={14} />
-                      <span>{busy === 'save' ? '保存中…' : isRunningOrStarting ? '保存并重启' : '保存配置'}</span>
+                      <Save size={13} />
+                      <span>{busy === 'save' ? '保存中' : isRunningOrStarting ? '保存并重启' : '保存'}</span>
                     </button>
                   </div>
                 </form>
@@ -666,13 +682,13 @@ export function DeviceDetailPage({
               )}
             </div>
           </section>
-        </div>
 
-        <div className="detail-col">
-          <section className="detail-card">
-            <h2>设备控制</h2>
-            <div className="detail-card-body">
-              {actions.length > 0 ? (
+          {actions.length > 0 && (
+            <section className="card">
+              <div className="card-head">
+                <h2 className="card-title">设备控制</h2>
+              </div>
+              <div className="card-body">
                 <div className="action-list">
                   {actions.map(action => (
                     <ActionRunner
@@ -684,17 +700,15 @@ export function DeviceDetailPage({
                     />
                   ))}
                 </div>
-              ) : (
-                <p className="empty-inline">该协议无额外控制动作</p>
-              )}
-            </div>
-          </section>
+              </div>
+            </section>
+          )}
 
-          <section className="detail-card">
-            <details className="raw-disclosure-card">
+          <section className="card">
+            <details className="raw-disclosure">
               <summary>
                 <ChevronDown size={14} />
-                <span>原始状态数据 (JSON)</span>
+                <span>JSON</span>
               </summary>
               <pre className="raw-json">
                 <code>{jsonText({ config: device.config, state: device.state })}</code>
@@ -703,7 +717,7 @@ export function DeviceDetailPage({
           </section>
         </div>
       </div>
-    </main>
+    </>
   )
 }
 
@@ -833,11 +847,7 @@ function ItcEventSimulator({
       const rec = isObject(res) ? res : undefined
       const delivered = typeof rec?.delivered_listeners === 'number' ? rec.delivered_listeners : 0
       const hex = typeof rec?.command_hex === 'string' ? rec.command_hex : eventType
-      onNotify(
-        delivered > 0
-          ? `已推送 ${label} (${hex})，送达 ${delivered} 个 SDK 监听端`
-          : `已触发 ${label} (${hex})（当前无 SDK 监听连接）`,
-      )
+      onNotify(`${label} (${hex}) · 送达 ${delivered}`)
       onTriggered()
     } catch (err) {
       onNotify(errorMessage(err), 'error')
@@ -847,22 +857,18 @@ function ItcEventSimulator({
   }
 
   return (
-    <section className="detail-card">
-      <div className="detail-card-head">
-        <h2>
-          <BellRing size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
-          模拟事件上报
+    <section className="card">
+      <div className="card-head">
+        <h2 className="card-title">
+          <BellRing size={15} style={{ color: 'var(--accent)' }} />
+          事件上报
         </h2>
         <StatusBadge
           tone={listeners > 0 ? 'good' : 'muted'}
-          label={listeners > 0 ? `${listeners} 个监听连接` : '等待 SDK 订阅'}
+          label={listeners > 0 ? `${listeners} 监听` : '无监听'}
         />
       </div>
-      <div className="detail-card-body">
-        {!running && (
-          <p className="empty-inline">请先启动设备，再点击下方事件按钮向已连接的 ItcNetTVSDK 客户端推送模拟告警。</p>
-        )}
-
+      <div className="card-body">
         <div className="event-toolbar">
           {channels > 1 && (
             <label className="event-param">
@@ -902,9 +908,9 @@ function ItcEventSimulator({
 
         <div className="event-groups">
           {ITC_EVENT_GROUPS.map(group => (
-            <div key={group.title} className="event-group">
+            <div key={group.title}>
               <div className="event-group-title">{group.title}</div>
-              <div className="event-btn-grid">
+              <div className="event-grid">
                 {group.items.map(item => {
                   const k = `${item.key}:${item.label}`
                   const busy = firingKey === k
@@ -912,11 +918,11 @@ function ItcEventSimulator({
                     <button
                       key={k}
                       type="button"
-                      className="event-trigger-btn"
+                      className="event-btn"
                       disabled={!running || Boolean(firingKey)}
                       onClick={() => void fire(item.key, item.label, item.extra)}
                     >
-                      <span>{busy ? '推送中…' : item.label}</span>
+                      <span>{busy ? '发送中' : item.label}</span>
                       <span className="event-code mono">{item.code}</span>
                     </button>
                   )
@@ -930,15 +936,13 @@ function ItcEventSimulator({
           className="custom-event-row"
           onSubmit={e => {
             e.preventDefault()
-            if (customCode.trim()) {
-              void fire(customCode.trim(), customCode.trim())
-            }
+            if (customCode.trim()) void fire(customCode.trim(), customCode.trim())
           }}
         >
           <input
             type="text"
             className="mono"
-            placeholder="自定义事件码（如 0x3042 或 mouse_infestation）"
+            placeholder="0x3042"
             value={customCode}
             disabled={!running || Boolean(firingKey)}
             onChange={e => setCustomCode(e.target.value)}
@@ -949,26 +953,24 @@ function ItcEventSimulator({
             disabled={!running || Boolean(firingKey) || !customCode.trim()}
           >
             <Zap size={13} />
-            <span>推送自定义</span>
+            <span>触发</span>
           </button>
         </form>
 
         {recentEvents.length > 0 && (
           <div className="event-history">
-            <div className="event-group-title">最近推送记录 ({recentEvents.length})</div>
-            <div className="event-history-list">
-              {recentEvents.slice(0, 8).map(ev => (
-                <div key={ev.seq} className="event-history-row">
-                  <span className="event-code mono">{ev.command_hex}</span>
-                  <span className="event-history-label">{ev.label}</span>
-                  {ev.detail && <span className="sub-tag">{ev.detail}</span>}
-                  <span className="sub-tag mono">CH{String(ev.channel).padStart(2, '0')}</span>
-                  <span className="event-history-meta mono">
-                    送达 {ev.delivered_listeners} · {formatEventTime(ev.timestamp_ms)}
-                  </span>
-                </div>
-              ))}
-            </div>
+            <div className="event-group-title">最近记录 ({recentEvents.length})</div>
+            {recentEvents.slice(0, 8).map(ev => (
+              <div key={ev.seq} className="event-history-row">
+                <span className="sub-tag mono">{ev.command_hex}</span>
+                <span>{ev.label}</span>
+                {ev.detail && <span className="sub-tag">{ev.detail}</span>}
+                <span className="sub-tag mono">CH{String(ev.channel).padStart(2, '0')}</span>
+                <span className="event-history-meta mono">
+                  {ev.delivered_listeners} · {formatEventTime(ev.timestamp_ms)}
+                </span>
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -1026,11 +1028,10 @@ function ActionRunner({
             type="button"
             className="btn secondary sm"
             disabled={busy || !running}
-            title={running ? undefined : '请先启动设备'}
             onClick={() => void execute()}
           >
-            <Zap size={13} />
-            <span>{busy ? '执行中…' : '执行'}</span>
+            <Zap size={12} />
+            <span>{busy ? '执行中' : '执行'}</span>
           </button>
         </div>
         {error && <Notice>{error}</Notice>}
@@ -1043,7 +1044,7 @@ function ActionRunner({
                 </span>
               ))
             ) : (
-              <span className="result-chip">执行成功</span>
+              <span className="result-chip">成功</span>
             )}
           </div>
         )}
@@ -1067,15 +1068,10 @@ function ActionRunner({
         }}
       />
       {error && <Notice>{error}</Notice>}
-      <div className="action-submit">
-        <button
-          type="submit"
-          className="btn secondary sm"
-          disabled={busy || !running}
-          title={running ? undefined : '请先启动设备'}
-        >
-          <Zap size={13} />
-          <span>{busy ? '执行中…' : '执行'}</span>
+      <div className="row-actions">
+        <button type="submit" className="btn secondary sm" disabled={busy || !running}>
+          <Zap size={12} />
+          <span>{busy ? '执行中' : '执行'}</span>
         </button>
       </div>
       {result && (
@@ -1087,7 +1083,7 @@ function ActionRunner({
               </span>
             ))
           ) : (
-            <span className="result-chip">执行成功</span>
+            <span className="result-chip">成功</span>
           )}
         </div>
       )}

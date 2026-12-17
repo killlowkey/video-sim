@@ -69,6 +69,27 @@ impl Engine {
         Ok(self.repo.list().await?)
     }
 
+    pub async fn list_all_with_state(&self) -> Result<Vec<DeviceWithState>, Error> {
+        let all = self.repo.list().await?;
+        let lifecycle = self.lifecycle.lock().await;
+        let mut out = Vec::with_capacity(all.len());
+        for spec in all {
+            let state = if let Some(instance) = lifecycle.running.get(&spec.id) {
+                instance.snapshot().await
+            } else {
+                stopped()
+            };
+            out.push(DeviceWithState {
+                id: spec.id,
+                name: spec.name,
+                driver: spec.driver,
+                config: spec.config,
+                state,
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn get_with_state(&self, id: &str) -> Result<DeviceWithState, Error> {
         let spec = self.repo.get(id).await?.ok_or(Error::Missing)?;
         let lifecycle = self.lifecycle.lock().await;
@@ -273,7 +294,10 @@ impl Engine {
             Some(name) => validate_name(&name)?,
             None => existing.name,
         };
-        let next_config = input.config.unwrap_or(existing.config);
+        let next_config = match input.config {
+            Some(cfg) => preserve_pinned_ports(&existing.config, cfg),
+            None => existing.config.clone(),
+        };
         let driver = self
             .registry
             .get(&existing.driver)
@@ -382,6 +406,30 @@ impl Engine {
             }
         }
     }
+}
+
+fn preserve_pinned_ports(existing: &Value, next: Value) -> Value {
+    let (Value::Object(existing_map), Value::Object(mut next_map)) = (existing, next.clone())
+    else {
+        return next;
+    };
+    for key in ["port", "rtsp_port", "local_port"] {
+        let Some(existing_port) = existing_map.get(key).and_then(Value::as_u64) else {
+            continue;
+        };
+        if existing_port == 0 {
+            continue;
+        }
+        let next_unset = match next_map.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::Number(n)) => n.as_u64() == Some(0),
+            _ => false,
+        };
+        if next_unset {
+            next_map.insert(key.to_owned(), Value::from(existing_port));
+        }
+    }
+    Value::Object(next_map)
 }
 
 fn merge_pinned_config(current: &Value, patch: Option<Value>) -> Option<Value> {

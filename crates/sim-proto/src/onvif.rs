@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::rtsp::{RtspServer, spawn_rtsp};
-use crate::{Worker, config, now_unix_ms, runtime};
+use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const MAX_HTTP_BODY: usize = 256 * 1024;
@@ -283,9 +283,8 @@ impl ProtocolDriver for OnvifDriver {
             .resolve(cfg.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
         let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port))
-            .await
-            .map_err(runtime)?;
+        let listener =
+            bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port)).map_err(runtime)?;
         let http_port = listener.local_addr().map_err(runtime)?.port();
         let rtsp = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,
@@ -338,6 +337,11 @@ impl DeviceInstance for OnvifInstance {
                 .cmp(&a.active)
                 .then(b.last_seen_ms.cmp(&a.last_seen_ms))
         });
+        let streams = if stopped {
+            Vec::new()
+        } else {
+            self.rtsp.streams()
+        };
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
@@ -355,6 +359,9 @@ impl DeviceInstance for OnvifInstance {
                 "media_file": self.ctx.profile.clip.id,
                 "fps": self.ctx.profile.fps,
                 "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps(),
+                "streaming": !stopped && !streams.is_empty(),
+                "active_streams": streams.len(),
+                "streams": streams,
                 "connection_count": connections.len(),
                 "connections": connections
             }),

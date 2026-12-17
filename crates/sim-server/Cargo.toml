@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 mime_guess = "2"
 tokio-util = "0.7"
+if-addrs = "0.13"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

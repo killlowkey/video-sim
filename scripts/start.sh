@@ -14,7 +14,7 @@ if [ -f "$script_dir/videosim.env" ]; then
 fi
 
 HOST="${VIDEOSIM_HOST:-127.0.0.1}"
-PORT="${VIDEOSIM_PORT:-8080}"
+PORT="${VIDEOSIM_PORT:-8088}"
 DB="${VIDEOSIM_DB:-$script_dir/data/videosim.db}"
 PID_FILE="${VIDEOSIM_PID_FILE:-$script_dir/data/videosim.pid}"
 LOG_FILE="${VIDEOSIM_LOG_FILE:-$script_dir/data/videosim.log}"
@@ -34,7 +34,7 @@ Commands:
 
 Options (also configurable via videosim.env or env vars):
   --host <ip>        Listen IPv4 address (default: 127.0.0.1, env: VIDEOSIM_HOST)
-  -p, --port <port>  Listen port (default: 8080, env: VIDEOSIM_PORT)
+  -p, --port <port>  Listen port (default: 8088, env: VIDEOSIM_PORT)
   --db <path>        SQLite database path (default: data/videosim.db, env: VIDEOSIM_DB)
   --pid <path>       PID file path (env: VIDEOSIM_PID_FILE)
   --log <path>       Log file path (env: VIDEOSIM_LOG_FILE)

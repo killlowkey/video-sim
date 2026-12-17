@@ -50,7 +50,6 @@ const FIELD_META: Record<string, FieldMeta> = {
   device_id: {
     label: '国标设备编码',
     placeholder: '34020000001320000001',
-    hint: '20 位数字编码',
     mono: true,
     section: 'primary',
   },
@@ -66,13 +65,19 @@ const FIELD_META: Record<string, FieldMeta> = {
   },
   port: {
     label: '监听端口',
-    placeholder: '留空自动分配',
+    placeholder: '自动',
     mono: true,
     section: 'primary',
   },
   rtsp_port: {
-    label: 'RTSP 流端口',
-    placeholder: '留空自动分配',
+    label: 'RTSP 端口',
+    placeholder: '自动',
+    mono: true,
+    section: 'primary',
+  },
+  local_port: {
+    label: '本地 SIP 端口',
+    placeholder: '自动',
     mono: true,
     section: 'primary',
   },
@@ -97,19 +102,18 @@ const FIELD_META: Record<string, FieldMeta> = {
   platform_id: {
     label: '服务器 SIP 编号',
     placeholder: DEFAULT_GB_PLATFORM_ID,
-    hint: `默认 ${DEFAULT_GB_PLATFORM_ID}（20 位数字）`,
     mono: true,
     section: 'gb_override',
   },
   domain: {
     label: 'SIP 域',
-    placeholder: '留空取平台编码前 10 位',
+    placeholder: '自动',
     mono: true,
     section: 'gb_override',
   },
   password: {
-    label: '认证密码',
-    placeholder: '请输入密码',
+    label: '密码',
+    placeholder: '可选',
     secret: true,
   },
   username: {
@@ -137,13 +141,13 @@ const FIELD_META: Record<string, FieldMeta> = {
   },
   fps: {
     label: '帧率 (FPS)',
-    placeholder: '默认按文件帧率',
+    placeholder: '自动',
     mono: true,
     section: 'media',
   },
   bitrate_kbps: {
-    label: '目标码率 (kbps)',
-    placeholder: '留空按原码率',
+    label: '码率 (kbps)',
+    placeholder: '原码率',
     mono: true,
     section: 'media',
   },
@@ -165,10 +169,10 @@ const FIELD_META: Record<string, FieldMeta> = {
   preset: { label: '预置位名称', placeholder: 'Preset_1' },
   preset_id: { label: '预置位编号 (1–255)', placeholder: '1', mono: true },
   name: { label: '预置位名称', placeholder: 'Preset_1' },
-  channel_id: { label: '通道编码（可选）', placeholder: '留空默认首通道', mono: true },
+  channel_id: { label: '通道编码', placeholder: '首通道', mono: true },
   active_preset: { label: '当前预置位', mono: true },
   device_type: { label: '设备类型', section: 'primary' },
-  serial_number: { label: '设备序列号', placeholder: '留空自动生成', mono: true, section: 'primary' },
+  serial_number: { label: '序列号', placeholder: '自动', mono: true, section: 'primary' },
   sdk_url: { label: 'ItcNetTVSDK 地址', mono: true },
   mac_address: { label: 'MAC 地址', mono: true },
   active_sessions: { label: '在线会话数', mono: true },
@@ -258,7 +262,6 @@ export function parseSchemaFields(
     }
 
     const title = typeof prop.title === 'string' && prop.title.trim() ? prop.title.trim() : undefined
-    const description = typeof prop.description === 'string' && prop.description.trim() ? prop.description.trim() : undefined
     const secret = meta?.secret ?? /pass|secret|token/i.test(key)
     const mono = meta?.mono ?? (kind === 'integer' || kind === 'number' || /(^|_)(id|port|ip|host|url|addr|uri)$/i.test(key))
 
@@ -274,13 +277,13 @@ export function parseSchemaFields(
       if (key === 'upstream' && gbGlobal.upstream) placeholder = `跟随全局 (${gbGlobal.upstream})`
       if (key === 'platform_id' && gbGlobal.platform_id) placeholder = `默认 (${gbGlobal.platform_id})`
       if (key === 'domain' && gbGlobal.domain) placeholder = `跟随全局 (${gbGlobal.domain})`
-      if (key === 'password' && gbGlobal.password) placeholder = '留空跟随全局密码'
+      if (key === 'password' && gbGlobal.password) placeholder = '跟随全局'
     }
     if (driverId === 'onvif' && key === 'port') {
-      placeholder = '留空自动分配（如 8000）'
+      placeholder = '自动'
     }
     if (driverId === 'itc_nettv' && key === 'port') {
-      placeholder = '留空自动分配（如 8080）'
+      placeholder = '自动'
     }
 
     return {
@@ -293,7 +296,7 @@ export function parseSchemaFields(
       kind,
       required: requiredSet.has(key),
       placeholder,
-      hint: meta?.hint ?? description,
+      hint: undefined,
       defaultValue: prop.default,
       enumValues,
       minimum: typeof prop.minimum === 'number' ? prop.minimum : undefined,
@@ -344,7 +347,7 @@ export function initialFormValues(
       values[field.key] = gbGlobal?.platform_id || (typeof field.defaultValue === 'string' ? field.defaultValue : DEFAULT_GB_PLATFORM_ID)
     } else if (field.key === 'upstream_port') {
       values[field.key] = String(gbGlobal?.upstream_port || field.defaultValue || DEFAULT_GB_PORT)
-    } else if ((field.key === 'port' || field.key === 'rtsp_port') && field.defaultValue === 0) {
+    } else if ((field.key === 'port' || field.key === 'rtsp_port' || field.key === 'local_port') && field.defaultValue === 0) {
       values[field.key] = ''
     } else if (field.defaultValue !== undefined) {
       values[field.key] = String(field.defaultValue)
@@ -371,7 +374,7 @@ export function formValuesFromConfig(fields: SchemaField[], config: JsonObject, 
     if (val === undefined || val === null) continue
     if (field.kind === 'boolean') {
       values[field.key] = Boolean(val)
-    } else if ((field.key === 'port' || field.key === 'rtsp_port') && val === 0) {
+    } else if ((field.key === 'port' || field.key === 'rtsp_port' || field.key === 'local_port') && val === 0) {
       values[field.key] = ''
     } else if (field.kind === 'object' && field.children && isObject(val)) {
       values[field.key] = formValuesFromConfig(field.children, val, gbGlobal)
@@ -578,7 +581,7 @@ export function formatConfigEntries(config: JsonObject): DisplayEntry[] {
   const entries: DisplayEntry[] = []
   for (const [key, value] of Object.entries(config)) {
     if (value === undefined || value === null || value === '') continue
-    if ((key === 'port' || key === 'rtsp_port') && value === 0) {
+    if ((key === 'port' || key === 'rtsp_port' || key === 'local_port') && value === 0) {
       entries.push({ key, label: fieldLabel(key), value: '自动分配' })
       continue
     }

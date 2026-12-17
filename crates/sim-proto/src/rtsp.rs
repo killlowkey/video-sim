@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{
     BUILTIN_ID, MediaLibrary, RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RtpPacketizer, StreamProfile,
@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-use crate::{Worker, config, now_unix_ms, runtime};
+use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
 const MAX_CLIENTS: usize = 32;
 const MAX_HEADER: usize = 8192;
@@ -68,10 +68,43 @@ impl Config {
     }
 }
 
+#[derive(Clone, Serialize)]
+pub(crate) struct RtspStreamSnapshot {
+    pub(crate) call_id: String,
+    pub(crate) channel_id: String,
+    pub(crate) stream_type: &'static str,
+    pub(crate) protocol: &'static str,
+    pub(crate) destination: String,
+    pub(crate) ssrc: String,
+    pub(crate) codec: &'static str,
+    pub(crate) media_file: String,
+    pub(crate) fps: u32,
+    pub(crate) bitrate_kbps: u32,
+    pub(crate) speed: f64,
+    pub(crate) paused: bool,
+    pub(crate) frames_sent: u64,
+    pub(crate) bytes_sent: u64,
+    pub(crate) started_at_ms: u64,
+}
+
+struct RtspLiveStream {
+    call_id: String,
+    channel_id: String,
+    destination: String,
+    ssrc: String,
+    media_file: String,
+    fps: u32,
+    bitrate_kbps: u32,
+    started_at_ms: u64,
+    frames_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+}
+
 #[derive(Default)]
 struct RtspPeers {
     next_id: AtomicU64,
     active: Mutex<BTreeMap<u64, ConnectedPeer>>,
+    streams: Mutex<BTreeMap<u64, Arc<RtspLiveStream>>>,
 }
 
 impl RtspPeers {
@@ -106,12 +139,73 @@ impl RtspPeers {
         }
     }
 
+    fn start_stream(
+        &self,
+        id: u64,
+        call_id: String,
+        channel_id: String,
+        ssrc: u32,
+        profile: &StreamProfile,
+    ) -> Arc<RtspLiveStream> {
+        let destination = self
+            .active
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| p.remote_addr.clone())
+            .unwrap_or_default();
+        let entry = Arc::new(RtspLiveStream {
+            call_id,
+            channel_id,
+            destination,
+            ssrc: format!("{ssrc:08X}"),
+            media_file: profile.clip.id.clone(),
+            fps: profile.fps,
+            bitrate_kbps: profile.effective_bitrate_kbps(),
+            started_at_ms: now_unix_ms(),
+            frames_sent: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+        });
+        self.streams.lock().unwrap().insert(id, Arc::clone(&entry));
+        entry
+    }
+
+    fn stop_stream(&self, id: u64) {
+        self.streams.lock().unwrap().remove(&id);
+    }
+
     fn remove(&self, id: u64) {
         self.active.lock().unwrap().remove(&id);
+        self.streams.lock().unwrap().remove(&id);
     }
 
     fn snapshot(&self) -> Vec<ConnectedPeer> {
         self.active.lock().unwrap().values().cloned().collect()
+    }
+
+    fn stream_snapshots(&self) -> Vec<RtspStreamSnapshot> {
+        self.streams
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| RtspStreamSnapshot {
+                call_id: s.call_id.clone(),
+                channel_id: s.channel_id.clone(),
+                stream_type: "Play",
+                protocol: "RTSP/TCP",
+                destination: s.destination.clone(),
+                ssrc: s.ssrc.clone(),
+                codec: "H264",
+                media_file: s.media_file.clone(),
+                fps: s.fps,
+                bitrate_kbps: s.bitrate_kbps,
+                speed: 1.0,
+                paused: false,
+                frames_sent: s.frames_sent.load(Ordering::Relaxed),
+                bytes_sent: s.bytes_sent.load(Ordering::Relaxed),
+                started_at_ms: s.started_at_ms,
+            })
+            .collect()
     }
 }
 
@@ -147,6 +241,10 @@ impl RtspServer {
         self.peers.snapshot()
     }
 
+    pub(crate) fn streams(&self) -> Vec<RtspStreamSnapshot> {
+        self.peers.stream_snapshots()
+    }
+
     pub(crate) async fn stop(&self) -> Result<(), DriverError> {
         self.worker.stop().await
     }
@@ -164,7 +262,7 @@ pub(crate) async fn spawn_rtsp(
     platform: Arc<RwLock<PlatformSettings>>,
 ) -> Result<RtspServer, DriverError> {
     let addr = SocketAddrV4::new(bind_ip, port);
-    let listener = TcpListener::bind(addr).await.map_err(runtime)?;
+    let listener = bind_tcp_v4(addr).map_err(runtime)?;
     let bound_port = listener.local_addr().map_err(runtime)?.port();
     let serve_profile = profile.clone();
     let serve_platform = Arc::clone(&platform);
@@ -247,6 +345,11 @@ impl DeviceInstance for RtspInstance {
         } else {
             self.server.connections()
         };
+        let streams = if stopped {
+            Vec::new()
+        } else {
+            self.server.streams()
+        };
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
@@ -257,6 +360,9 @@ impl DeviceInstance for RtspInstance {
                 "media_file": self.server.profile.clip.id,
                 "fps": self.server.profile.fps,
                 "bitrate_kbps": self.server.profile.effective_bitrate_kbps(),
+                "streaming": !stopped && !streams.is_empty(),
+                "active_streams": streams.len(),
+                "streams": streams,
                 "connection_count": connections.len(),
                 "connections": connections
             }),
@@ -571,6 +677,7 @@ async fn client(
     let (read, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut active_stream: Option<Stream> = None;
+    let mut live_stats: Option<Arc<RtspLiveStream>> = None;
     let mut ticker = interval(profile.frame_period());
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut out = Vec::new();
@@ -586,6 +693,10 @@ async fn client(
                         out.clear();
                         active_stream.as_mut().unwrap().advance(&mut out);
                         write(&mut writer, &out).await?;
+                        if let Some(ref stats) = live_stats {
+                            stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            stats.bytes_sent.fetch_add(out.len() as u64, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -680,6 +791,13 @@ async fn client(
                 respond(&mut writer, cseq, "200 OK", &info, "").await?;
                 if !session.playing {
                     ticker.reset_immediately();
+                    live_stats = Some(peers.start_stream(
+                        peer_id,
+                        session.session.clone(),
+                        target.to_owned(),
+                        session.packetizer.ssrc,
+                        &session.profile,
+                    ));
                 }
                 session.playing = true;
                 peers.update(peer_id, Some("拉流播放"), Some(target.to_owned()));
@@ -695,6 +813,7 @@ async fn client(
                     )
                     .await?;
                     if request.method == "TEARDOWN" {
+                        peers.stop_stream(peer_id);
                         return Ok(());
                     }
                 } else {

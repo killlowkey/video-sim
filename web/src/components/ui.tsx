@@ -1,5 +1,5 @@
-import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Check, CircleCheck, Copy, X } from 'lucide-react'
+import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, Check, CircleCheck, Copy, Plus, Search, X } from 'lucide-react'
 import { type Driver, type StatusTone } from '../api'
 import { protocolMeta } from '../schema'
 
@@ -14,7 +14,85 @@ export function StatusBadge({ tone, label, pulse = false }: { tone: StatusTone; 
 
 export function ProtocolTag({ driverId, driver }: { driverId: string; driver?: Driver }) {
   const { label, tone } = protocolMeta(driverId, driver)
-  return <span className={`proto-tag ${tone}`}>{label}</span>
+  return (
+    <span className={`proto-tag ${tone}`}>
+      <span className={`proto-dot ${tone}`} aria-hidden="true" />
+      <span>{label}</span>
+    </span>
+  )
+}
+
+export function AppleSwitch({
+  checked,
+  pending = false,
+  disabled = false,
+  label,
+  onChange,
+}: {
+  checked: boolean
+  pending?: boolean
+  disabled?: boolean
+  label: string
+  onChange: (next: boolean) => void
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={`apple-switch${pending ? ' pending' : checked ? ' checked' : ''}`}
+      onClick={e => {
+        e.stopPropagation()
+        onChange(!checked)
+      }}
+    >
+      <span className="apple-switch-thumb" aria-hidden="true" />
+    </button>
+  )
+}
+
+export interface SegmentedOption<T extends string> {
+  value: T
+  label: string
+  count?: number
+}
+
+export function SegmentedControl<T extends string>({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+  disabled = false,
+}: {
+  options: Array<SegmentedOption<T>>
+  value: T
+  onChange: (next: T) => void
+  ariaLabel: string
+  disabled?: boolean
+}) {
+  return (
+    <div className="segmented" role="tablist" aria-label={ariaLabel}>
+      {options.map(opt => {
+        const active = opt.value === value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            disabled={disabled}
+            className={`segmented-item${active ? ' active' : ''}`}
+            onClick={() => onChange(opt.value)}
+          >
+            <span>{opt.label}</span>
+            {opt.count !== undefined && <span className="seg-count">{opt.count}</span>}
+          </button>
+        )
+      })}
+    </div>
+  )
 }
 
 export function CopyChip({
@@ -32,7 +110,7 @@ export function CopyChip({
 
   useEffect(() => {
     if (!copied) return
-    const timer = window.setTimeout(() => setCopied(false), 1800)
+    const timer = window.setTimeout(() => setCopied(false), 1600)
     return () => window.clearTimeout(timer)
   }, [copied])
 
@@ -42,7 +120,6 @@ export function CopyChip({
       await navigator.clipboard.writeText(value)
       setCopied(true)
     } catch {
-      // Fallback for restricted clipboard contexts
       const input = document.createElement('textarea')
       input.value = value
       input.style.position = 'fixed'
@@ -62,7 +139,7 @@ export function CopyChip({
     <button
       type="button"
       className={`copy-chip${prominent ? ' prominent' : ''}${copied ? ' copied' : ''}`}
-      title={title ?? `复制 ${value}`}
+      title={title ?? value}
       onClick={e => void handleCopy(e)}
     >
       <code className="copy-value">{display ?? value}</code>
@@ -130,12 +207,12 @@ export function Modal({
           <h2>{title}</h2>
           <button
             type="button"
-            className="btn-icon"
+            className="btn-icon sm"
             aria-label="关闭"
             disabled={busy}
             onClick={onClose}
           >
-            <X size={17} />
+            <X size={16} />
           </button>
         </header>
         {children}
@@ -155,11 +232,129 @@ export function Toast({
 }) {
   return (
     <div className={`toast ${tone}`} role="status">
-      {tone === 'error' ? <AlertCircle size={16} /> : <CircleCheck size={16} />}
+      {tone === 'error' ? <AlertCircle size={15} /> : <CircleCheck size={15} />}
       <span>{text}</span>
-      <button type="button" className="btn-icon xs" aria-label="关闭提示" onClick={onClose}>
-        <X size={14} />
+      <button type="button" className="btn-icon" aria-label="关闭" onClick={onClose}>
+        <X size={13} />
       </button>
+    </div>
+  )
+}
+
+export interface CommandItem {
+  id: string
+  label: string
+  tag?: string
+  icon?: ReactNode
+  keywords?: string
+  onSelect: () => void
+}
+
+export function CommandPalette({
+  open,
+  items,
+  onClose,
+}: {
+  open: boolean
+  items: CommandItem[]
+  onClose: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (open) {
+      setQuery('')
+      setActiveIndex(0)
+      requestAnimationFrame(() => inputRef.current?.focus())
+    }
+  }, [open])
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return items
+    return items.filter(item =>
+      item.label.toLowerCase().includes(q)
+      || (item.tag && item.tag.toLowerCase().includes(q))
+      || (item.keywords && item.keywords.toLowerCase().includes(q)),
+    )
+  }, [items, query])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [query])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="spotlight-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="快速跳转"
+      onClick={e => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div className="spotlight-panel">
+        <div className="spotlight-input-row">
+          <Search size={18} />
+          <input
+            ref={inputRef}
+            type="text"
+            placeholder="搜索页面、设备或操作"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                onClose()
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIndex(i => (filtered.length ? (i + 1) % filtered.length : 0))
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIndex(i => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0))
+              } else if (e.key === 'Enter' && filtered[activeIndex]) {
+                e.preventDefault()
+                filtered[activeIndex].onSelect()
+                onClose()
+              }
+            }}
+          />
+          <button type="button" className="btn-icon sm" aria-label="关闭" onClick={onClose}>
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="spotlight-list">
+          {filtered.length === 0 ? (
+            <div className="empty-box" style={{ padding: '28px 16px' }}>
+              <span className="cell-muted">无匹配项</span>
+            </div>
+          ) : (
+            filtered.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`spotlight-item${idx === activeIndex ? ' active' : ''}`}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => {
+                  item.onSelect()
+                  onClose()
+                }}
+              >
+                <span className="spotlight-item-left">
+                  {item.icon ?? <Plus size={15} />}
+                  <span>{item.label}</span>
+                </span>
+                {item.tag && <span className="sub-tag">{item.tag}</span>}
+              </button>
+            ))
+          )}
+        </div>
+      </div>
     </div>
   )
 }

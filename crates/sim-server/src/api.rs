@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_engine::{Engine, Error};
 use sim_media::MediaLibrary;
@@ -15,6 +15,7 @@ use sim_sdk::{
     DriverError, GbSettings, McpSettings, MediaFileInfo, PlatformSettings, RuntimeSnapshot,
     UpdateDevice,
 };
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 pub const GB_SETTINGS_KEY: &str = "gb28181_global";
@@ -70,6 +71,8 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/mcp/info", get(get_mcp_info))
         .route("/api/v1/mcp/settings", put(put_mcp_settings))
         .route("/api/v1/drivers", get(drivers))
+        .route("/api/v1/overview", get(overview))
+        .route("/api/v1/streams", get(streams_handler))
         .route("/api/v1/devices", get(list).post(create))
         .route("/api/v1/devices/batch", post(batch))
         .route(
@@ -88,6 +91,7 @@ pub fn routes(state: ApiState) -> Router {
             "/api/v1/settings/platform",
             get(get_platform_settings).put(put_platform_settings),
         )
+        .route("/api/v1/network/interfaces", get(network_interfaces))
         .merge(media_upload)
         .with_state(state)
 }
@@ -256,6 +260,10 @@ async fn put_gb_settings(
 
 async fn get_platform_settings(State(state): State<ApiState>) -> Json<PlatformSettings> {
     Json(state.platform_settings.read().unwrap().clone())
+}
+
+async fn network_interfaces() -> Json<Vec<crate::net::NetworkInterface>> {
+    Json(crate::net::list_ipv4_interfaces())
 }
 
 async fn put_platform_settings(
@@ -440,4 +448,479 @@ async fn delete_media(
     } else {
         Err(ApiError(Error::Missing))
     }
+}
+
+#[derive(Clone, Serialize)]
+struct DeviceStreamEntry {
+    device_id: String,
+    device_name: String,
+    driver: String,
+    call_id: String,
+    channel_id: String,
+    stream_type: String,
+    protocol: String,
+    destination: String,
+    ssrc: String,
+    codec: String,
+    media_file: String,
+    fps: u32,
+    bitrate_kbps: u32,
+    speed: f64,
+    paused: bool,
+    frames_sent: u64,
+    bytes_sent: u64,
+    started_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_time: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct DeviceChannelStream {
+    device_id: String,
+    device_name: String,
+    driver: String,
+    status: String,
+    channel_index: usize,
+    channel_label: String,
+    endpoint: String,
+    protocol: String,
+    media_file: String,
+    fps: u32,
+    bitrate_kbps: u32,
+    codec: String,
+    active_count: usize,
+}
+
+fn extract_device_streams(device: &DeviceWithState) -> Vec<DeviceStreamEntry> {
+    let Some(arr) = device
+        .state
+        .details
+        .get("streams")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let call_id = obj.get("call_id")?.as_str()?.to_owned();
+            let destination = obj.get("destination")?.as_str()?.to_owned();
+            Some(DeviceStreamEntry {
+                device_id: device.id.clone(),
+                device_name: device.name.clone(),
+                driver: device.driver.clone(),
+                call_id,
+                channel_id: obj
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                stream_type: obj
+                    .get("stream_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Play")
+                    .to_owned(),
+                protocol: obj
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                destination,
+                ssrc: obj
+                    .get("ssrc")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                codec: obj
+                    .get("codec")
+                    .and_then(Value::as_str)
+                    .unwrap_or("H264")
+                    .to_owned(),
+                media_file: obj
+                    .get("media_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("builtin")
+                    .to_owned(),
+                fps: obj.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
+                bitrate_kbps: obj.get("bitrate_kbps").and_then(Value::as_u64).unwrap_or(0) as u32,
+                speed: obj.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+                paused: obj.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                frames_sent: obj.get("frames_sent").and_then(Value::as_u64).unwrap_or(0),
+                bytes_sent: obj.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0),
+                started_at_ms: obj
+                    .get("started_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                start_time: obj
+                    .get("start_time")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                end_time: obj
+                    .get("end_time")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+fn extract_device_channels(
+    device: &DeviceWithState,
+    active_streams: &[DeviceStreamEntry],
+    gb_global: &GbSettings,
+    platform_host: &str,
+) -> Vec<DeviceChannelStream> {
+    let details = &device.state.details;
+    let cfg = &device.config;
+    let status = device.state.status.to_ascii_lowercase();
+    let media_file = details
+        .get("media_file")
+        .or_else(|| cfg.get("media_file"))
+        .and_then(Value::as_str)
+        .unwrap_or("builtin")
+        .to_owned();
+    let fps = details
+        .get("fps")
+        .or_else(|| cfg.get("fps"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let bitrate_kbps = details
+        .get("bitrate_kbps")
+        .or_else(|| cfg.get("bitrate_kbps"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let codec = details
+        .get("codec")
+        .and_then(Value::as_str)
+        .unwrap_or(if device.driver == "gb28181" {
+            "H264/PS"
+        } else {
+            "H264"
+        })
+        .to_owned();
+
+    if device.driver == "gb28181" {
+        let transport = details
+            .get("transport")
+            .or_else(|| cfg.get("transport"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(gb_global.transport.as_str())
+            .to_ascii_uppercase();
+        let protocol = format!("GB28181/{transport}");
+        let mut channel_ids: Vec<String> = details
+            .get("channel_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if channel_ids.is_empty() {
+            let count = cfg
+                .get("channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 64) as usize;
+            let base_id = cfg
+                .get("device_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !base_id.is_empty() {
+                for i in 0..count {
+                    if count == 1 {
+                        channel_ids.push(base_id.to_owned());
+                    } else if base_id.len() == 20 {
+                        let prefix = &base_id[..13];
+                        channel_ids.push(format!("{prefix}{:07}", i + 1));
+                    } else {
+                        channel_ids.push(format!("{base_id}#{}", i + 1));
+                    }
+                }
+            }
+        }
+        return channel_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ch_id)| {
+                let active_count = active_streams
+                    .iter()
+                    .filter(|s| s.channel_id == ch_id)
+                    .count();
+                DeviceChannelStream {
+                    device_id: device.id.clone(),
+                    device_name: device.name.clone(),
+                    driver: device.driver.clone(),
+                    status: status.clone(),
+                    channel_index: idx + 1,
+                    channel_label: format!("CH{:02}", idx + 1),
+                    endpoint: ch_id,
+                    protocol: protocol.clone(),
+                    media_file: media_file.clone(),
+                    fps,
+                    bitrate_kbps,
+                    codec: codec.clone(),
+                    active_count,
+                }
+            })
+            .collect();
+    }
+
+    let mut urls: Vec<String> = details
+        .get("stream_urls")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if urls.is_empty()
+        && let Some(single) = details
+            .get("url")
+            .or_else(|| details.get("rtsp_url"))
+            .and_then(Value::as_str)
+    {
+        urls.push(single.to_owned());
+    }
+    if urls.is_empty() {
+        let count = cfg
+            .get("channels")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 64) as usize;
+        let port = cfg
+            .get("rtsp_port")
+            .or_else(|| cfg.get("port"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        for i in 1..=count {
+            let ep = if port > 0 {
+                if count == 1 {
+                    format!("rtsp://{platform_host}:{port}/live")
+                } else {
+                    format!("rtsp://{platform_host}:{port}/live/ch{i}")
+                }
+            } else {
+                String::from("待启动分配")
+            };
+            urls.push(ep);
+        }
+    }
+
+    urls.into_iter()
+        .enumerate()
+        .map(|(idx, ep)| {
+            let active_count = active_streams
+                .iter()
+                .filter(|s| {
+                    ep.ends_with(&s.channel_id)
+                        || (idx == 0 && (s.channel_id == "/live" || s.channel_id == "/live/ch1"))
+                })
+                .count();
+            DeviceChannelStream {
+                device_id: device.id.clone(),
+                device_name: device.name.clone(),
+                driver: device.driver.clone(),
+                status: status.clone(),
+                channel_index: idx + 1,
+                channel_label: format!("CH{:02}", idx + 1),
+                endpoint: ep,
+                protocol: "RTSP/TCP".into(),
+                media_file: media_file.clone(),
+                fps,
+                bitrate_kbps,
+                codec: codec.clone(),
+                active_count,
+            }
+        })
+        .collect()
+}
+
+async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    let devices = state.engine.list_all_with_state().await?;
+    let gb_global = state.gb_settings.read().unwrap().clone();
+    let platform_host = state
+        .platform_settings
+        .read()
+        .unwrap()
+        .display_host()
+        .to_owned();
+
+    let mut active = Vec::new();
+    let mut channels = Vec::new();
+    let mut streaming_devices = 0usize;
+    let mut by_driver: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_bitrate_kbps = 0u64;
+    let mut total_bytes_sent = 0u64;
+    let mut total_frames_sent = 0u64;
+
+    for dev in &devices {
+        let dev_streams = extract_device_streams(dev);
+        if !dev_streams.is_empty() {
+            streaming_devices += 1;
+            *by_driver.entry(dev.driver.clone()).or_insert(0) += dev_streams.len();
+            for s in &dev_streams {
+                total_bitrate_kbps += u64::from(s.bitrate_kbps);
+                total_bytes_sent += s.bytes_sent;
+                total_frames_sent += s.frames_sent;
+            }
+        }
+        channels.extend(extract_device_channels(
+            dev,
+            &dev_streams,
+            &gb_global,
+            &platform_host,
+        ));
+        active.extend(dev_streams);
+    }
+
+    active.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
+    channels.sort_by(|a, b| {
+        b.active_count
+            .cmp(&a.active_count)
+            .then_with(|| (a.status != "running").cmp(&(b.status != "running")))
+            .then_with(|| a.device_name.cmp(&b.device_name))
+            .then_with(|| a.channel_index.cmp(&b.channel_index))
+    });
+
+    Ok(Json(json!({
+        "active": active,
+        "channels": channels,
+        "summary": {
+            "active_count": active.len(),
+            "streaming_devices": streaming_devices,
+            "total_channels": channels.len(),
+            "total_bitrate_kbps": total_bitrate_kbps,
+            "total_bytes_sent": total_bytes_sent,
+            "total_frames_sent": total_frames_sent,
+            "by_driver": by_driver,
+        }
+    })))
+}
+
+async fn overview(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+    let devices = state.engine.list_all_with_state().await?;
+    let media_items = state.media.list();
+    let media_total_bytes: u64 = media_items.iter().map(|m| m.size_bytes).sum();
+
+    let mut counts_by_driver: BTreeMap<String, usize> = BTreeMap::new();
+    let mut running_by_driver: BTreeMap<String, usize> = BTreeMap::new();
+    let mut streams_by_driver: BTreeMap<String, usize> = BTreeMap::new();
+    let mut running = 0usize;
+    let mut starting = 0usize;
+    let mut stopped = 0usize;
+    let mut streaming = 0usize;
+    let mut total_connections = 0usize;
+    let mut unique_ips: HashSet<String> = HashSet::new();
+    let mut all_streams = Vec::new();
+    let mut total_bitrate_kbps = 0u64;
+    let mut total_bytes_sent = 0u64;
+    let mut total_frames_sent = 0u64;
+
+    let mut device_summaries = Vec::with_capacity(devices.len());
+
+    for dev in &devices {
+        *counts_by_driver.entry(dev.driver.clone()).or_insert(0) += 1;
+        let status_lower = dev.state.status.to_ascii_lowercase();
+        match status_lower.as_str() {
+            "running" => {
+                running += 1;
+                *running_by_driver.entry(dev.driver.clone()).or_insert(0) += 1;
+            }
+            "starting" | "stopping" => {
+                starting += 1;
+            }
+            _ => {
+                stopped += 1;
+            }
+        }
+
+        let dev_streams = extract_device_streams(dev);
+        let dev_stream_count = dev_streams.len();
+        if dev_stream_count > 0 {
+            streaming += 1;
+            *streams_by_driver.entry(dev.driver.clone()).or_insert(0) += dev_stream_count;
+            for s in &dev_streams {
+                total_bitrate_kbps += u64::from(s.bitrate_kbps);
+                total_bytes_sent += s.bytes_sent;
+                total_frames_sent += s.frames_sent;
+            }
+            all_streams.extend(dev_streams);
+        }
+
+        let mut dev_peer_count = 0usize;
+        if let Some(conns) = dev
+            .state
+            .details
+            .get("connections")
+            .and_then(Value::as_array)
+        {
+            for conn in conns {
+                dev_peer_count += 1;
+                total_connections += 1;
+                if let Some(ip) = conn.get("ip").and_then(Value::as_str)
+                    && !ip.is_empty()
+                {
+                    unique_ips.insert(ip.to_owned());
+                }
+            }
+        }
+
+        device_summaries.push((
+            dev_stream_count,
+            status_lower == "running",
+            json!({
+                "id": dev.id,
+                "name": dev.name,
+                "driver": dev.driver,
+                "status": dev.state.status,
+                "active_streams": dev_stream_count,
+                "connections": dev_peer_count,
+                "details": dev.state.details,
+                "config": dev.config,
+            }),
+        ));
+    }
+
+    all_streams.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
+    let active_count = all_streams.len();
+    all_streams.truncate(8);
+
+    device_summaries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let devices_preview: Vec<Value> = device_summaries.into_iter().take(8).map(|t| t.2).collect();
+
+    Ok(Json(json!({
+        "devices": {
+            "total": devices.len(),
+            "running": running,
+            "starting": starting,
+            "stopped": stopped,
+            "streaming": streaming,
+        },
+        "counts_by_driver": counts_by_driver,
+        "running_by_driver": running_by_driver,
+        "streams_by_driver": streams_by_driver,
+        "streams": {
+            "active_count": active_count,
+            "total_bitrate_kbps": total_bitrate_kbps,
+            "total_bytes_sent": total_bytes_sent,
+            "total_frames_sent": total_frames_sent,
+        },
+        "peers": {
+            "total_connections": total_connections,
+            "unique_ips": unique_ips.len(),
+        },
+        "media": {
+            "count": media_items.len(),
+            "total_bytes": media_total_bytes,
+        },
+        "active_streams": all_streams,
+        "devices_preview": devices_preview,
+    })))
 }

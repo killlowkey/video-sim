@@ -2,6 +2,7 @@ import { type ChangeEvent, useRef, useState } from 'react'
 import { ChevronDown, Eye, EyeOff, RefreshCw, Upload } from 'lucide-react'
 import { api, errorMessage, type GbSettings, isObject, type MediaFileInfo } from '../api'
 import { type FormErrors, type FormValues, generateGbDeviceId, type SchemaField } from '../schema'
+import { AppleSwitch, SegmentedControl } from './ui'
 
 interface SchemaFormProps {
   fields: SchemaField[]
@@ -106,16 +107,16 @@ export function SchemaForm({
 
     if (field.kind === 'boolean') {
       return (
-        <div key={path} className="field field-toggle">
-          <label className="toggle-row">
-            <input
-              type="checkbox"
+        <div key={path} className="field">
+          <div className="switch-row">
+            <span>{field.label}</span>
+            <AppleSwitch
               checked={Boolean(raw)}
               disabled={disabled}
-              onChange={e => update(field.key, e.target.checked)}
+              label={field.label}
+              onChange={next => update(field.key, next)}
             />
-            <span>{field.label}</span>
-          </label>
+          </div>
           {error && <span className="field-error">{error}</span>}
         </div>
       )
@@ -176,31 +177,16 @@ export function SchemaForm({
       return (
         <div key={path} className="field">
           <label>{field.label}</label>
-          <div className="seg-group" role="radiogroup" aria-label={field.label}>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={stringValue === ''}
-              disabled={disabled}
-              className={`seg-btn${stringValue === '' ? ' active' : ''}`}
-              onClick={() => update(field.key, '')}
-            >
-              跟随全局 ({globalLabel})
-            </button>
-            {field.enumValues!.map(opt => (
-              <button
-                key={opt}
-                type="button"
-                role="radio"
-                aria-checked={stringValue === opt}
-                disabled={disabled}
-                className={`seg-btn${stringValue === opt ? ' active' : ''}`}
-                onClick={() => update(field.key, opt)}
-              >
-                {opt.toUpperCase()}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            ariaLabel={field.label}
+            disabled={disabled}
+            value={stringValue}
+            options={[
+              { value: '', label: `全局 (${globalLabel})` },
+              ...field.enumValues!.map(opt => ({ value: opt, label: opt.toUpperCase() })),
+            ]}
+            onChange={val => update(field.key, val)}
+          />
           {error && <span className="field-error">{error}</span>}
         </div>
       )
@@ -280,7 +266,7 @@ export function SchemaForm({
             />
             <button
               type="button"
-              className="btn ghost sm"
+              className="btn secondary sm"
               disabled={disabled}
               onClick={() => update(field.key, generateGbDeviceId([...existingGbIds, stringValue]))}
             >
@@ -341,11 +327,7 @@ export function SchemaForm({
           />
         )}
 
-        {error ? (
-          <span className="field-error">{error}</span>
-        ) : field.hint ? (
-          <span className="field-hint">{field.hint}</span>
-        ) : null}
+        {error && <span className="field-error">{error}</span>}
       </div>
     )
   }
@@ -360,7 +342,7 @@ export function SchemaForm({
 
       {mediaFields.length > 0 && (
         <div className="form-panel">
-          <div className="form-panel-title">推流与码流设置</div>
+          <div className="form-panel-title">码流参数</div>
           <div className="form-section">
             {mediaFields.filter(f => f.key === 'media_file').map(renderField)}
             <div className="field-row-2">
@@ -376,8 +358,8 @@ export function SchemaForm({
             <ChevronDown size={14} />
             <span>
               {hasGlobalUpstream
-                ? `上级国标平台（全局：${gbGlobal?.upstream || `${gbGlobal?.upstream_host}:${gbGlobal?.upstream_port}`}，可单独覆盖）`
-                : '上级国标平台设置'}
+                ? `上级平台 · ${gbGlobal?.upstream || `${gbGlobal?.upstream_host}:${gbGlobal?.upstream_port}`}`
+                : '上级平台'}
             </span>
           </summary>
           <div className="form-disclosure-body">
