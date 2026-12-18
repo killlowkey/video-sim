@@ -183,5 +183,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
-            dist/videosim-*.tar.gz dist/videosim-*.zip dist/SHA256SUMS
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/videosim-*.tar.gz dist/videosim-*.zip dist/SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+              dist/videosim-*.tar.gz dist/videosim-*.zip dist/SHA256SUMS
+          fi
