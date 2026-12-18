@@ -23,7 +23,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sim_engine::Engine;
-use sim_sdk::{BatchDevicesRequest, CreateDevice, McpSettings, UpdateDevice, empty_config};
+use sim_sdk::{
+    BatchDevicesRequest, BulkCreateDevicesRequest, CreateDevice, McpSettings, UpdateDevice,
+    empty_config,
+};
 use std::{
     sync::{Arc, RwLock},
     time::Duration,
@@ -232,10 +235,20 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv)."
+        description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv, rtmp)."
     )]
     async fn create_device(&self, Parameters(input): Parameters<CreateDevice>) -> CallToolResult {
         result("create_device", self.engine.create(input).await)
+    }
+
+    #[tool(
+        description = "Bulk-create 1–200 simulator devices from a template with automatic naming, GB28181 device_id, port, and RTMP stream_key increments."
+    )]
+    async fn bulk_create_devices(
+        &self,
+        Parameters(input): Parameters<BulkCreateDevicesRequest>,
+    ) -> CallToolResult {
+        result("bulk_create_devices", self.engine.bulk_create(input).await)
     }
 
     #[tool(
@@ -273,7 +286,7 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Batch start, stop, or delete multiple simulator devices by ID list or filter."
+        description = "Batch start, stop, delete, or apply set_fault_profile to multiple simulator devices by ID list or filter."
     )]
     async fn batch_devices(
         &self,

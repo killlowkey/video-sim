@@ -91,6 +91,95 @@ pub struct BatchDevicesRequest {
     pub status: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+fn default_bulk_start_index() -> usize {
+    1
+}
+
+fn default_port_step() -> u16 {
+    1
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BulkCreateDevicesRequest {
+    /// Base display name prefix (e.g. "GB相机" -> "GB相机-01", "GB相机-02").
+    pub name_prefix: String,
+    /// Protocol driver ID (rtsp, gb28181, onvif, itc_nettv, rtmp).
+    pub driver: String,
+    /// Number of devices to create (1–200).
+    pub count: usize,
+    /// Starting numeric suffix (default 1).
+    #[serde(default = "default_bulk_start_index")]
+    pub start_index: usize,
+    /// Template configuration object cloned and incremented per device.
+    #[serde(default = "empty_config")]
+    pub config: Value,
+    /// Increment for non-zero port fields per device (default 1; 0 keeps base port).
+    #[serde(default = "default_port_step")]
+    pub port_step: u16,
+    /// Automatically start newly created devices after creation (default false).
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BulkCreateResult {
+    pub created: Vec<DeviceSpec>,
+    pub started: usize,
+    pub failed: Vec<BatchFailure>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportDevice {
+    pub name: String,
+    pub driver: String,
+    #[serde(default = "empty_config")]
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConfigBundle {
+    pub version: u32,
+    #[serde(default)]
+    pub exported_at_ms: u64,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub gb28181: Option<GbSettings>,
+    #[serde(default)]
+    pub platform: Option<PlatformSettings>,
+    #[serde(default)]
+    pub devices: Vec<ExportDevice>,
+}
+
+fn default_import_mode() -> String {
+    "merge".into()
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportConfigRequest {
+    #[serde(default = "default_import_mode")]
+    pub mode: String,
+    #[serde(default = "default_true_bool")]
+    pub include_settings: bool,
+    pub bundle: ConfigBundle,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImportConfigResult {
+    pub created: usize,
+    pub deleted: usize,
+    pub settings_updated: bool,
+    pub failed: Vec<BatchFailure>,
 }
 
 #[derive(Clone, Debug, Serialize)]

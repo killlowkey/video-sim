@@ -53,6 +53,55 @@ export interface BatchResult {
   failed: BatchFailure[]
 }
 
+export interface NetFaultProfile {
+  enabled: boolean
+  packet_loss_pct: number
+  burst_loss_len: number
+  delay_ms: number
+  jitter_ms: number
+  drop_keyframes: boolean
+  corrupt_pct: number
+  freeze_until_ms?: number
+}
+
+export interface BulkCreateRequest {
+  name_prefix: string
+  driver: string
+  count: number
+  start_index?: number
+  config: JsonObject
+  port_step?: number
+  auto_start?: boolean
+}
+
+export interface BulkCreateResult {
+  created: Device[]
+  started: number
+  failed: BatchFailure[]
+}
+
+export interface ExportDevice {
+  name: string
+  driver: string
+  config: JsonObject
+}
+
+export interface ConfigBundle {
+  version: number
+  exported_at_ms?: number
+  app_version?: string
+  gb28181?: GbSettings | null
+  platform?: PlatformSettings | null
+  devices: ExportDevice[]
+}
+
+export interface ImportConfigResult {
+  created: number
+  deleted: number
+  settings_updated: boolean
+  failed: BatchFailure[]
+}
+
 export const DEFAULT_GB_PLATFORM_ID = '34020000002000000001'
 export const DEFAULT_GB_PORT = 5060
 
@@ -406,13 +455,18 @@ export const api = {
   },
   device: (id: string, signal?: AbortSignal) => request<DeviceWithState>(devicePath(id), 'GET', undefined, signal),
   batch: (body: {
-    action: 'start' | 'stop' | 'delete'
+    action: 'start' | 'stop' | 'delete' | 'set_fault_profile'
     ids?: string[]
     all?: boolean
     driver?: string
     status?: string
     q?: string
+    params?: JsonObject
   }) => request<BatchResult>('/devices/batch', 'POST', body),
+  bulkCreate: (body: BulkCreateRequest) => request<BulkCreateResult>('/devices/bulk-create', 'POST', body),
+  exportConfig: (signal?: AbortSignal) => request<ConfigBundle>('/export', 'GET', undefined, signal),
+  importConfig: (body: { mode: 'merge' | 'replace'; include_settings: boolean; bundle: ConfigBundle }) =>
+    request<ImportConfigResult>('/import', 'POST', body),
   state: (id: string, signal?: AbortSignal) => request<DeviceState>(`${devicePath(id)}/state`, 'GET', undefined, signal),
   create: (device: { name: string; driver: string; config: JsonObject }) => request<Device>('/devices', 'POST', device),
   update: (id: string, patch: { name?: string; config?: JsonObject }) => request<Device>(devicePath(id), 'PUT', patch),

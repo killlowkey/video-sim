@@ -343,6 +343,16 @@ impl RtspChannelStatus {
     pub(crate) fn snapshot(&self) -> Vec<bool> {
         self.playback.lock().unwrap().online.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(channels: u16) -> Self {
+        Self {
+            playback: Arc::new(Mutex::new(RtspPlayback {
+                streams: BTreeMap::new(),
+                online: vec![true; usize::from(channels)],
+            })),
+        }
+    }
 }
 
 struct RtspPeers {

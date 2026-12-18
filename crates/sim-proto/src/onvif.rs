@@ -1,9 +1,10 @@
-//! ONVIF Profile S camera simulator: SOAP Device/Media/PTZ services + embedded RTSP live streams.
+//! ONVIF Profile S camera simulator: WS-Discovery + SOAP Device/Media/PTZ services + JPEG snapshot + embedded RTSP live streams.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -13,8 +14,9 @@ use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
     PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -24,8 +26,10 @@ use crate::channel_media::{
     apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
     resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
 };
+use crate::itc_nettv::sample_snapshot_jpeg;
 use crate::rtsp::{
-    RtspOptions, RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action, spawn_rtsp,
+    RtspChannelStatus, RtspOptions, RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action,
+    spawn_rtsp,
 };
 use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
@@ -34,6 +38,8 @@ const MAX_HTTP_BODY: usize = 256 * 1024;
 const MAX_CLIENTS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHANNELS: u16 = 16;
+const WS_DISCOVERY_MCAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
+const WS_DISCOVERY_PORT: u16 = 3702;
 
 pub(crate) struct OnvifDriver {
     pub(crate) media: Arc<MediaLibrary>,
@@ -84,6 +90,8 @@ struct Config {
     model: String,
     #[serde(default = "default_true")]
     ptz_enabled: bool,
+    #[serde(default = "default_true")]
+    discovery_enabled: bool,
     #[serde(default)]
     media_file: Option<String>,
     #[serde(default)]
@@ -181,12 +189,14 @@ struct SoapPeer {
 
 struct OnvifContext {
     device_id: String,
+    endpoint_uuid: String,
     name: String,
     cfg: Config,
     http_port: u16,
     rtsp_port: u16,
     platform: Arc<RwLock<PlatformSettings>>,
     router: ChannelMediaRouter,
+    channel_status: RtspChannelStatus,
     ptz: Mutex<PtzState>,
     soap_peers: Mutex<BTreeMap<String, SoapPeer>>,
 }
@@ -245,6 +255,7 @@ struct OnvifInstance {
     worker: Worker,
     rtsp: RtspServer,
     ctx: Arc<OnvifContext>,
+    discovery_guard: Mutex<Option<DiscoveryGuard>>,
 }
 
 #[async_trait]
@@ -254,7 +265,7 @@ impl ProtocolDriver for OnvifDriver {
             id: "onvif".into(),
             name: "ONVIF".into(),
             description:
-                "ONVIF Profile S 模拟摄像机，内置 SOAP Device/Media/PTZ 服务与 RTSP 推流。".into(),
+                "ONVIF Profile S 模拟摄像机，支持 WS-Discovery 局域网发现、SOAP Device/Media/PTZ、JPEG 抓拍与 RTSP 推流。".into(),
             config_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -267,6 +278,7 @@ impl ProtocolDriver for OnvifDriver {
                     "manufacturer": { "type": "string", "default": "VideoSim", "maxLength": 64 },
                     "model": { "type": "string", "default": "IPC-ONVIF-S", "maxLength": 64 },
                     "ptz_enabled": { "type": "boolean", "default": true },
+                    "discovery_enabled": { "type": "boolean", "default": true },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
                     "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
@@ -376,20 +388,34 @@ impl ProtocolDriver for OnvifDriver {
             options,
         )
         .await?;
+        let channel_status = rtsp.channel_status();
+        let endpoint_uuid = stable_endpoint_uuid(&spec.id);
         let ctx = Arc::new(OnvifContext {
             device_id: spec.id,
+            endpoint_uuid,
             name: spec.name,
             cfg,
             http_port,
             rtsp_port: rtsp.port,
             platform: Arc::clone(&self.platform),
             router,
+            channel_status,
             ptz: Mutex::new(PtzState::default()),
             soap_peers: Mutex::new(BTreeMap::new()),
         });
+        let discovery_guard = if ctx.cfg.discovery_enabled {
+            Some(DiscoveryHub::global().register(Arc::clone(&ctx)))
+        } else {
+            None
+        };
         let serve_ctx = Arc::clone(&ctx);
         let worker = Worker::spawn(move |stop| serve_soap(listener, serve_ctx, stop));
-        Ok(Box::new(OnvifInstance { worker, rtsp, ctx }))
+        Ok(Box::new(OnvifInstance {
+            worker,
+            rtsp,
+            ctx,
+            discovery_guard: Mutex::new(discovery_guard),
+        }))
     }
 }
 
@@ -429,6 +455,13 @@ impl DeviceInstance for OnvifInstance {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
                 "xaddr": format!("http://{host}:{}/onvif/device_service", self.ctx.http_port),
+                "snapshot_url": format!("http://{host}:{}/snapshot", self.ctx.http_port),
+                "ws_discovery": {
+                    "enabled": self.ctx.cfg.discovery_enabled,
+                    "listening": !stopped && self.ctx.cfg.discovery_enabled && DiscoveryHub::global().is_listening(),
+                    "endpoint_uuid": self.ctx.endpoint_uuid,
+                    "multicast": format!("{WS_DISCOVERY_MCAST}:{WS_DISCOVERY_PORT}"),
+                },
                 "port": self.ctx.http_port,
                 "rtsp_port": self.ctx.rtsp_port,
                 "rtsp_url": rtsp_url,
@@ -513,6 +546,7 @@ impl DeviceInstance for OnvifInstance {
     }
 
     async fn stop(&self) -> Result<(), DriverError> {
+        let _ = self.discovery_guard.lock().unwrap().take();
         let r1 = self.worker.stop().await;
         let r2 = self.rtsp.stop().await;
         r1.and(r2)
@@ -587,7 +621,9 @@ async fn handle_http(
     let header_str = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_str.lines();
     let request_line = lines.next().unwrap_or_default();
-    let method = request_line.split_whitespace().next().unwrap_or("GET");
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("GET");
+    let target = req_parts.next().unwrap_or("/");
     let mut host = format!("{}:{}", ctx.display_host(), ctx.http_port);
     let mut content_len = 0usize;
     for line in lines {
@@ -613,9 +649,34 @@ async fn handle_http(
     }
 
     if method.eq_ignore_ascii_case("GET") {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path == "/snapshot" || path.starts_with("/snapshot/") {
+            let channel = parse_snapshot_channel(path, query).unwrap_or(1);
+            if channel == 0 || channel > ctx.cfg.channels {
+                return write_http(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "snapshot channel not found",
+                )
+                .await;
+            }
+            if !ctx.channel_status.is_online(channel) {
+                return write_http(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    "channel is offline",
+                )
+                .await;
+            }
+            ctx.record_soap_peer(peer_addr, "GET /snapshot");
+            return write_http_bytes(&mut stream, "200 OK", "image/jpeg", sample_snapshot_jpeg())
+                .await;
+        }
         ctx.record_soap_peer(peer_addr, "GET");
         let info = format!(
-            "ONVIF Profile S Device ({} {})\nXAddr: http://{host}/onvif/device_service\n",
+            "ONVIF Profile S Device ({} {})\nXAddr: http://{host}/onvif/device_service\nSnapshot: http://{host}/snapshot\n",
             ctx.cfg.manufacturer, ctx.cfg.model
         );
         return write_http(&mut stream, "200 OK", "text/plain; charset=utf-8", &info).await;
@@ -635,17 +696,49 @@ async fn handle_http(
     .await
 }
 
+fn parse_snapshot_channel(path: &str, query: &str) -> Option<u16> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && (k.eq_ignore_ascii_case("channel") || k.eq_ignore_ascii_case("ch"))
+            && let Ok(ch) = v.trim().parse::<u16>()
+        {
+            return Some(ch);
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/snapshot/") {
+        let stripped = rest.trim_start_matches("ch").trim_start_matches("CH");
+        if let Ok(ch) = stripped.parse::<u16>() {
+            return Some(ch);
+        }
+    }
+    None
+}
+
 async fn write_http(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     body: &str,
 ) -> io::Result<()> {
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    write_http_bytes(stream, status, content_type, body.as_bytes()).await
+}
+
+async fn write_http_bytes(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    timeout(IO_TIMEOUT, stream.write_all(response.as_bytes())).await??;
+    timeout(IO_TIMEOUT, async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await??;
     Ok(())
 }
 
@@ -733,9 +826,23 @@ fn dispatch_soap(
                 "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>{uri}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>"
             )
         }
-        "GetSnapshotUri" => format!(
-            "<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>http://{host}/snapshot</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetSnapshotUriResponse>"
-        ),
+        "GetSnapshotUri" => {
+            let token = find_text(action_node, "ProfileToken").unwrap_or("Profile_1");
+            let base_token = token.strip_suffix("_Sub").unwrap_or(token);
+            let ch_idx = base_token
+                .strip_prefix("Profile_")
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&n| n >= 1 && n <= ctx.cfg.channels)
+                .unwrap_or(1);
+            let uri = if ctx.cfg.channels == 1 && ch_idx == 1 {
+                format!("http://{host}/snapshot")
+            } else {
+                format!("http://{host}/snapshot?channel={ch_idx}")
+            };
+            format!(
+                "<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>{uri}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetSnapshotUriResponse>"
+            )
+        }
         "ContinuousMove" | "AbsoluteMove" | "RelativeMove" => {
             apply_soap_ptz(ctx, action, action_node);
             format!("<tptz:{action}Response/>")
@@ -1176,6 +1283,340 @@ fn decode_b64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// WS-Discovery (UDP multicast 239.255.255.250:3702) shared responder
+// ---------------------------------------------------------------------------
+
+fn stable_endpoint_uuid(device_id: &str) -> String {
+    if uuid::Uuid::parse_str(device_id).is_ok() {
+        return format!("urn:uuid:{device_id}");
+    }
+    let mut hasher = md5::Md5::new();
+    use md5::Digest as _;
+    hasher.update(b"videosim-onvif:");
+    hasher.update(device_id.as_bytes());
+    let mut bytes: [u8; 16] = hasher.finalize().into();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!("urn:uuid:{}", uuid::Uuid::from_bytes(bytes))
+}
+
+fn onvif_scope_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    if out.is_empty() {
+        "VideoSim".into()
+    } else {
+        out
+    }
+}
+
+fn device_discovery_scopes(ctx: &OnvifContext) -> String {
+    format!(
+        "onvif://www.onvif.org/type/Network_Video_Transmitter \
+         onvif://www.onvif.org/type/video_encoder \
+         onvif://www.onvif.org/Profile/Streaming \
+         onvif://www.onvif.org/hardware/{} \
+         onvif://www.onvif.org/name/{}",
+        onvif_scope_token(&ctx.cfg.model),
+        onvif_scope_token(&ctx.name),
+    )
+}
+
+fn device_xaddr(ctx: &OnvifContext) -> String {
+    format!(
+        "http://{}:{}/onvif/device_service",
+        ctx.display_host(),
+        ctx.http_port
+    )
+}
+
+fn build_hello_xml(ctx: &OnvifContext, instance_id: u64, msg_num: u64) -> String {
+    let msg_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let scopes = device_discovery_scopes(ctx);
+    let xaddr = device_xaddr(ctx);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
+xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" \
+xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" \
+xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\" \
+xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">\
+<s:Header>\
+<wsa:MessageID>{msg_id}</wsa:MessageID>\
+<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>\
+<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Hello</wsa:Action>\
+<d:AppSequence InstanceId=\"{instance_id}\" MessageNumber=\"{msg_num}\"/>\
+</s:Header>\
+<s:Body>\
+<d:Hello>\
+<wsa:EndpointReference><wsa:Address>{}</wsa:Address></wsa:EndpointReference>\
+<d:Types>dn:NetworkVideoTransmitter tds:Device</d:Types>\
+<d:Scopes>{scopes}</d:Scopes>\
+<d:XAddrs>{xaddr}</d:XAddrs>\
+<d:MetadataVersion>1</d:MetadataVersion>\
+</d:Hello>\
+</s:Body>\
+</s:Envelope>",
+        ctx.endpoint_uuid
+    )
+}
+
+fn build_bye_xml(ctx: &OnvifContext, instance_id: u64, msg_num: u64) -> String {
+    let msg_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
+xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" \
+xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\">\
+<s:Header>\
+<wsa:MessageID>{msg_id}</wsa:MessageID>\
+<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>\
+<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Bye</wsa:Action>\
+<d:AppSequence InstanceId=\"{instance_id}\" MessageNumber=\"{msg_num}\"/>\
+</s:Header>\
+<s:Body>\
+<d:Bye>\
+<wsa:EndpointReference><wsa:Address>{}</wsa:Address></wsa:EndpointReference>\
+</d:Bye>\
+</s:Body>\
+</s:Envelope>",
+        ctx.endpoint_uuid
+    )
+}
+
+fn build_probe_matches(
+    probe_xml: &str,
+    devices: &[Arc<OnvifContext>],
+    instance_id: u64,
+) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(probe_xml) else {
+        return Vec::new();
+    };
+    let probe_node = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "Probe");
+    let Some(probe_node) = probe_node else {
+        return Vec::new();
+    };
+
+    if let Some(types_text) = find_text(probe_node, "Types") {
+        let tokens: Vec<&str> = types_text.split_whitespace().collect();
+        if !tokens.is_empty() {
+            let matches_onvif = tokens.iter().any(|t| {
+                let local = t.rsplit(':').next().unwrap_or(t);
+                local.eq_ignore_ascii_case("NetworkVideoTransmitter")
+                    || local.eq_ignore_ascii_case("Device")
+            });
+            if !matches_onvif {
+                return Vec::new();
+            }
+        }
+    }
+
+    let required_scopes: Vec<&str> = find_text(probe_node, "Scopes")
+        .map(|s| s.split_whitespace().collect())
+        .unwrap_or_default();
+
+    let relates_to = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "MessageID")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("urn:uuid:00000000-0000-0000-0000-000000000000");
+
+    let mut out = Vec::new();
+    for (idx, ctx) in devices.iter().enumerate() {
+        let scopes = device_discovery_scopes(ctx);
+        if !required_scopes.is_empty()
+            && !required_scopes
+                .iter()
+                .all(|req| scopes.split_whitespace().any(|s| s.starts_with(req)))
+        {
+            continue;
+        }
+        let msg_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let xaddr = device_xaddr(ctx);
+        let msg_num = idx as u64 + 1;
+        out.push(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
+xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" \
+xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" \
+xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\" \
+xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\">\
+<s:Header>\
+<wsa:MessageID>{msg_id}</wsa:MessageID>\
+<wsa:RelatesTo>{}</wsa:RelatesTo>\
+<wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>\
+<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</wsa:Action>\
+<d:AppSequence InstanceId=\"{instance_id}\" MessageNumber=\"{msg_num}\"/>\
+</s:Header>\
+<s:Body>\
+<d:ProbeMatches>\
+<d:ProbeMatch>\
+<wsa:EndpointReference><wsa:Address>{}</wsa:Address></wsa:EndpointReference>\
+<d:Types>dn:NetworkVideoTransmitter tds:Device</d:Types>\
+<d:Scopes>{scopes}</d:Scopes>\
+<d:XAddrs>{xaddr}</d:XAddrs>\
+<d:MetadataVersion>1</d:MetadataVersion>\
+</d:ProbeMatch>\
+</d:ProbeMatches>\
+</s:Body>\
+</s:Envelope>",
+            xml_escape(relates_to),
+            ctx.endpoint_uuid
+        ));
+    }
+    out
+}
+
+struct DiscoveryHub {
+    devices: Mutex<BTreeMap<String, Arc<OnvifContext>>>,
+    started: AtomicBool,
+    listening: AtomicBool,
+    instance_id: u64,
+    msg_seq: AtomicU64,
+}
+
+impl DiscoveryHub {
+    fn global() -> &'static Self {
+        static HUB: OnceLock<DiscoveryHub> = OnceLock::new();
+        HUB.get_or_init(|| DiscoveryHub {
+            devices: Mutex::new(BTreeMap::new()),
+            started: AtomicBool::new(false),
+            listening: AtomicBool::new(false),
+            instance_id: (now_unix_ms() / 1000).max(1),
+            msg_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.msg_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register(&'static self, ctx: Arc<OnvifContext>) -> DiscoveryGuard {
+        let id = ctx.device_id.clone();
+        self.devices
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&ctx));
+        self.ensure_listener();
+        let hello = build_hello_xml(&ctx, self.instance_id, self.next_seq());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = send_multicast_xml(&hello).await;
+            });
+        }
+        DiscoveryGuard {
+            hub: self,
+            device_id: id,
+            ctx,
+        }
+    }
+
+    fn unregister(&'static self, device_id: &str, ctx: &OnvifContext) {
+        self.devices.lock().unwrap().remove(device_id);
+        let bye = build_bye_xml(ctx, self.instance_id, self.next_seq());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = send_multicast_xml(&bye).await;
+            });
+        }
+    }
+
+    fn ensure_listener(&'static self) {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.started.store(false, Ordering::Release);
+            return;
+        };
+        handle.spawn(async move {
+            match bind_ws_discovery_socket() {
+                Ok(socket) => {
+                    self.listening.store(true, Ordering::Relaxed);
+                    tracing::info!(
+                        multicast = %WS_DISCOVERY_MCAST,
+                        port = WS_DISCOVERY_PORT,
+                        "ONVIF WS-Discovery responder listening"
+                    );
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                            continue;
+                        };
+                        let text = String::from_utf8_lossy(&buf[..len]);
+                        let devices: Vec<Arc<OnvifContext>> =
+                            self.devices.lock().unwrap().values().cloned().collect();
+                        if devices.is_empty() {
+                            continue;
+                        }
+                        let replies = build_probe_matches(&text, &devices, self.instance_id);
+                        for reply in replies {
+                            let _ = socket.send_to(reply.as_bytes(), peer).await;
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.listening.store(false, Ordering::Relaxed);
+                    self.started.store(false, Ordering::Release);
+                    tracing::warn!(%error, "ONVIF WS-Discovery socket unavailable; continuing without LAN discovery");
+                }
+            }
+        });
+    }
+}
+
+struct DiscoveryGuard {
+    hub: &'static DiscoveryHub,
+    device_id: String,
+    ctx: Arc<OnvifContext>,
+}
+
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        self.hub.unregister(&self.device_id, &self.ctx);
+    }
+}
+
+fn bind_ws_discovery_socket() -> io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    let _ = sock.set_reuse_port(true);
+    let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, WS_DISCOVERY_PORT);
+    sock.bind(&addr.into())?;
+    sock.join_multicast_v4(&WS_DISCOVERY_MCAST, &Ipv4Addr::UNSPECIFIED)?;
+    sock.set_multicast_loop_v4(true)?;
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
+async fn send_multicast_xml(xml: &str) -> io::Result<()> {
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let target = SocketAddrV4::new(WS_DISCOVERY_MCAST, WS_DISCOVERY_PORT);
+    sock.send_to(xml.as_bytes(), target).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,5 +1713,138 @@ mod tests {
 
         instance.stop().await.unwrap();
         assert_eq!(instance.snapshot().await.status, "stopped");
+    }
+
+    async fn get_http_raw(addr: &str, path: &str) -> (String, Vec<u8>) {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response should contain header separator");
+        let headers = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let body = raw[split + 4..].to_vec();
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn onvif_snapshot_returns_valid_jpeg_and_respects_channel_status() {
+        let driver = OnvifDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let instance = driver
+            .start(DeviceSpec {
+                id: "cam-onvif-snap".into(),
+                name: "ONVIF抓拍测试".into(),
+                driver: "onvif".into(),
+                config: json!({
+                    "port": 0,
+                    "rtsp_port": 0,
+                    "channels": 2,
+                    "discovery_enabled": false
+                }),
+            })
+            .await
+            .unwrap();
+        let snap = instance.snapshot().await;
+        let xaddr = snap.details["xaddr"].as_str().unwrap().to_owned();
+        let addr = xaddr
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/onvif/device_service")
+            .unwrap();
+
+        let snap_uri = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetSnapshotUri><ProfileToken>Profile_2</ProfileToken></GetSnapshotUri></s:Body></s:Envelope>",
+        )
+        .await;
+        assert!(snap_uri.contains("/snapshot?channel=2"));
+
+        let (hdr, jpeg) = get_http_raw(addr, "/snapshot?channel=2").await;
+        assert!(hdr.starts_with("HTTP/1.1 200 OK"), "hdr={hdr}");
+        assert!(hdr.contains("Content-Type: image/jpeg"), "hdr={hdr}");
+        assert!(jpeg.len() > 100);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        // Offline channel returns 503
+        instance
+            .action(
+                TOGGLE_CHANNEL_STATUS,
+                json!({"channel": 2, "online": false}),
+            )
+            .await
+            .unwrap();
+        let (hdr_off, _) = get_http_raw(addr, "/snapshot?channel=2").await;
+        assert!(hdr_off.starts_with("HTTP/1.1 503"), "hdr={hdr_off}");
+
+        // Out-of-range channel returns 404
+        let (hdr_404, _) = get_http_raw(addr, "/snapshot?channel=9").await;
+        assert!(hdr_404.starts_with("HTTP/1.1 404"), "hdr={hdr_404}");
+
+        instance.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_discovery_probe_returns_matching_onvif_devices() {
+        let ctx = Arc::new(OnvifContext {
+            device_id: "cam-disc-1".into(),
+            endpoint_uuid: stable_endpoint_uuid("cam-disc-1"),
+            name: "大厅球机".into(),
+            cfg: Config::parse(&json!({
+                "port": 8089,
+                "model": "IPC-4K",
+                "manufacturer": "VideoSim"
+            }))
+            .unwrap(),
+            http_port: 8089,
+            rtsp_port: 8554,
+            platform: Arc::new(RwLock::new(PlatformSettings {
+                ip: "192.168.10.20".into(),
+            })),
+            router: ChannelMediaRouter::new(
+                Arc::new(MediaLibrary::in_memory()),
+                1,
+                StreamProfile::new(sim_media::builtin_clip(), Some(15), None),
+                None,
+                &[],
+            )
+            .unwrap(),
+            channel_status: crate::rtsp::RtspChannelStatus::for_test(1),
+            ptz: Mutex::new(PtzState::default()),
+            soap_peers: Mutex::new(BTreeMap::new()),
+        });
+
+        let probe = r#"<?xml version="1.0" encoding="UTF-8"?>
+<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+            xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+            xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+  <e:Header>
+    <w:MessageID>uuid:probe-test-12345</w:MessageID>
+    <w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>
+    <w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>
+  </e:Header>
+  <e:Body>
+    <d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe>
+  </e:Body>
+</e:Envelope>"#;
+
+        let replies = build_probe_matches(probe, &[Arc::clone(&ctx)], 1);
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].contains("ProbeMatches"));
+        assert!(replies[0].contains("<wsa:RelatesTo>uuid:probe-test-12345</wsa:RelatesTo>"));
+        assert!(replies[0].contains("http://192.168.10.20:8089/onvif/device_service"));
+        assert!(replies[0].contains(&ctx.endpoint_uuid));
+
+        // Non-matching type should yield no replies
+        let printer_probe = probe.replace("dn:NetworkVideoTransmitter", "wsdp:Printer");
+        assert!(build_probe_matches(&printer_probe, &[ctx], 2).is_empty());
     }
 }

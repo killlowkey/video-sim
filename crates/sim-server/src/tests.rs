@@ -674,3 +674,213 @@ async fn channel_online_persists_across_restart_and_config_update() -> anyhow::R
     engine2.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn bulk_create_batch_fault_and_config_import_export() -> anyhow::Result<()> {
+    let gb_settings = Arc::new(RwLock::new(GbSettings::default()));
+    let platform_settings = Arc::new(RwLock::new(PlatformSettings::default()));
+    let mcp_settings = Arc::new(RwLock::new(McpSettings::default()));
+    let media = Arc::new(MediaLibrary::in_memory());
+    let traffic = Arc::new(TrafficMeter::default());
+    let mut registry = DriverRegistry::default();
+    for driver in sim_proto::drivers_with_context(
+        Arc::clone(&gb_settings),
+        Arc::clone(&platform_settings),
+        Arc::clone(&media),
+        Arc::clone(&traffic),
+    ) {
+        registry.register(driver)?;
+    }
+    let engine = Arc::new(Engine::new(registry, Repository::in_memory().await?));
+    let app = app(
+        api::ApiState {
+            engine: Arc::clone(&engine),
+            gb_settings: Arc::clone(&gb_settings),
+            platform_settings: Arc::clone(&platform_settings),
+            mcp_settings,
+            media,
+            traffic,
+        },
+        CancellationToken::new(),
+        "127.0.0.1".into(),
+        8080,
+    );
+
+    // 1. Bulk create 3 GB28181 devices with auto-incrementing 20-digit device_id
+    let bulk_gb_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/bulk-create",
+            Some(json!({
+                "name_prefix": "国标压测",
+                "driver": "gb28181",
+                "count": 3,
+                "start_index": 1,
+                "config": {
+                    "device_id": "34020000001320000101",
+                    "channels": 2
+                }
+            })),
+        ))
+        .await?;
+    assert_eq!(bulk_gb_res.status(), 201);
+    let bulk_gb = body(bulk_gb_res).await;
+    assert_eq!(bulk_gb["created"].as_array().unwrap().len(), 3);
+    assert_eq!(bulk_gb["created"][0]["name"], "国标压测-01");
+    assert_eq!(
+        bulk_gb["created"][0]["config"]["device_id"],
+        "34020000001320000101"
+    );
+    assert_eq!(
+        bulk_gb["created"][1]["config"]["device_id"],
+        "34020000001320000102"
+    );
+    assert_eq!(
+        bulk_gb["created"][2]["config"]["device_id"],
+        "34020000001320000103"
+    );
+
+    // 2. Bulk create 2 RTSP devices with auto_start=true and apply batch fault injection
+    let bulk_rtsp_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/bulk-create",
+            Some(json!({
+                "name_prefix": "RTSP压测",
+                "driver": "rtsp",
+                "count": 2,
+                "auto_start": true,
+                "config": { "port": 0, "channels": 2 }
+            })),
+        ))
+        .await?;
+    assert_eq!(bulk_rtsp_res.status(), 201);
+    let bulk_rtsp = body(bulk_rtsp_res).await;
+    assert_eq!(bulk_rtsp["started"], 2);
+    let rtsp_ids: Vec<String> = bulk_rtsp["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect();
+
+    let batch_fault_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/batch",
+            Some(json!({
+                "action": "set_fault_profile",
+                "ids": rtsp_ids,
+                "params": {
+                    "enabled": true,
+                    "packet_loss_pct": 5.0,
+                    "delay_ms": 80
+                }
+            })),
+        ))
+        .await?;
+    assert_eq!(batch_fault_res.status(), 200);
+    let batch_fault = body(batch_fault_res).await;
+    assert_eq!(batch_fault["succeeded"], 2);
+    let snap = engine.snapshot(&rtsp_ids[0]).await?;
+    assert_eq!(snap.details["fault_active"], true);
+    assert_eq!(snap.details["fault"]["delay_ms"], 80);
+
+    // 3. Export bundle (including settings)
+    let set_pf = app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/v1/settings/platform",
+            Some(json!({ "ip": "192.168.100.88" })),
+        ))
+        .await?;
+    assert_eq!(set_pf.status(), 200);
+
+    let export_res = app
+        .clone()
+        .oneshot(request(Method::GET, "/api/v1/export", None))
+        .await?;
+    assert_eq!(export_res.status(), 200);
+    let bundle = body(export_res).await;
+    assert_eq!(bundle["version"], 1);
+    assert_eq!(bundle["devices"].as_array().unwrap().len(), 5);
+    assert_eq!(bundle["platform"]["ip"], "192.168.100.88");
+
+    // 4. Invalid replace import must NOT wipe existing devices
+    let bad_replace = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/import",
+            Some(json!({
+                "mode": "replace",
+                "include_settings": false,
+                "bundle": {
+                    "version": 1,
+                    "devices": [
+                        { "name": "坏设备", "driver": "unknown_driver", "config": {} }
+                    ]
+                }
+            })),
+        ))
+        .await?;
+    assert_eq!(bad_replace.status(), 422);
+    assert_eq!(engine.list().await?.len(), 5);
+
+    // 5. Valid replace import replaces devices & updates platform settings
+    let mut modified_bundle = bundle.clone();
+    modified_bundle["platform"]["ip"] = json!("10.20.30.40");
+    modified_bundle["devices"] = json!([
+        { "name": "导入相机A", "driver": "rtsp", "config": { "port": 0 } }
+    ]);
+    let replace_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/import",
+            Some(json!({
+                "mode": "replace",
+                "include_settings": true,
+                "bundle": modified_bundle
+            })),
+        ))
+        .await?;
+    assert_eq!(replace_res.status(), 200);
+    let replace_json = body(replace_res).await;
+    assert_eq!(replace_json["deleted"], 5);
+    assert_eq!(replace_json["created"], 1);
+    assert_eq!(replace_json["settings_updated"], true);
+    assert_eq!(platform_settings.read().unwrap().ip, "10.20.30.40");
+    assert_eq!(engine.list().await?.len(), 1);
+
+    // 6. Merge import appends without deleting
+    let merge_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/import",
+            Some(json!({
+                "mode": "merge",
+                "include_settings": false,
+                "bundle": {
+                    "version": 1,
+                    "devices": [
+                        { "name": "合并相机B", "driver": "onvif", "config": { "port": 0, "discovery_enabled": false } }
+                    ]
+                }
+            })),
+        ))
+        .await?;
+    assert_eq!(merge_res.status(), 200);
+    let merge_json = body(merge_res).await;
+    assert_eq!(merge_json["deleted"], 0);
+    assert_eq!(merge_json["created"], 1);
+    assert_eq!(engine.list().await?.len(), 2);
+
+    engine.shutdown().await;
+    Ok(())
+}

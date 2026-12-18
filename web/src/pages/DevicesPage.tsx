@@ -1,12 +1,14 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronRight,
+  CopyPlus,
   LoaderCircle,
   Plus,
   Power,
   PowerOff,
   Trash2,
   Video,
+  WifiOff,
 } from 'lucide-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
@@ -368,6 +370,71 @@ export function DevicesPage({
     }
   }
 
+  async function runBatchFault(enabled: boolean) {
+    if (batchBusy || selectedIds.size === 0) return
+    const key = enabled ? 'fault-on' : 'fault-off'
+    setBatchBusy(key)
+    try {
+      const res = await api.batch({
+        action: 'set_fault_profile',
+        ids: Array.from(selectedIds),
+        params: enabled
+          ? { enabled: true, packet_loss_pct: 5, burst_loss_len: 2, delay_ms: 80, jitter_ms: 30, drop_keyframes: false, corrupt_pct: 0 }
+          : { enabled: false, packet_loss_pct: 0, burst_loss_len: 1, delay_ms: 0, jitter_ms: 0, drop_keyframes: false, corrupt_pct: 0, freeze_ms: 0 },
+      })
+      const label = enabled ? '注入弱网' : '恢复正常网络'
+      if (res.failed.length > 0) {
+        onNotify(`${label}成功 ${res.succeeded} 台，失败 ${res.failed.length} 台（仅运行中设备生效）`, 'error')
+      } else {
+        onNotify(`已对 ${res.succeeded} 台设备${label}`)
+      }
+      loadPage(true)
+    } catch (err) {
+      onNotify(errorMessage(err), 'error')
+    } finally {
+      setBatchBusy('')
+    }
+  }
+
+  async function handleClone(device: Device) {
+    if (busyById[device.id]) return
+    setBusyById(prev => ({ ...prev, [device.id]: 'clone' }))
+    try {
+      const nextConfig: Record<string, unknown> = { ...device.config }
+      // Reset pinned listening ports so the cloned device won't collide on start
+      if (typeof nextConfig.port === 'number' && nextConfig.port > 0) nextConfig.port = 0
+      if (typeof nextConfig.rtsp_port === 'number' && nextConfig.rtsp_port > 0) nextConfig.rtsp_port = 0
+      if (device.driver === 'gb28181') {
+        const res = await api.bulkCreate({
+          name_prefix: `${device.name}-副本`,
+          driver: device.driver,
+          count: 1,
+          start_index: 1,
+          port_step: 0,
+          config: nextConfig,
+          auto_start: false,
+        })
+        onNotify(`已克隆 ${res.created[0]?.name || device.name}`)
+      } else {
+        const cloned = await api.create({
+          name: `${device.name}-副本`.slice(0, 80),
+          driver: device.driver,
+          config: nextConfig,
+        })
+        onNotify(`已克隆 ${cloned.name}`)
+      }
+      loadPage(false)
+    } catch (err) {
+      onNotify(errorMessage(err), 'error')
+    } finally {
+      setBusyById(prev => {
+        const next = { ...prev }
+        delete next[device.id]
+        return next
+      })
+    }
+  }
+
   async function handleDelete(device: Device) {
     if (busyById[device.id]) return
     setBusyById(prev => ({ ...prev, [device.id]: 'delete' }))
@@ -471,6 +538,25 @@ export function DevicesPage({
               >
                 <PowerOff size={12} strokeWidth={2.2} />
                 <span>停止</span>
+              </button>
+              <button
+                type="button"
+                className="btn secondary xs"
+                disabled={Boolean(batchBusy)}
+                onClick={() => void runBatchFault(true)}
+                title="对选中运行中设备应用 5% 丢包 / 80ms 延迟"
+              >
+                <WifiOff size={12} />
+                <span>弱网</span>
+              </button>
+              <button
+                type="button"
+                className="btn ghost xs"
+                disabled={Boolean(batchBusy)}
+                onClick={() => void runBatchFault(false)}
+                title="清除选中设备弱网注入"
+              >
+                <span>清弱网</span>
               </button>
               {confirmBatchDelete ? (
                 <div className="confirm-inline">
@@ -623,7 +709,12 @@ export function DevicesPage({
                         />
                       </td>
                       <td>
-                        <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
+                        <div className="status-stack">
+                          <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
+                          {isObject(device.state?.details) && device.state.details.fault_active === true && (
+                            <span className="fault-mini-badge">弱网中</span>
+                          )}
+                        </div>
                       </td>
                       <td className="col-right" onClick={stopProp}>
                         <div className="row-actions">
@@ -655,6 +746,16 @@ export function DevicesPage({
                                 label={`启停 ${device.name}`}
                                 onChange={next => void toggleDevice(device, next)}
                               />
+                              <button
+                                type="button"
+                                className="btn-icon sm"
+                                title="克隆设备"
+                                aria-label={`克隆 ${device.name}`}
+                                disabled={Boolean(rowBusy)}
+                                onClick={() => void handleClone(device)}
+                              >
+                                <CopyPlus size={14} />
+                              </button>
                               <button
                                 type="button"
                                 className="btn-icon sm danger-hover"

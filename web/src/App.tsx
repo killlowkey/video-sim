@@ -3,6 +3,7 @@ import {
   Command,
   Cpu,
   Film,
+  Layers,
   LayoutGrid,
   Menu,
   Plus,
@@ -26,6 +27,7 @@ import {
   type PlatformSettings,
   type Readout,
 } from './api'
+import { BulkCreateModal } from './components/BulkCreateModal'
 import { DeviceModal } from './components/DeviceModal'
 import { type CommandItem, CommandPalette, Toast } from './components/ui'
 import { DashboardPage } from './pages/DashboardPage'
@@ -78,6 +80,7 @@ export function App() {
   const [refreshToken, setRefreshToken] = useState(0)
 
   const [createDriver, setCreateDriver] = useState<string | null>(null)
+  const [bulkCreateDriver, setBulkCreateDriver] = useState<string | null>(null)
   const [spotlightOpen, setSpotlightOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [toast, setToast] = useState<{ text: string; tone: 'success' | 'error' }>()
@@ -343,6 +346,15 @@ export function App() {
               </button>
               <button
                 type="button"
+                className="btn secondary sm"
+                disabled={!drivers.length}
+                onClick={() => setBulkCreateDriver('')}
+              >
+                <Layers size={15} />
+                <span>批量生成</span>
+              </button>
+              <button
+                type="button"
                 className="btn primary sm"
                 disabled={!drivers.length}
                 onClick={() => setCreateDriver('')}
@@ -439,6 +451,12 @@ export function App() {
                     setMcp({ data: updated })
                     notify(msg)
                   }}
+                  onConfigImported={msg => {
+                    loadMeta()
+                    setRefreshToken(t => t + 1)
+                    notify(msg)
+                  }}
+                  onNotify={notify}
                 />
               )}
             />
@@ -446,6 +464,32 @@ export function App() {
           </Routes>
         </main>
       </div>
+
+      {bulkCreateDriver !== null && (
+        <BulkCreateModal
+          drivers={drivers}
+          existingGbIds={knownGbIds}
+          mediaFiles={mediaFiles}
+          gbGlobal={gbSettings}
+          defaultDriver={bulkCreateDriver || undefined}
+          onMediaUploaded={item => setMediaFiles(prev => [...prev.filter(m => m.id !== item.id), item])}
+          onClose={() => setBulkCreateDriver(null)}
+          onCreated={res => {
+            setBulkCreateDriver(null)
+            const total = res.created.length
+            if (res.failed.length > 0) {
+              notify(`已生成 ${total} 台（启动 ${res.started} 台，${res.failed.length} 台启动失败）`, 'error')
+            } else if (res.started > 0) {
+              notify(`已批量生成并启动 ${total} 台设备`)
+            } else {
+              notify(`已批量生成 ${total} 台设备`)
+            }
+            setRefreshToken(t => t + 1)
+            loadMeta()
+            navigate('/devices')
+          }}
+        />
+      )}
 
       {createDriver !== null && (
         <DeviceModal

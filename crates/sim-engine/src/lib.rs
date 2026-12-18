@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 use sim_db::Repository;
 use sim_sdk::{
-    BatchDevicesRequest, BatchFailure, BatchResult, CreateDevice, DeviceInstance, DeviceSpec,
-    DeviceWithState, DriverDescriptor, DriverError, DriverRegistry, PagedDevices, RuntimeSnapshot,
-    UpdateDevice,
+    BatchDevicesRequest, BatchFailure, BatchResult, BulkCreateDevicesRequest, BulkCreateResult,
+    CreateDevice, DeviceInstance, DeviceSpec, DeviceWithState, DriverDescriptor, DriverError,
+    DriverRegistry, PagedDevices, RuntimeSnapshot, UpdateDevice,
 };
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
@@ -214,8 +214,14 @@ impl Engine {
 
     pub async fn batch(&self, req: BatchDevicesRequest) -> Result<BatchResult, Error> {
         let action = req.action.trim().to_ascii_lowercase();
-        if !matches!(action.as_str(), "start" | "stop" | "delete") {
-            return Err(DriverError::Invalid("批量操作仅支持 start、stop 或 delete".into()).into());
+        if !matches!(
+            action.as_str(),
+            "start" | "stop" | "delete" | "set_fault_profile"
+        ) {
+            return Err(DriverError::Invalid(
+                "批量操作仅支持 start、stop、delete 或 set_fault_profile".into(),
+            )
+            .into());
         }
 
         let targets: Vec<DeviceSpec> = if req.all {
@@ -249,12 +255,17 @@ impl Engine {
 
         let mut succeeded = 0usize;
         let mut failed = Vec::new();
+        let fault_params = req.params.unwrap_or_else(|| json!({}));
 
         for dev in targets {
             let outcome = match action.as_str() {
                 "start" => self.start(&dev.id).await.map(|_| ()),
                 "stop" => self.stop(&dev.id).await.map(|_| ()),
                 "delete" => self.delete(&dev.id).await,
+                "set_fault_profile" => self
+                    .action(&dev.id, "set_fault_profile", fault_params.clone())
+                    .await
+                    .map(|_| ()),
                 _ => Ok(()),
             };
             match outcome {
@@ -268,6 +279,200 @@ impl Engine {
         }
 
         Ok(BatchResult { succeeded, failed })
+    }
+
+    pub fn validate_create_input(
+        &self,
+        name: &str,
+        driver: &str,
+        config: &Value,
+    ) -> Result<String, Error> {
+        let valid_name = validate_name(name)?;
+        self.registry
+            .get(driver)
+            .ok_or_else(|| DriverError::Invalid(format!("未知设备驱动: {driver}")))?
+            .validate(config)?;
+        Ok(valid_name)
+    }
+
+    pub async fn bulk_create(
+        &self,
+        req: BulkCreateDevicesRequest,
+    ) -> Result<BulkCreateResult, Error> {
+        const MAX_BULK_COUNT: usize = 200;
+        let prefix = validate_name(&req.name_prefix)?;
+        if req.count == 0 || req.count > MAX_BULK_COUNT {
+            return Err(
+                DriverError::Invalid(format!("批量创建数量须在 1–{MAX_BULK_COUNT} 之间")).into(),
+            );
+        }
+        let driver = self
+            .registry
+            .get(&req.driver)
+            .ok_or_else(|| DriverError::Invalid("未知设备驱动".into()))?;
+
+        let existing = self.repo.list().await?;
+        if existing.len().saturating_add(req.count) > MAX_DEVICES {
+            return Err(Error::Conflict("批量创建将超过设备数量上限"));
+        }
+
+        let used_gb_ids: std::collections::HashSet<String> = existing
+            .iter()
+            .filter(|d| d.driver == "gb28181")
+            .filter_map(|d| {
+                d.config
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+
+        let base_obj = match &req.config {
+            Value::Object(map) => map.clone(),
+            Value::Null => serde_json::Map::new(),
+            _ => {
+                return Err(DriverError::Invalid("设备配置模板必须为 JSON 对象".into()).into());
+            }
+        };
+
+        let last_num = req.start_index.saturating_add(req.count.saturating_sub(1));
+        let pad_width = if last_num >= 1000 {
+            4
+        } else if last_num >= 100 {
+            3
+        } else {
+            2
+        };
+
+        // Pre-compute and validate all device specs before persisting anything
+        let mut specs_to_create: Vec<CreateDevice> = Vec::with_capacity(req.count);
+        let mut next_auto_gb_id: u128 = if req.driver == "gb28181" {
+            if let Some(raw) = base_obj.get("device_id").and_then(Value::as_str)
+                && raw.len() == 20
+                && raw.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(parsed) = raw.parse::<u128>()
+            {
+                parsed
+            } else {
+                34020000001320000000u128.saturating_add(req.start_index as u128)
+            }
+        } else {
+            0
+        };
+        let mut reserved_gb_ids = used_gb_ids;
+
+        for i in 0..req.count {
+            let num = req.start_index.saturating_add(i);
+            let suffix = format!("{num:0pad_width$}");
+            let mut name = format!("{prefix}-{suffix}");
+            if name.chars().count() > 80 {
+                let trim_len = 80usize.saturating_sub(suffix.len() + 1);
+                let trimmed: String = prefix.chars().take(trim_len).collect();
+                name = format!("{trimmed}-{suffix}");
+            }
+            let valid_name = validate_name(&name)?;
+
+            let mut cfg = base_obj.clone();
+
+            // Increment non-zero port fields when port_step > 0
+            if req.port_step > 0 && i > 0 {
+                let delta = u64::from(req.port_step).saturating_mul(i as u64);
+                for key in ["port", "rtsp_port"] {
+                    if let Some(base_port) = cfg.get(key).and_then(Value::as_u64)
+                        && base_port > 0
+                    {
+                        let next_port = base_port.saturating_add(delta);
+                        if next_port > 65535 {
+                            return Err(DriverError::Invalid(format!(
+                                "端口 {key} 递增后超出 65535（第 {} 台）",
+                                i + 1
+                            ))
+                            .into());
+                        }
+                        cfg.insert(key.into(), json!(next_port));
+                    }
+                }
+            }
+
+            // Driver-specific smart auto-increment
+            match req.driver.as_str() {
+                "gb28181" => {
+                    let mut candidate = next_auto_gb_id;
+                    let mut formatted = format!("{candidate:020}");
+                    while reserved_gb_ids.contains(&formatted) {
+                        candidate = candidate.saturating_add(1);
+                        formatted = format!("{candidate:020}");
+                    }
+                    reserved_gb_ids.insert(formatted.clone());
+                    next_auto_gb_id = candidate.saturating_add(1);
+                    cfg.insert("device_id".into(), json!(formatted));
+                }
+                "rtmp" => {
+                    if req.count > 1
+                        && let Some(base_key) = cfg.get("stream_key").and_then(Value::as_str)
+                        && !base_key.trim().is_empty()
+                    {
+                        cfg.insert(
+                            "stream_key".into(),
+                            json!(format!("{}-{suffix}", base_key.trim())),
+                        );
+                    }
+                }
+                "itc_nettv" => {
+                    if req.count > 1
+                        && let Some(base_sn) = cfg.get("serial_number").and_then(Value::as_str)
+                        && !base_sn.trim().is_empty()
+                    {
+                        cfg.insert(
+                            "serial_number".into(),
+                            json!(format!("{}-{suffix}", base_sn.trim())),
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            let cfg_val = Value::Object(cfg);
+            driver.validate(&cfg_val)?;
+            specs_to_create.push(CreateDevice {
+                name: valid_name,
+                driver: req.driver.clone(),
+                config: cfg_val,
+            });
+        }
+
+        let mut created = Vec::with_capacity(specs_to_create.len());
+        {
+            let lifecycle = self.lifecycle.lock().await;
+            if lifecycle.closing {
+                return Err(Error::Conflict("服务正在停止"));
+            }
+            for item in specs_to_create {
+                let spec = self.repo.create(item).await?;
+                created.push(spec);
+            }
+        }
+
+        let mut started = 0usize;
+        let mut failed = Vec::new();
+        if req.auto_start {
+            for dev in &created {
+                match self.start(&dev.id).await {
+                    Ok(_) => started += 1,
+                    Err(err) => failed.push(BatchFailure {
+                        id: dev.id.clone(),
+                        name: dev.name.clone(),
+                        error: err.to_string(),
+                    }),
+                }
+            }
+        }
+
+        Ok(BulkCreateResult {
+            created,
+            started,
+            failed,
+        })
     }
 
     pub async fn create(&self, mut input: CreateDevice) -> Result<DeviceSpec, Error> {
@@ -737,6 +942,7 @@ mod tests {
                 driver: None,
                 status: None,
                 q: None,
+                params: None,
             })
             .await
             .unwrap();
@@ -751,6 +957,7 @@ mod tests {
                 driver: None,
                 status: Some("stopped".into()),
                 q: None,
+                params: None,
             })
             .await
             .unwrap();

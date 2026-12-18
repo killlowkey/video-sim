@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use sim_engine::{Engine, Error};
 use sim_media::MediaLibrary;
 use sim_sdk::{
-    BatchDevicesRequest, BatchResult, CreateDevice, DeviceSpec, DeviceWithState, DriverDescriptor,
-    DriverError, GbSettings, McpSettings, MediaFileInfo, PlatformSettings, RuntimeSnapshot,
-    TrafficMeter, UpdateDevice,
+    BatchDevicesRequest, BatchFailure, BatchResult, BulkCreateDevicesRequest, BulkCreateResult,
+    ConfigBundle, CreateDevice, DeviceSpec, DeviceWithState, DriverDescriptor, DriverError,
+    ExportDevice, GbSettings, ImportConfigRequest, ImportConfigResult, McpSettings, MediaFileInfo,
+    PlatformSettings, RuntimeSnapshot, TrafficMeter, UpdateDevice,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -89,6 +90,9 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/streams", get(streams_handler))
         .route("/api/v1/devices", get(list).post(create))
         .route("/api/v1/devices/batch", post(batch))
+        .route("/api/v1/devices/bulk-create", post(bulk_create))
+        .route("/api/v1/export", get(export_config))
+        .route("/api/v1/import", post(import_config))
         .route(
             "/api/v1/devices/{id}",
             get(get_one).put(update).delete(remove),
@@ -204,6 +208,159 @@ async fn batch(
     Json(input): Json<BatchDevicesRequest>,
 ) -> Result<Json<BatchResult>, ApiError> {
     Ok(Json(state.engine.batch(input).await?))
+}
+
+async fn bulk_create(
+    State(state): State<ApiState>,
+    Json(input): Json<BulkCreateDevicesRequest>,
+) -> Result<(StatusCode, Json<BulkCreateResult>), ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(state.engine.bulk_create(input).await?),
+    ))
+}
+
+async fn export_config(State(state): State<ApiState>) -> Result<Json<ConfigBundle>, ApiError> {
+    let devices = state
+        .engine
+        .list()
+        .await?
+        .into_iter()
+        .map(|d| ExportDevice {
+            name: d.name,
+            driver: d.driver,
+            config: d.config,
+        })
+        .collect();
+    let gb28181 = Some(state.gb_settings.read().unwrap().clone());
+    let platform = Some(state.platform_settings.read().unwrap().clone());
+    let exported_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(Json(ConfigBundle {
+        version: 1,
+        exported_at_ms,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        gb28181,
+        platform,
+        devices,
+    }))
+}
+
+async fn import_config(
+    State(state): State<ApiState>,
+    Json(req): Json<ImportConfigRequest>,
+) -> Result<Json<ImportConfigResult>, ApiError> {
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "merge" | "replace") {
+        return Err(ApiError(Error::Driver(DriverError::Invalid(
+            "导入模式仅支持 merge 或 replace".into(),
+        ))));
+    }
+    if req.bundle.version != 1 {
+        return Err(ApiError(Error::Driver(DriverError::Invalid(format!(
+            "不支持的配置包版本: {}",
+            req.bundle.version
+        )))));
+    }
+
+    // Validate settings before making any mutations
+    let mut next_gb = req.bundle.gb28181.clone();
+    if req.include_settings
+        && let Some(ref mut gb) = next_gb
+    {
+        gb.normalize();
+        sim_proto::validate_gb_settings(gb)
+            .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
+    }
+    let mut next_platform = req.bundle.platform.clone();
+    if req.include_settings
+        && let Some(ref mut pf) = next_platform
+    {
+        pf.normalize();
+        pf.validate()
+            .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
+    }
+
+    // In replace mode, validate all devices first so a broken bundle never wipes existing data
+    if mode == "replace" {
+        for (idx, item) in req.bundle.devices.iter().enumerate() {
+            state
+                .engine
+                .validate_create_input(&item.name, &item.driver, &item.config)
+                .map_err(|err| {
+                    ApiError(Error::Driver(DriverError::Invalid(format!(
+                        "第 {} 台设备「{}」校验失败: {}",
+                        idx + 1,
+                        item.name,
+                        err
+                    ))))
+                })?;
+        }
+    }
+
+    let mut deleted = 0usize;
+    if mode == "replace" {
+        let existing = state.engine.list().await?;
+        for dev in existing {
+            state.engine.delete(&dev.id).await?;
+            deleted += 1;
+        }
+    }
+
+    let mut settings_updated = false;
+    if req.include_settings {
+        if let Some(gb) = next_gb {
+            let serialized = serde_json::to_value(&gb)
+                .map_err(|e| ApiError(Error::Driver(DriverError::Invalid(e.to_string()))))?;
+            state
+                .engine
+                .set_setting(GB_SETTINGS_KEY, serialized)
+                .await?;
+            *state.gb_settings.write().unwrap() = gb;
+            settings_updated = true;
+        }
+        if let Some(pf) = next_platform {
+            let serialized = serde_json::to_value(&pf)
+                .map_err(|e| ApiError(Error::Driver(DriverError::Invalid(e.to_string()))))?;
+            state
+                .engine
+                .set_setting(PLATFORM_SETTINGS_KEY, serialized)
+                .await?;
+            *state.platform_settings.write().unwrap() = pf;
+            settings_updated = true;
+        }
+    }
+
+    let mut created = 0usize;
+    let mut failed = Vec::new();
+    for (idx, item) in req.bundle.devices.into_iter().enumerate() {
+        let name = item.name.clone();
+        match state
+            .engine
+            .create(CreateDevice {
+                name: item.name,
+                driver: item.driver,
+                config: item.config,
+            })
+            .await
+        {
+            Ok(_) => created += 1,
+            Err(err) => failed.push(BatchFailure {
+                id: format!("#{}", idx + 1),
+                name,
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    Ok(Json(ImportConfigResult {
+        created,
+        deleted,
+        settings_updated,
+        failed,
+    }))
 }
 
 async fn create(

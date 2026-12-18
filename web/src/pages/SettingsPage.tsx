@@ -1,7 +1,8 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
-import { Eye, EyeOff, RefreshCw, RotateCcw, Save } from 'lucide-react'
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { Download, Eye, EyeOff, RefreshCw, RotateCcw, Save, Upload } from 'lucide-react'
 import {
   api,
+  type ConfigBundle,
   DEFAULT_GB_PLATFORM_ID,
   DEFAULT_GB_PORT,
   errorMessage,
@@ -47,6 +48,8 @@ export function SettingsPage({
   onPlatformSaved,
   onGbSaved,
   onMcpUpdated,
+  onConfigImported,
+  onNotify,
 }: {
   platformSettings: PlatformSettings
   gbSettings: GbSettings
@@ -54,6 +57,8 @@ export function SettingsPage({
   onPlatformSaved: (saved: PlatformSettings) => void
   onGbSaved: (saved: GbSettings) => void
   onMcpUpdated: (saved: McpInfo, message: string) => void
+  onConfigImported?: (message: string) => void
+  onNotify?: (message: string, tone?: 'success' | 'error') => void
 }) {
   // Platform IP & NIC state
   const [ip, setIp] = useState(platformSettings.ip || '')
@@ -91,6 +96,77 @@ export function SettingsPage({
   const [showPass, setShowPass] = useState(false)
   const [gbBusy, setGbBusy] = useState(false)
   const [gbError, setGbError] = useState('')
+
+  // Config Backup / Restore
+  const [exportBusy, setExportBusy] = useState(false)
+  const [importBusy, setImportBusy] = useState(false)
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importSettings, setImportSettings] = useState(true)
+  const [importError, setImportError] = useState('')
+  const [importInfo, setImportInfo] = useState('')
+  const importFileRef = useRef<HTMLInputElement>(null)
+
+  async function handleExportConfig() {
+    if (exportBusy) return
+    setExportBusy(true)
+    setImportError('')
+    try {
+      const bundle = await api.exportConfig()
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      a.href = url
+      a.download = `videosim-backup-${stamp}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      onNotify?.(`已导出 ${bundle.devices.length} 台设备及系统设置`)
+    } catch (err) {
+      setImportError(errorMessage(err))
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
+  async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file || importBusy) return
+    setImportError('')
+    setImportInfo('')
+    setImportBusy(true)
+    try {
+      const text = await file.text()
+      let parsed: ConfigBundle
+      try {
+        parsed = JSON.parse(text) as ConfigBundle
+      } catch {
+        throw new Error('所选文件不是有效的 JSON 格式')
+      }
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.version !== 'number' || !Array.isArray(parsed.devices)) {
+        throw new Error('配置文件缺少 version 或 devices 字段')
+      }
+      const res = await api.importConfig({
+        mode: importMode,
+        include_settings: importSettings,
+        bundle: parsed,
+      })
+      const summary = [
+        res.deleted > 0 ? `替换原有 ${res.deleted} 台` : '',
+        `导入 ${res.created} 台设备`,
+        res.settings_updated ? '已同步全局设置' : '',
+        res.failed.length > 0 ? `${res.failed.length} 台失败` : '',
+      ].filter(Boolean).join('，')
+      setImportInfo(summary)
+      onConfigImported?.(summary)
+    } catch (err) {
+      setImportError(errorMessage(err))
+    } finally {
+      setImportBusy(false)
+    }
+  }
 
   useEffect(() => {
     const addr = splitLegacyUpstream(gbSettings)
@@ -555,6 +631,92 @@ export function SettingsPage({
             </div>
           </div>
         </form>
+      </div>
+
+      {/* Config Backup & Restore */}
+      <div className="settings-section">
+        <div className="settings-section-head">
+          <h2>配置备份与恢复</h2>
+          <p className="settings-hint">导出当前设备列表与全局设置为 JSON 场景包，或导入已有配置快速重建测试环境。</p>
+        </div>
+        <div className="settings-card">
+          <div className="settings-row">
+            <span className="settings-row-label">导出配置</span>
+            <div className="settings-row-control">
+              <button
+                type="button"
+                className="btn secondary sm"
+                disabled={exportBusy}
+                onClick={() => void handleExportConfig()}
+              >
+                <Download size={13} />
+                <span>{exportBusy ? '导出中…' : '导出 JSON 场景包'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <span className="settings-row-label">导入模式</span>
+            <div className="settings-row-control">
+              <SegmentedControl
+                ariaLabel="导入模式"
+                disabled={importBusy}
+                value={importMode}
+                onChange={v => setImportMode(v === 'replace' ? 'replace' : 'merge')}
+                options={[
+                  { value: 'merge', label: '追加合并' },
+                  { value: 'replace', label: '清空覆盖' },
+                ]}
+              />
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <span className="settings-row-label">同时恢复全局设置</span>
+            <div className="settings-row-control">
+              <AppleSwitch
+                checked={importSettings}
+                disabled={importBusy}
+                label="同时恢复全局设置"
+                onChange={setImportSettings}
+              />
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <span className="settings-row-label">导入文件</span>
+            <div className="settings-row-control">
+              <input
+                ref={importFileRef}
+                type="file"
+                accept=".json,application/json"
+                hidden
+                onChange={e => void handleImportFile(e)}
+              />
+              <button
+                type="button"
+                className="btn primary sm"
+                disabled={importBusy}
+                onClick={() => importFileRef.current?.click()}
+              >
+                <Upload size={13} />
+                <span>{importBusy ? '导入中…' : importMode === 'replace' ? '选择 JSON 并覆盖导入' : '选择 JSON 并追加导入'}</span>
+              </button>
+            </div>
+          </div>
+
+          {importError && (
+            <div className="settings-row">
+              <Notice>{importError}</Notice>
+            </div>
+          )}
+
+          {importInfo && !importError && (
+            <div className="settings-row">
+              <span className="settings-hint">{importInfo}</span>
+            </div>
+          )}
+        </div>
       </div>
     </div>
     </div>

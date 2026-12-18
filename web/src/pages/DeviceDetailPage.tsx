@@ -33,8 +33,10 @@ import {
   isObject,
   jsonText,
   type MediaFileInfo,
+  type NetFaultProfile,
   type Readout,
 } from '../api'
+import { FaultControlCard } from '../components/FaultControlCard'
 import { ItcEventSimulator } from '../components/ItcEventSimulator'
 import { SchemaForm } from '../components/SchemaForm'
 import { AppleSwitch, CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
@@ -60,6 +62,8 @@ import {
 type DetailTab = 'overview' | 'channels' | 'streams' | 'events' | 'control' | 'config' | 'raw'
 
 const CHANNEL_STATUS_ACTION = 'toggle_channel_status'
+const FAULT_ACTION = 'set_fault_profile'
+const SWITCH_MEDIA_ACTION = 'switch_media'
 
 interface DeviceDetailPageProps {
   drivers: Driver[]
@@ -194,6 +198,24 @@ export function DeviceDetailPage({
     }
   }
 
+  async function handleSwitchChannelMedia(channel: number, mediaFile: string) {
+    if (!device || busy || !isRunningOrStarting || !mediaFile) return
+    setBusy(`media-${channel}`)
+    try {
+      await api.action(device.id, SWITCH_MEDIA_ACTION, {
+        channel,
+        media_file: mediaFile,
+      })
+      const targetName = mediaFiles.find(m => m.id === mediaFile)?.name || mediaFile
+      onNotify(channel === 0 ? `全部通道已切换媒体源：${targetName}` : `CH${String(channel).padStart(2, '0')} 已切换媒体源：${targetName}`)
+      await loadDevice(true)
+    } catch (err) {
+      onNotify(`切换媒体源失败：${errorMessage(err)}`, 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function handleStopStream(stream: GbStreamInfo) {
     if (!device || stoppingCallId) return
     setStoppingCallId(stream.call_id)
@@ -310,6 +332,15 @@ export function DeviceDetailPage({
   const channelOnline: unknown[] = Array.isArray(detailObj?.channel_online) ? detailObj.channel_online : []
   const allActions = driver?.actions ?? []
   const canControlChannels = allActions.some(a => a.id === CHANNEL_STATUS_ACTION)
+  const canControlFault = allActions.some(a => a.id === FAULT_ACTION)
+  const canSwitchMedia = allActions.some(a => a.id === SWITCH_MEDIA_ACTION)
+  const faultActive = detailObj?.fault_active === true
+  const currentFault = isObject(detailObj?.fault) ? (detailObj.fault as unknown as NetFaultProfile) : undefined
+  const defaultMediaId = typeof detailObj?.media_file === 'string'
+    ? detailObj.media_file
+    : typeof device.config?.media_file === 'string'
+      ? device.config.media_file
+      : '__builtin__'
   const configuredChannels = typeof device.config?.channels === 'number' ? device.config.channels : 1
   const channelCount = Math.max(channelEndpoints.length, channelOnline.length)
     || (canControlChannels ? configuredChannels : 0)
@@ -338,13 +369,13 @@ export function DeviceDetailPage({
       : 1
 
   const detailEntries = formatDetailEntries(details).filter(
-    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online'].includes(e.key),
+    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online', 'fault'].includes(e.key),
   )
   const configEntries = formatConfigEntries(device.config)
-  const controlActions = allActions.filter(a => a.id !== CHANNEL_STATUS_ACTION && (
+  const controlActions = allActions.filter(a => a.id !== CHANNEL_STATUS_ACTION && a.id !== FAULT_ACTION && (
     device.driver !== 'itc_nettv' || !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
   ))
-  const hasControlTab = controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
+  const hasControlTab = canControlFault || controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
 
   const tabs: Array<{ id: DetailTab; label: string; icon: ReactNode; badge?: string | number; badgeLive?: boolean }> = [
     { id: 'overview', label: '概览', icon: <Cpu size={14} /> },
@@ -368,7 +399,13 @@ export function DeviceDetailPage({
         }]
       : []),
     ...(hasControlTab
-      ? [{ id: 'control' as const, label: '设备控制', icon: <Wrench size={14} /> }]
+      ? [{
+          id: 'control' as const,
+          label: '设备控制',
+          icon: <Wrench size={14} />,
+          badge: faultActive ? '弱网' : undefined,
+          badgeLive: faultActive,
+        }]
       : []),
     { id: 'config', label: editing ? '编辑配置' : '设备配置', icon: <SlidersHorizontal size={14} /> },
     { id: 'raw', label: 'JSON', icon: <Code2 size={14} /> },
@@ -600,26 +637,68 @@ export function DeviceDetailPage({
         >
           <div className="card-head">
             <h2 className="card-title">通道列表</h2>
-            {channelOnline.length > 0 && isRunningOrStarting && (
-              <span className="sub-tag mono" aria-live="polite">{onlineCount} / {channelCount} 在线</span>
-            )}
+            <div className="row-actions">
+              {canSwitchMedia && isRunningOrStarting && mediaFiles.length > 0 && (
+                <select
+                  aria-label="全部通道热切媒体源"
+                  className="channel-media-select"
+                  disabled={Boolean(busy)}
+                  defaultValue=""
+                  onChange={e => {
+                    const val = e.target.value
+                    e.target.value = ''
+                    if (val) void handleSwitchChannelMedia(0, val)
+                  }}
+                >
+                  <option value="">全部通道切源…</option>
+                  {mediaFiles.map(m => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.video_codec || 'H264'}{m.has_audio ? `+${m.audio_codec || 'Audio'}` : ''})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {channelOnline.length > 0 && isRunningOrStarting && (
+                <span className="sub-tag mono" aria-live="polite">{onlineCount} / {channelCount} 在线</span>
+              )}
+            </div>
           </div>
           {canControlChannels && (
             <div className="card-subbar">
               {isRunningOrStarting
-                ? '通道离线时会断开该路实时视频，其他通道不受影响。'
-                : '设备启动后可切换通道状态，离线状态会在重启后保留。'}
+                ? '通道离线时会断开该路实时视频，其他通道不受影响；可直接按通道热切换视频源。'
+                : '设备启动后可切换通道状态与视频源，离线状态会在重启后保留。'}
             </div>
           )}
           <ul className="detail-channel-list">
             {channels.map(channel => {
-              const pending = busy === `channel-${channel.number}`
+              const pending = busy === `channel-${channel.number}` || busy === `media-${channel.number}`
               return (
                 <li key={channel.number} className="detail-channel-row" aria-busy={pending || undefined}>
                   <strong className="mono">{channel.label}</strong>
                   <div className="detail-channel-endpoint">
                     {channel.endpoint && <CopyChip value={channel.endpoint} />}
                   </div>
+                  {canSwitchMedia && isRunningOrStarting && mediaFiles.length > 0 && (
+                    <select
+                      aria-label={`${channel.label} 切换媒体源`}
+                      className="channel-media-select"
+                      disabled={Boolean(busy)}
+                      defaultValue=""
+                      onChange={e => {
+                        const val = e.target.value
+                        e.target.value = ''
+                        if (val) void handleSwitchChannelMedia(channel.number, val)
+                      }}
+                    >
+                      <option value="">切源（当前：{formatMediaName(defaultMediaId)}）</option>
+                      {mediaFiles.map(m => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.video_codec || 'H264'}{m.has_audio ? `+${m.audio_codec || 'Audio'}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   {canControlChannels && (
                     <div className="detail-channel-control">
                       <StatusBadge
@@ -791,6 +870,19 @@ export function DeviceDetailPage({
 
       {activeTab === 'control' && hasControlTab && (
         <div className="detail-grid">
+          {canControlFault && (
+            <div className="detail-col">
+              <FaultControlCard
+                deviceId={device.id}
+                running={isRunningOrStarting}
+                current={currentFault}
+                faultActive={faultActive}
+                onNotify={onNotify}
+                onApplied={() => loadDevice(true)}
+              />
+            </div>
+          )}
+
           {device.driver === 'gb28181' && gbPresets.length > 0 && (
             <div className="detail-col">
               <section className="card">
@@ -844,6 +936,8 @@ export function DeviceDetailPage({
                         deviceId={device.id}
                         action={action}
                         running={isRunningOrStarting}
+                        mediaFiles={mediaFiles}
+                        onMediaUploaded={onMediaUploaded}
                         onCompleted={() => loadDevice(true)}
                       />
                     ))}
@@ -971,11 +1065,15 @@ function ActionRunner({
   deviceId,
   action,
   running,
+  mediaFiles,
+  onMediaUploaded,
   onCompleted,
 }: {
   deviceId: string
   action: DriverAction
   running: boolean
+  mediaFiles: MediaFileInfo[]
+  onMediaUploaded: (item: MediaFileInfo) => void
   onCompleted: () => void
 }) {
   const fields = useMemo(() => parseSchemaFields(action.input_schema), [action.input_schema])
@@ -1051,6 +1149,8 @@ function ActionRunner({
         values={values}
         errors={errors}
         disabled={busy || !running}
+        mediaFiles={mediaFiles}
+        onMediaUploaded={onMediaUploaded}
         onChange={next => {
           setValues(next)
           if (Object.keys(errors).length) setErrors({})
