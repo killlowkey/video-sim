@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { randomBytes } from 'node:crypto'
+import { createSocket } from 'node:dgram'
 
 const source = resolve(process.argv[2] ?? (process.platform === 'win32' ? 'target/debug/videosim.exe' : 'target/debug/videosim'))
 const dir = await mkdtemp(join(tmpdir(), 'videosim-check-'))
@@ -49,6 +50,55 @@ async function call(url, path, method = 'GET', body) {
   return response
 }
 
+async function testGbAlarms(url, tool) {
+  const platform = createSocket('udp4')
+  const registered = once(platform, 'listening')
+  const alarms = []
+  platform.on('message', (packet, remote) => {
+    const [head, body] = packet.toString('ascii').split('\r\n\r\n', 2)
+    if (body?.includes('<CmdType>Alarm</CmdType>')) alarms.push(body)
+    const transactionHeaders = head.split('\r\n').filter(line => /^(Via|From|To|Call-ID|CSeq):/i.test(line))
+    const reply = ['SIP/2.0 200 OK', ...transactionHeaders, 'Content-Length: 0', '', ''].join('\r\n')
+    platform.send(reply, remote.port, remote.address)
+  })
+  platform.bind(0, '127.0.0.1')
+  await registered
+  try {
+    await call(url, '/api/v1/settings/gb28181', 'PUT', {
+      upstream_host: '127.0.0.1', upstream_port: platform.address().port, transport: 'udp',
+    })
+    const device = await (await call(url, '/api/v1/devices', 'POST', {
+      name: 'GB alarm smoke', driver: 'gb28181', config: { device_id: '34020000001320000001', channels: 2 },
+    })).json()
+    const path = `/api/v1/devices/${device.id}`
+    await call(url, path + '/start', 'POST')
+    const waitFor = async condition => {
+      const deadline = Date.now() + 5_000
+      do {
+        const { details } = await (await call(url, path + '/state')).json()
+        if (condition(details)) return
+        await new Promise(resolve => setTimeout(resolve, 50))
+      } while (Date.now() < deadline)
+      throw new Error('Timed out waiting for GB alarm state')
+    }
+    await waitFor(details => details.registered)
+
+    const rest = await (await call(url, path + '/actions/trigger_gb_alarm', 'POST', { event_type: 'motion_detection' })).json()
+    assert.equal(rest.alarm_method, 5)
+    const result = await tool('simulate_gb_alarm', { id: device.id, alarm: { event_type: 'disk_failure', channel: 2 } })
+    const sent = result.structuredContent?.data
+    assert.equal(sent?.alarm_method, 6, JSON.stringify(result))
+    assert.equal(sent?.channel_id, '34020000001320000002')
+    await waitFor(details => details.gb_alarms?.length === 2 && details.gb_alarms.every(alarm => alarm.sip_status === 200))
+    for (const report of [rest, sent]) {
+      assert.ok(alarms.some(body => body.includes(`<SN>${report.sn}</SN>`) && body.includes(`<DeviceID>${report.channel_id}</DeviceID>`)))
+    }
+    await call(url, path, 'DELETE')
+  } finally {
+    platform.close()
+  }
+}
+
 async function testStdio(url, id) {
   const bridge = launch('mcp', '--endpoint', url + '/mcp')
   const lines = createInterface({ input: bridge.stdout, signal: AbortSignal.timeout(15_000) })[Symbol.asyncIterator]()
@@ -81,6 +131,7 @@ async function testStdio(url, id) {
   assert.equal(event.structuredContent?.data?.event_type, 'SmokeEvent', JSON.stringify(event))
   assert.equal(event.structuredContent?.data?.delivered, 0, JSON.stringify(event))
   assert.equal((await tool('delete_device', { id: uniview })).isError ?? false, false)
+  await testGbAlarms(url, tool)
   bridge.stdin.end()
   await lines.return()
   await stop(bridge)

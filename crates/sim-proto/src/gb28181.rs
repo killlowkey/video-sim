@@ -1,8 +1,8 @@
 //! GB/T 28181 device simulator supporting global or per-device upstream SIP settings,
 //! multi-channel catalog with IP/PTZ info, preset query/control, live/playback/download streaming,
-//! RecordInfo query, MANSRTSP/XML playback speed & pause/seek control, and live stream telemetry.
+//! RecordInfo query, MANSRTSP/XML playback control, alarm reporting, and live stream telemetry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -24,8 +24,8 @@ use sim_media::{
 };
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance,
-    DeviceSpec, DriverDescriptor, DriverError, GbSettings, PlatformSettings, ProtocolDriver,
-    RuntimeSnapshot, TrafficMeter, async_trait,
+    DeviceSpec, DriverDescriptor, DriverError, GbAlarmEvent, GbAlarmInput, GbSettings,
+    PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -687,6 +687,85 @@ struct LiveStreamRef {
     runtime: Arc<GbStreamRuntime>,
 }
 
+const MAX_ALARM_HISTORY: usize = 16;
+const MAX_ALARM_DESCRIPTION: usize = 128;
+
+struct GbAlarm {
+    channel: u16,
+    event_type: GbAlarmEvent,
+    priority: u8,
+    description: Option<String>,
+}
+
+impl GbAlarm {
+    fn validate(input: GbAlarmInput, channels: &[String]) -> Result<Self, DriverError> {
+        let channel = input.channel.unwrap_or(1);
+        if !(1..=channels.len()).contains(&usize::from(channel)) {
+            return Err(DriverError::Invalid(format!(
+                "通道编号须在 1–{} 之间",
+                channels.len()
+            )));
+        }
+        let priority = input.priority.unwrap_or(2);
+        if !(1..=4).contains(&priority) {
+            return Err(DriverError::Invalid("报警级别须在 1–4 之间".into()));
+        }
+        let description = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if description.is_some_and(|s| {
+            s.chars().count() > MAX_ALARM_DESCRIPTION
+                || s.chars().any(|c| !matches!(c, '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+        }) {
+            return Err(DriverError::Invalid("报警描述最多 128 个字符，且不能包含换行或非法 XML 字符".into()));
+        }
+        Ok(Self {
+            channel,
+            event_type: input.event_type,
+            priority,
+            description: description.map(str::to_owned),
+        })
+    }
+
+    fn codes(&self) -> (u8, u8) {
+        use GbAlarmEvent::*;
+        match self.event_type {
+            ManualVideo => (5, 1),
+            MotionDetection => (5, 2),
+            ObjectLeft => (5, 3),
+            ObjectRemoved => (5, 4),
+            Tripwire => (5, 5),
+            Intrusion => (5, 6),
+            WrongWay => (5, 7),
+            Loitering => (5, 8),
+            FlowCount => (5, 9),
+            CrowdDensity => (5, 10),
+            VideoAnomaly => (5, 11),
+            FastMovement => (5, 12),
+            DiskFailure => (6, 1),
+            FanFailure => (6, 2),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct AlarmReport {
+    sn: u32,
+    channel: u16,
+    channel_id: String,
+    event_type: GbAlarmEvent,
+    priority: u8,
+    alarm_method: u8,
+    alarm_type: u8,
+    alarm_time: String,
+    sip_status: Option<u16>,
+    platform_result: Option<&'static str>,
+    #[serde(skip)]
+    transaction: Transaction,
+}
+
 #[derive(Clone)]
 struct Status {
     registered: bool,
@@ -694,6 +773,7 @@ struct Status {
     registration: &'static str,
     streams: Vec<LiveStreamRef>,
     channel_online: Vec<bool>,
+    alarms: VecDeque<AlarmReport>,
 }
 
 enum EndpointCommand {
@@ -703,6 +783,7 @@ enum EndpointCommand {
         online: bool,
         reply: oneshot::Sender<()>,
     },
+    SendAlarm(GbAlarm, oneshot::Sender<Result<Value, DriverError>>),
 }
 
 struct GbInstance {
@@ -729,7 +810,7 @@ impl ProtocolDriver for GbDriver {
             id: "gb28181".into(),
             name: "GB28181".into(),
             description:
-                "GB/T 28181 设备模拟，支持多通道、预置位管理与查询、录像查询与倍速回放、UDP/TCP 连接与自定义码流。"
+                "GB/T 28181 设备模拟，支持多通道、报警上报、预置位管理、录像查询与倍速回放、UDP/TCP 连接与自定义码流。"
                     .into(),
             config_schema: json!({
                 "type": "object",
@@ -804,6 +885,21 @@ impl ProtocolDriver for GbDriver {
                         "properties": {
                             "channel": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS },
                             "online": { "type": "boolean" }
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "trigger_gb_alarm".into(),
+                    description: "从已注册的国标设备向上级平台上报一条通道报警。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["event_type"],
+                        "properties": {
+                            "event_type": {"type": "string", "enum": GbAlarmEvent::ALL},
+                            "channel": {"type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1},
+                            "priority": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+                            "description": {"type": "string", "maxLength": MAX_ALARM_DESCRIPTION}
                         }
                     }),
                 },
@@ -1032,6 +1128,7 @@ async fn start_with_router(
         registration: "registering",
         streams: Vec::new(),
         channel_online: crate::resolve_channel_online(channels.len(), channel_online),
+        alarms: VecDeque::new(),
     }));
     let presets = Arc::new(Mutex::new(PresetStore::new(&channels)));
     let upstream = operator.upstream;
@@ -1167,6 +1264,7 @@ impl DeviceInstance for GbInstance {
                 "local_sip": local_sip,
                 "registration": if stopped { "stopped" } else { state.registration },
                 "registered": !stopped && state.registered,
+                "gb_alarms": state.alarms,
                 "streaming": !stopped && state.active_streams > 0,
                 "active_streams": if stopped { 0 } else { state.active_streams },
                 "streams": if stopped { Vec::<StreamSnapshot>::new() } else { live_streams },
@@ -1270,6 +1368,17 @@ impl DeviceInstance for GbInstance {
                 let snap = store.delete_preset(&ch, p.preset_id);
                 Ok(json!(snap))
             }
+            "trigger_gb_alarm" => {
+                let alarm = GbAlarm::validate(config(&params)?, &self.channels)?;
+                let (reply, done) = oneshot::channel();
+                self.command_tx
+                    .send(EndpointCommand::SendAlarm(alarm, reply))
+                    .map_err(|_| runtime("国标设备已停止"))?;
+                timeout(REPLY_WINDOW, done)
+                    .await
+                    .map_err(|_| runtime("等待国标设备发送报警超时"))?
+                    .map_err(|_| runtime("国标设备已停止"))?
+            }
             SET_FAULT_PROFILE => apply_fault_action(&self.fault, &params),
             SWITCH_MEDIA => apply_switch_media_action(&self.router, &params),
             _ => Err(DriverError::Unsupported(action.into())),
@@ -1301,6 +1410,7 @@ impl DeviceInstance for GbInstance {
     }
 }
 
+#[derive(Clone)]
 struct Transaction {
     call_id: String,
     cseq: String,
@@ -1386,6 +1496,11 @@ impl Endpoint {
                     EndpointCommand::SetChannelOnline { index, online, reply } => {
                         self.set_channel_online(index, online);
                         let _ = reply.send(());
+                    }
+                    EndpointCommand::SendAlarm(alarm, reply) => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(self.send_alarm(alarm).await);
+                        }
                     }
                 },
                 Some(event) = self.media_event_rx.recv() => match event {
@@ -1936,6 +2051,16 @@ impl Endpoint {
         {
             self.heartbeat = None;
             self.missed_heartbeats = 0;
+        } else if code.code() >= 200
+            && let Some(alarm) = self
+                .status
+                .lock()
+                .unwrap()
+                .alarms
+                .iter_mut()
+                .find(|alarm| alarm.transaction.matches(&response))
+        {
+            alarm.sip_status = Some(code.code());
         }
     }
 
@@ -1962,9 +2087,40 @@ impl Endpoint {
             self.handle_query(message, root).await;
         } else if root.has_tag_name("Control") {
             self.handle_control(message, root).await;
+        } else if root.has_tag_name("Response") && xml_child_text(root, "CmdType") == Some("Alarm")
+        {
+            let code = self.record_alarm_response(root);
+            let _ = self.send(&reply(message, code)).await;
         } else {
             let _ = self.send(&reply(message, "400 Bad Request")).await;
         }
+    }
+
+    fn record_alarm_response(&self, root: roxmltree::Node<'_, '_>) -> &'static str {
+        let Some(sn) = xml_child_text(root, "SN").and_then(|n| n.parse::<u32>().ok()) else {
+            return "400 Bad Request";
+        };
+        let Some(channel_id) =
+            xml_child_text(root, "DeviceID").filter(|id| self.channels.iter().any(|ch| ch == id))
+        else {
+            return "400 Bad Request";
+        };
+        let result = match xml_child_text(root, "Result") {
+            Some("OK") => "OK",
+            Some("ERROR") => "ERROR",
+            _ => return "400 Bad Request",
+        };
+        if let Some(alarm) = self
+            .status
+            .lock()
+            .unwrap()
+            .alarms
+            .iter_mut()
+            .find(|alarm| alarm.sn == sn && alarm.channel_id == channel_id)
+        {
+            alarm.platform_result = Some(result);
+        }
+        "200 OK"
     }
 
     async fn handle_query(&mut self, message: &SipMessage, root: roxmltree::Node<'_, '_>) {
@@ -2122,13 +2278,80 @@ impl Endpoint {
         }
     }
 
+    async fn send_alarm(&mut self, alarm: GbAlarm) -> Result<Value, DriverError> {
+        if !self.registered {
+            return Err(runtime("国标设备尚未注册到上级平台"));
+        }
+        let channel_id = self.channels[usize::from(alarm.channel) - 1].clone();
+        if !self.is_channel_online(&channel_id) {
+            return Err(runtime("所选通道已离线，请先将通道设为在线"));
+        }
+        let sn = self.next_cseq();
+        let (alarm_method, alarm_type) = alarm.codes();
+        let alarm_time = format_unix_gb_time(now_unix_ms() / 1000);
+        let priority = alarm.priority;
+        let description = alarm
+            .description
+            .as_deref()
+            .map_or_else(String::new, |text| {
+                let text = text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                format!("<AlarmDescription>{text}</AlarmDescription>")
+            });
+        let info = if matches!(alarm.event_type, GbAlarmEvent::Intrusion) {
+            "<AlarmTypeParam><EventType>1</EventType></AlarmTypeParam>"
+        } else {
+            ""
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"GB18030\"?>\r\n\
+             <Notify><CmdType>Alarm</CmdType><SN>{sn}</SN><DeviceID>{channel_id}</DeviceID>\
+             <AlarmPriority>{priority}</AlarmPriority><AlarmMethod>{alarm_method}</AlarmMethod>\
+             <AlarmTime>{alarm_time}</AlarmTime>{description}<Info><AlarmType>{alarm_type}</AlarmType>{info}</Info></Notify>"
+        );
+        let (body, _, _) = encoding_rs::GB18030.encode(&xml);
+        let message = self.xml_request(sn, String::new(), body.len());
+        let mut bytes = message.serialize().into_bytes();
+        bytes.extend_from_slice(&body);
+        self.link
+            .send(&bytes)
+            .await
+            .map_err(|err| runtime(format!("发送国标报警失败：{err}")))?;
+
+        let report = AlarmReport {
+            sn,
+            channel: alarm.channel,
+            channel_id,
+            event_type: alarm.event_type,
+            priority,
+            alarm_method,
+            alarm_type,
+            alarm_time,
+            sip_status: None,
+            platform_result: None,
+            transaction: Transaction::new(&message),
+        };
+        let result = json!(report);
+        let mut state = self.status.lock().unwrap();
+        state.alarms.push_front(report);
+        state.alarms.truncate(MAX_ALARM_HISTORY);
+        Ok(result)
+    }
+
     fn xml_message(&self, cseq: u32, xml: &str) -> SipMessage {
+        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{xml}");
+        let len = body.len();
+        self.xml_request(cseq, body, len)
+    }
+
+    fn xml_request(&self, cseq: u32, body: String, content_length: usize) -> SipMessage {
         let local = self.local;
         let id = &self.cfg.device_id;
         let domain = &self.operator.domain;
         let platform_id = &self.operator.platform_id;
         let uri = format!("sip:{platform_id}@{domain}");
-        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{xml}");
         let headers = [
             (
                 "Via",
@@ -2147,7 +2370,7 @@ impl Endpoint {
             ("CSeq", format!("{cseq} MESSAGE")),
             ("Max-Forwards", "70".into()),
             ("Content-Type", "Application/MANSCDP+xml".into()),
-            ("Content-Length", body.len().to_string()),
+            ("Content-Length", content_length.to_string()),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))

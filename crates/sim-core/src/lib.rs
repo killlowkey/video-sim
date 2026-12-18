@@ -195,6 +195,57 @@ pub struct BatchResult {
     pub failed: Vec<BatchFailure>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GbAlarmEvent {
+    ManualVideo,
+    MotionDetection,
+    ObjectLeft,
+    ObjectRemoved,
+    Tripwire,
+    Intrusion,
+    WrongWay,
+    Loitering,
+    FlowCount,
+    CrowdDensity,
+    VideoAnomaly,
+    FastMovement,
+    DiskFailure,
+    FanFailure,
+}
+
+impl GbAlarmEvent {
+    pub const ALL: [Self; 14] = [
+        Self::ManualVideo,
+        Self::MotionDetection,
+        Self::ObjectLeft,
+        Self::ObjectRemoved,
+        Self::Tripwire,
+        Self::Intrusion,
+        Self::WrongWay,
+        Self::Loitering,
+        Self::FlowCount,
+        Self::CrowdDensity,
+        Self::VideoAnomaly,
+        Self::FastMovement,
+        Self::DiskFailure,
+        Self::FanFailure,
+    ];
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GbAlarmInput {
+    /// Preset for the GB/T 28181 alarm method and type.
+    pub event_type: GbAlarmEvent,
+    /// Source channel number (1-based; defaults to 1).
+    pub channel: Option<u16>,
+    /// Alarm priority (1 highest to 4 lowest; defaults to 2).
+    pub priority: Option<u8>,
+    /// Optional alarm description (up to 128 characters).
+    pub description: Option<String>,
+}
+
 pub const DEFAULT_GB_PLATFORM_ID: &str = "34020000002000000001";
 pub const DEFAULT_GB_PORT: u16 = 5060;
 

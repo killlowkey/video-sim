@@ -24,8 +24,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sim_engine::Engine;
 use sim_sdk::{
-    BatchDevicesRequest, BulkCreateDevicesRequest, CreateDevice, McpSettings, UpdateDevice,
-    empty_config,
+    BatchDevicesRequest, BulkCreateDevicesRequest, CreateDevice, GbAlarmInput, McpSettings,
+    UpdateDevice, empty_config,
 };
 use std::{
     sync::{Arc, RwLock},
@@ -70,6 +70,14 @@ struct DeviceAction {
     action: String,
     #[serde(default = "empty_config")]
     params: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SimulateGbAlarmInput {
+    /// Simulator device ID returned by create_device or list_devices, not the SIP device ID.
+    id: String,
+    alarm: GbAlarmInput,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -453,6 +461,21 @@ impl Simulator {
     }
 
     #[tool(
+        description = "Send one GB/T 28181 channel alarm from a registered gb28181 simulator to its configured SIP platform. Returns the sent alarm and its SN; use get_device_state to check details.gb_alarms for later acknowledgments."
+    )]
+    async fn simulate_gb_alarm(
+        &self,
+        Parameters(input): Parameters<SimulateGbAlarmInput>,
+    ) -> CallToolResult {
+        result(
+            "simulate_gb_alarm",
+            self.engine
+                .action(&input.id, "trigger_gb_alarm", json!(input.alarm))
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Send one arbitrary Uniview LAPI event from a running uniview device to matching active subscriptions; returns per-subscriber delivery and acknowledgment results."
     )]
     async fn simulate_uniview_event(
@@ -534,7 +557,7 @@ fn server_info() -> ServerConfig {
     )
     .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
     .with_instructions(
-        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use simulate_uniview_event to send an arbitrary LAPI event from a Uniview device to its active subscribers.",
+        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use simulate_uniview_event to send an arbitrary LAPI event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
     )
 }
 

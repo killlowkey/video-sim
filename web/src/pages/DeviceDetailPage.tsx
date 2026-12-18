@@ -37,6 +37,7 @@ import {
   type Readout,
 } from '../api'
 import { FaultControlCard } from '../components/FaultControlCard'
+import { GbAlarmSimulator } from '../components/GbAlarmSimulator'
 import { ItcEventSimulator } from '../components/ItcEventSimulator'
 import { SchemaForm } from '../components/SchemaForm'
 import { AppleSwitch, CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
@@ -369,10 +370,10 @@ export function DeviceDetailPage({
       : 1
 
   const detailEntries = formatDetailEntries(details).filter(
-    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online', 'fault'].includes(e.key),
+    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online', 'fault', 'gb_alarms'].includes(e.key),
   )
   const configEntries = formatConfigEntries(device.config)
-  const controlActions = allActions.filter(a => a.id !== CHANNEL_STATUS_ACTION && a.id !== FAULT_ACTION && (
+  const controlActions = allActions.filter(a => ![CHANNEL_STATUS_ACTION, FAULT_ACTION, 'trigger_gb_alarm'].includes(a.id) && (
     device.driver !== 'itc_nettv' || !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
   ))
   const hasControlTab = canControlFault || controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
@@ -389,7 +390,7 @@ export function DeviceDetailPage({
       badge: activeStreams.length > 0 ? activeStreams.length : connectedPeers.length > 0 ? connectedPeers.length : undefined,
       badgeLive: activeStreams.length > 0,
     },
-    ...(device.driver === 'itc_nettv'
+    ...(device.driver === 'itc_nettv' || device.driver === 'gb28181'
       ? [{
           id: 'events' as const,
           label: '事件模拟',
@@ -865,6 +866,19 @@ export function DeviceDetailPage({
           recentEvents={itcEvents}
           onNotify={onNotify}
           onTriggered={() => loadDevice(true)}
+        />
+      )}
+
+      {activeTab === 'events' && device.driver === 'gb28181' && (
+        <GbAlarmSimulator
+          key={device.id}
+          deviceId={device.id}
+          registered={rawStatus === 'running' && detailObj?.registered === true}
+          starting={rawStatus === 'starting'}
+          channels={channels}
+          history={detailObj?.gb_alarms}
+          onNotify={onNotify}
+          onSent={() => loadDevice(true)}
         />
       )}
 

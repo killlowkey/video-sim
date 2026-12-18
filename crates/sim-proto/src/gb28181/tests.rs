@@ -1023,6 +1023,209 @@ async fn tcp_passive_mode_and_audio_ps_stream_work_in_port_range() {
 }
 
 #[tokio::test]
+async fn gb_alarm_udp_reports_channel_and_correlates_platform_responses() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "channels": 2 })).unwrap();
+    let channel_id = cfg.channel_ids()[1].clone();
+    let instance = start(
+        cfg,
+        "camera".into(),
+        operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        StreamProfile::new(builtin_clip(), None, None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (register, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    let trigger = |params| instance.action("trigger_gb_alarm", params);
+    let params = json!({"event_type": "intrusion", "channel": 2, "priority": 1, "description": "门口 & <北侧>"});
+    assert!(
+        trigger(params.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("尚未注册")
+    );
+    send(&platform, peer, &reply(&register, "200 OK").serialize()).await;
+    let (keepalive, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform, peer, &reply(&keepalive, "200 OK").serialize()).await;
+
+    assert!(trigger(json!({"event_type": "unknown"})).await.is_err());
+    assert!(
+        trigger(json!({"event_type": "motion_detection", "priority": 0}))
+            .await
+            .is_err()
+    );
+    assert!(
+        trigger(json!({"event_type": "motion_detection", "channel": 3}))
+            .await
+            .is_err()
+    );
+    assert!(
+        trigger(json!({"event_type": "motion_detection", "upstream": "127.0.0.1:9999"}))
+            .await
+            .is_err()
+    );
+    instance
+        .action(
+            "toggle_channel_status",
+            json!({"channel": 1, "online": false}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        trigger(json!({"event_type": "motion_detection"}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("离线")
+    );
+
+    let report = trigger(params).await.unwrap();
+    let mut buf = [0; MAX_SIP];
+    let (n, source) = timeout(Duration::from_secs(2), platform.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, peer);
+    let frame = &buf[..n];
+    let separator = frame.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(std::str::from_utf8(&frame[separator..]).is_err());
+    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(&frame[separator..]);
+    assert!(!had_errors);
+    assert!(decoded.starts_with("<?xml version=\"1.0\" encoding=\"GB18030\"?>"));
+    let alarm = parse_sip(frame).expect("SIP framing and wire Content-Length are valid");
+    assert_eq!(alarm.method, Some(SipMethod::Message));
+    assert_eq!(
+        alarm.get_header("Content-Type"),
+        Some("Application/MANSCDP+xml")
+    );
+    assert!(
+        alarm
+            .get_header("From")
+            .unwrap()
+            .starts_with(&format!("<sip:{DEVICE}@"))
+    );
+    let document = roxmltree::Document::parse(strip_xml_decl(&decoded)).unwrap();
+    let root = document.root_element();
+    let sn = report["sn"].to_string();
+    assert!(root.has_tag_name("Notify"));
+    assert_eq!(xml_child_text(root, "CmdType"), Some("Alarm"));
+    assert_eq!(xml_child_text(root, "SN"), Some(sn.as_str()));
+    assert_eq!(xml_child_text(root, "DeviceID"), Some(channel_id.as_str()));
+    assert_eq!(xml_child_text(root, "AlarmPriority"), Some("1"));
+    assert_eq!(xml_child_text(root, "AlarmMethod"), Some("5"));
+    assert!(parse_gb_datetime(xml_child_text(root, "AlarmTime").unwrap()).is_some());
+    assert_eq!(
+        xml_child_text(root, "AlarmDescription"),
+        Some("门口 & <北侧>")
+    );
+    let info = root
+        .children()
+        .find(|node| node.has_tag_name("Info"))
+        .unwrap();
+    assert_eq!(xml_child_text(info, "AlarmType"), Some("6"));
+    let parameter = info
+        .children()
+        .find(|node| node.has_tag_name("AlarmTypeParam"))
+        .unwrap();
+    assert_eq!(xml_child_text(parameter, "EventType"), Some("1"));
+
+    // A SIP reply and a separate business response are independent.
+    send(&platform, peer, &reply(&alarm, "200 OK").serialize()).await;
+    for (call_id, body_id, expected) in [
+        ("unmatched-alarm", DEVICE, Value::Null),
+        ("matched-alarm", channel_id.as_str(), json!("OK")),
+    ] {
+        let body = format!(
+            "<Response><CmdType>Alarm</CmdType><SN>{sn}</SN><DeviceID>{body_id}</DeviceID><Result>OK</Result></Response>"
+        );
+        send(
+            &platform,
+            peer,
+            &request("MESSAGE", call_id, 50, None, &body),
+        )
+        .await;
+        recv(&platform, |m| {
+            ok(m) && m.get_header("Call-ID") == Some(call_id)
+        })
+        .await;
+        let state = instance.snapshot().await;
+        assert_eq!(state.details["gb_alarms"].as_array().unwrap().len(), 1);
+        assert_eq!(state.details["gb_alarms"][0]["sip_status"], 200);
+        assert_eq!(state.details["gb_alarms"][0]["platform_result"], expected);
+    }
+    instance.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn gb_alarm_tcp_uses_the_registered_connection_and_reports_device_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE })).unwrap();
+    let mut op = operator(&listener.local_addr().unwrap().to_string()).unwrap();
+    op.transport = SipTransport::Tcp;
+    let instance = start(
+        cfg,
+        "camera".into(),
+        op,
+        StreamProfile::new(builtin_clip(), None, None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut platform = SipLink::Tcp {
+        stream,
+        buf: Vec::new(),
+    };
+    let register = timeout(Duration::from_secs(2), platform.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(register.method, Some(SipMethod::Register));
+    platform
+        .send(reply(&register, "200 OK").serialize().as_bytes())
+        .await
+        .unwrap();
+    let keepalive = timeout(Duration::from_secs(2), platform.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(keepalive.body.contains("<CmdType>Keepalive</CmdType>"));
+    platform
+        .send(reply(&keepalive, "200 OK").serialize().as_bytes())
+        .await
+        .unwrap();
+
+    let report = instance
+        .action("trigger_gb_alarm", json!({"event_type": "fan_failure"}))
+        .await
+        .unwrap();
+    let alarm = timeout(Duration::from_secs(2), platform.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(alarm.method, Some(SipMethod::Message));
+    assert!(alarm.get_header("Via").unwrap().starts_with("SIP/2.0/TCP "));
+    assert!(alarm.body.contains("<AlarmMethod>6</AlarmMethod>"));
+    assert!(alarm.body.contains("<Info><AlarmType>2</AlarmType></Info>"));
+    assert!(!alarm.body.contains("AlarmDescription"));
+    assert_eq!(report["channel"], 1);
+    assert_eq!(report["priority"], 2);
+    assert_eq!(report["alarm_method"], 6);
+    assert_eq!(report["alarm_type"], 2);
+    instance.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn start_with_channel_online_applies_initial_offline_state() {
     let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let cfg = Config::parse(&json!({ "device_id": DEVICE, "channels": 3 })).unwrap();

@@ -21,7 +21,7 @@ cargo run --locked -p videosim
 | 驱动 | 当前功能 |
 | --- | --- |
 | 自研 SDK 示例 | 无网络的设备生命周期、状态和 `ping` 动作；用来验证 SPI 和 MCP 接入。 |
-| GB/T 28181 设备端 | 2022 版本标识、IPv4/UDP 注册和 Digest、保活、多通道目录/设备信息查询、实时 PS/RTP 推流。 |
+| GB/T 28181 设备端 | 2022 版本标识、IPv4 UDP/TCP 注册和 Digest、保活、多通道目录/设备信息查询、实时 PS/RTP 推流、通道报警。 |
 | RTSP | 本机 H.264 测试流，RTSP 1.0 TCP 交织传输。设备启动后从详情复制播放地址。 |
 | ONVIF | 设备发现、媒体配置、PTZ 模拟和 RTSP 推流。 |
 | ItcNetTVSDK | 告警订阅与自定义事件推送、录像时间段查询、RTSP 回放和录像帧流。 |
@@ -33,6 +33,8 @@ cargo run --locked -p videosim
 
 启动国标设备前，操作者需在服务进程环境中设置 `VIDEOSIM_GB_UPSTREAM`（已授权平台的 IPv4:端口）和 `VIDEOSIM_GB_PLATFORM_ID`（20 位 SIP 编码）；可选 `VIDEOSIM_GB_DOMAIN`（默认平台编号前 10 位）和 `VIDEOSIM_GB_PASSWORD`。创建设备时填写 `device_id`（20 位设备编号）。MCP 调用不能修改上级地址，媒体只发送到该平台的 IP。请使用已获授权的测试环境。
 
+在国标设备详情的「事件模拟」中，选择在线通道、报警类型和级别即可发送。支持移动侦测、绊线、入侵等 12 种视频报警，以及磁盘、风扇两种故障报警。设备注册成功后，报警通过 SIP `MESSAGE` 主动上报到已配置的上级，无需订阅。「最近上报」区分 SIP 状态码和平台业务确认，最多保留 16 条，设备重启后清空。
+
 本地基准使用 `videosim benchmark`（Windows 使用 `videosim.exe benchmark`）。该命令依次执行 200 次本地 SDK 动作并输出 p50/p95/p99，不打开网络连接，结果仅代表本机设备管理路径。
 
 ## MCP
@@ -40,6 +42,8 @@ cargo run --locked -p videosim
 在网页设置中开启 MCP；开启令牌认证时，服务和客户端使用同一个令牌，也可通过 `VIDEOSIM_MCP_TOKEN` 配置（最少 24 个字符）。使用启动脚本时，HTTP 客户端连接 `http://127.0.0.1:8088/mcp` 并发送 `Authorization: Bearer <token>`。支持 stdio 的客户端执行 `videosim mcp --endpoint http://127.0.0.1:8088/mcp`，并给子进程配置同一个环境变量。Web、REST 和两种 MCP 接入共享设备状态与数据库。
 
 MCP 支持新增、编辑、删除和批量管理设备。用 `list_sdk_events` 查看 `lib-msvc-new-1216` 的 95 种事件，用 `get_sdk_event_schema` 查询单个事件的字段和图片参数，再用 `simulate_event` 推送事件。`fields` 可覆盖事件字段，`custom_alarmer` 可覆盖报警设备信息。上传本地照片时，由客户端读取 JPEG 并把 Base64 内容传给对应的 `*_image_base64` 参数（单图最大 4 MiB，例如 `panorama_image_base64`）；Web 设备详情的事件模拟面板可直接选图，也可编辑同一套事件字段。
+
+国标报警使用 `simulate_gb_alarm`，例如 `{"id":"<模拟器设备 ID>","alarm":{"event_type":"motion_detection","channel":1,"priority":2,"description":"门口移动侦测"}}`。工具返回已发送的流水号 `sn`；调用 `get_device_state` 查看 `details.gb_alarms` 里的 `sip_status` 和 `platform_result`。部分平台只回 SIP 状态码。
 
 远端客户端请使用受控隧道，或只代理 `/mcp` 并部署 HTTPS。反向代理转发时需要保留允许的上游 Host；MCP HTTP 不接受不受信任的浏览器 Origin，管理 API 不应暴露公网。操作日志写入服务的标准错误，不包含令牌或动作参数。
 
