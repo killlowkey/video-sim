@@ -30,6 +30,16 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn resolve_channel_online(count: usize, saved: Option<&[bool]>) -> Vec<bool> {
+    let mut out = vec![true; count];
+    if let Some(saved) = saved {
+        for (dst, &src) in out.iter_mut().zip(saved.iter()) {
+            *dst = src;
+        }
+    }
+    out
+}
+
 use serde::de::DeserializeOwned;
 use sim_media::MediaLibrary;
 use sim_sdk::{DriverError, GbSettings, PlatformSettings, ProtocolDriver, TrafficMeter};

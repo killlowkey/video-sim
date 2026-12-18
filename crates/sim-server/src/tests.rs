@@ -535,3 +535,142 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn channel_online_persists_across_restart_and_config_update() -> anyhow::Result<()> {
+    let repo = Repository::in_memory().await?;
+    let make_engine = |repo: Repository| -> anyhow::Result<Engine> {
+        let mut registry = DriverRegistry::default();
+        for driver in sim_proto::drivers() {
+            registry.register(driver)?;
+        }
+        Ok(Engine::new(registry, repo))
+    };
+
+    let engine1 = make_engine(repo.clone())?;
+    let rtsp_dev = engine1
+        .create(sim_sdk::CreateDevice {
+            name: "rtsp-16ch".into(),
+            driver: "rtsp".into(),
+            config: json!({ "channels": 16 }),
+        })
+        .await?;
+    let itc_dev = engine1
+        .create(sim_sdk::CreateDevice {
+            name: "itc-4ch".into(),
+            driver: "itc_nettv".into(),
+            config: json!({ "channels": 4 }),
+        })
+        .await?;
+    let rtmp_dev = engine1
+        .create(sim_sdk::CreateDevice {
+            name: "rtmp-3ch".into(),
+            driver: "rtmp".into(),
+            config: json!({ "target_url": "rtmp://127.0.0.1:19355/live/test", "channels": 3 }),
+        })
+        .await?;
+
+    engine1.start(&rtsp_dev.id).await?;
+    engine1.start(&itc_dev.id).await?;
+    engine1.start(&rtmp_dev.id).await?;
+
+    // Set 10 channels offline on the 16-channel RTSP device
+    for ch in 1..=10 {
+        engine1
+            .action(
+                &rtsp_dev.id,
+                "toggle_channel_status",
+                json!({ "channel": ch, "online": false }),
+            )
+            .await?;
+    }
+    // Set channels offline on ITC and RTMP devices too
+    engine1
+        .action(
+            &itc_dev.id,
+            "toggle_channel_status",
+            json!({ "channel": 2, "online": false }),
+        )
+        .await?;
+    engine1
+        .action(
+            &rtmp_dev.id,
+            "toggle_channel_status",
+            json!({ "channel": 3, "online": false }),
+        )
+        .await?;
+
+    let mut expected_16 = vec![false; 10];
+    expected_16.extend(vec![true; 6]);
+    assert_eq!(
+        engine1.snapshot(&rtsp_dev.id).await?.details["channel_online"],
+        json!(expected_16)
+    );
+
+    // Simulate full app restart
+    engine1.shutdown().await;
+
+    let engine2 = make_engine(repo.clone())?;
+    let (restored, total) = engine2.restore_running().await;
+    assert_eq!((restored, total), (3, 3));
+    assert_eq!(
+        engine2.snapshot(&rtsp_dev.id).await?.details["channel_online"],
+        json!(expected_16)
+    );
+    assert_eq!(
+        engine2.snapshot(&itc_dev.id).await?.details["channel_online"],
+        json!([true, false, true, true])
+    );
+    assert_eq!(
+        engine2.snapshot(&rtmp_dev.id).await?.details["channel_online"],
+        json!([true, true, false])
+    );
+
+    // Stop and restart a single device -> offline states remain
+    engine2.stop(&rtsp_dev.id).await?;
+    let restarted_snap = engine2.start(&rtsp_dev.id).await?;
+    assert_eq!(restarted_snap.details["channel_online"], json!(expected_16));
+
+    // Expanding channels keeps existing states and defaults new channels to online
+    engine2
+        .update(
+            &rtsp_dev.id,
+            sim_sdk::UpdateDevice {
+                name: None,
+                config: Some(json!({ "channels": 18 })),
+            },
+        )
+        .await?;
+    let mut expected_18 = expected_16.clone();
+    expected_18.extend([true, true]);
+    assert_eq!(
+        engine2.snapshot(&rtsp_dev.id).await?.details["channel_online"],
+        json!(expected_18)
+    );
+
+    // Restoring all channels online clears persisted offline override
+    for ch in 1..=10 {
+        engine2
+            .action(
+                &rtsp_dev.id,
+                "toggle_channel_status",
+                json!({ "channel": ch, "online": true }),
+            )
+            .await?;
+    }
+    engine2.stop(&rtsp_dev.id).await?;
+    assert_eq!(
+        engine2.start(&rtsp_dev.id).await?.details["channel_online"],
+        json!(vec![true; 18])
+    );
+
+    // Deleting a device cleans up persisted channel_online entry
+    engine2.delete(&itc_dev.id).await?;
+    let saved_map = repo.get_setting("channel_online").await?.unwrap();
+    assert!(saved_map.get(&itc_dev.id).is_none());
+    assert!(saved_map.get(&rtsp_dev.id).is_none());
+    assert_eq!(saved_map[&rtmp_dev.id], json!([true, true, false]));
+
+    engine2.shutdown().await;
+    Ok(())
+}

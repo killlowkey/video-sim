@@ -104,6 +104,7 @@ pub(crate) struct RtspOptions {
     pub(crate) max_clients: usize,
     pub(crate) port_pool: PortPool,
     pub(crate) fault: SharedFaultProfile,
+    pub(crate) initial_channel_online: Option<Vec<bool>>,
 }
 
 impl Default for RtspOptions {
@@ -113,6 +114,7 @@ impl Default for RtspOptions {
             max_clients: DEFAULT_MAX_CLIENTS,
             port_pool: PortPool::new(0, 0).unwrap(),
             fault: SharedFaultProfile::default(),
+            initial_channel_online: None,
         }
     }
 }
@@ -352,13 +354,18 @@ struct RtspPeers {
 }
 
 impl RtspPeers {
-    fn new(channels: u16, traffic: Arc<TrafficMeter>, fault: SharedFaultProfile) -> Self {
+    fn new(
+        channels: u16,
+        initial_online: Option<&[bool]>,
+        traffic: Arc<TrafficMeter>,
+        fault: SharedFaultProfile,
+    ) -> Self {
         Self {
             next_id: AtomicU64::new(0),
             active: Mutex::new(BTreeMap::new()),
             channel_status: RtspChannelStatus {
                 playback: Arc::new(Mutex::new(RtspPlayback {
-                    online: vec![true; usize::from(channels)],
+                    online: crate::resolve_channel_online(usize::from(channels), initial_online),
                     streams: BTreeMap::new(),
                 })),
             },
@@ -625,7 +632,12 @@ pub(crate) async fn spawn_rtsp(
     let listener = bind_tcp_v4(addr).map_err(runtime)?;
     let bound_port = listener.local_addr().map_err(runtime)?.port();
     let channels = channels.max(1);
-    let peers = Arc::new(RtspPeers::new(channels, traffic, options.fault.clone()));
+    let peers = Arc::new(RtspPeers::new(
+        channels,
+        options.initial_channel_online.as_deref(),
+        traffic,
+        options.fault.clone(),
+    ));
     let serve_peers = Arc::clone(&peers);
     let serve_router = router.clone();
     let serve_platform = Arc::clone(&platform);
@@ -730,6 +742,14 @@ impl ProtocolDriver for RtspDriver {
     }
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
+        self.start_with_channel_online(spec, None).await
+    }
+
+    async fn start_with_channel_online(
+        &self,
+        spec: DeviceSpec,
+        channel_online: Option<&[bool]>,
+    ) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let settings = Config::parse(&spec.config)?;
         let audio_mode = parse_audio_mode(settings.audio_mode.as_deref())?;
         let clip = self
@@ -773,6 +793,7 @@ impl ProtocolDriver for RtspDriver {
             port_pool: PortPool::new(settings.udp_port_min, settings.udp_port_max)
                 .map_err(DriverError::Invalid)?,
             fault: resolve_fault_profile(settings.fault)?,
+            initial_channel_online: channel_online.map(ToOwned::to_owned),
         };
         let server = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,

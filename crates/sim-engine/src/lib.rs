@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 const MAX_RUNNING: usize = 256;
 const MAX_DEVICES: usize = 2000;
 const RUNNING_DEVICES_KEY: &str = "running_devices";
+const CHANNEL_ONLINE_KEY: &str = "channel_online";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,6 +44,7 @@ pub struct Engine {
 struct Lifecycle {
     closing: bool,
     running: Instances,
+    channel_online: Option<BTreeMap<String, Vec<bool>>>,
 }
 
 fn normalized_status(raw: &str) -> &'static str {
@@ -307,6 +309,10 @@ impl Engine {
 
         let was_running = lifecycle.running.contains_key(id);
         if was_running {
+            if let Some(instance) = lifecycle.running.get(id) {
+                let snap = instance.snapshot().await;
+                self.sync_channel_online(&mut lifecycle, id, &snap).await;
+            }
             stop_instance(&mut lifecycle.running, id).await?;
         }
         let mut updated = self
@@ -315,7 +321,11 @@ impl Engine {
             .await?
             .ok_or(Error::Missing)?;
         if was_running {
-            if let Ok(instance) = driver.start(updated.clone()).await {
+            let saved_online = self.saved_channel_online(&mut lifecycle, id).await;
+            if let Ok(instance) = driver
+                .start_with_channel_online(updated.clone(), saved_online.as_deref())
+                .await
+            {
                 if let Some(pinned) =
                     merge_pinned_config(&updated.config, instance.resolved_config_patch())
                     && let Ok(Some(saved)) =
@@ -323,6 +333,8 @@ impl Engine {
                 {
                     updated = saved;
                 }
+                let snap = instance.snapshot().await;
+                self.sync_channel_online(&mut lifecycle, id, &snap).await;
                 lifecycle.running.insert(id.to_owned(), instance);
             } else {
                 self.persist_running_ids(&lifecycle.running).await;
@@ -351,11 +363,15 @@ impl Engine {
             .registry
             .get(&spec.driver)
             .ok_or_else(|| DriverError::Unsupported("设备驱动当前不可用".into()))?;
-        let instance = driver.start(spec.clone()).await?;
+        let saved_online = self.saved_channel_online(&mut lifecycle, id).await;
+        let instance = driver
+            .start_with_channel_online(spec.clone(), saved_online.as_deref())
+            .await?;
         if let Some(pinned) = merge_pinned_config(&spec.config, instance.resolved_config_patch()) {
             let _ = self.repo.update(&spec.id, spec.name, pinned).await;
         }
         let result = instance.snapshot().await;
+        self.sync_channel_online(&mut lifecycle, id, &result).await;
         lifecycle.running.insert(id.to_owned(), instance);
         if persist {
             self.persist_running_ids(&lifecycle.running).await;
@@ -404,6 +420,64 @@ impl Engine {
         }
     }
 
+    async fn channel_online_map<'a>(
+        &self,
+        lifecycle: &'a mut Lifecycle,
+    ) -> &'a mut BTreeMap<String, Vec<bool>> {
+        if lifecycle.channel_online.is_none() {
+            let loaded = match self.repo.get_setting(CHANNEL_ONLINE_KEY).await {
+                Ok(Some(val)) => serde_json::from_value(val).unwrap_or_default(),
+                Ok(None) => BTreeMap::new(),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to read saved channel online states");
+                    BTreeMap::new()
+                }
+            };
+            lifecycle.channel_online = Some(loaded);
+        }
+        lifecycle.channel_online.as_mut().unwrap()
+    }
+
+    async fn saved_channel_online(&self, lifecycle: &mut Lifecycle, id: &str) -> Option<Vec<bool>> {
+        self.channel_online_map(lifecycle).await.get(id).cloned()
+    }
+
+    async fn persist_channel_online_map(&self, map: &BTreeMap<String, Vec<bool>>) {
+        if let Err(err) = self.repo.set_setting(CHANNEL_ONLINE_KEY, json!(map)).await {
+            tracing::warn!(%err, "failed to persist channel online states");
+        }
+    }
+
+    async fn sync_channel_online(
+        &self,
+        lifecycle: &mut Lifecycle,
+        id: &str,
+        snapshot: &RuntimeSnapshot,
+    ) {
+        let Some(states) = extract_channel_online(snapshot) else {
+            return;
+        };
+        let map = self.channel_online_map(lifecycle).await;
+        let changed = if states.iter().all(|&online| online) {
+            map.remove(id).is_some()
+        } else if map.get(id) != Some(&states) {
+            map.insert(id.to_owned(), states);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.persist_channel_online_map(map).await;
+        }
+    }
+
+    async fn remove_channel_online(&self, lifecycle: &mut Lifecycle, id: &str) {
+        let map = self.channel_online_map(lifecycle).await;
+        if map.remove(id).is_some() {
+            self.persist_channel_online_map(map).await;
+        }
+    }
+
     pub async fn snapshot(&self, id: &str) -> Result<RuntimeSnapshot, Error> {
         let lifecycle = self.lifecycle.lock().await;
         if let Some(instance) = lifecycle.running.get(id) {
@@ -416,6 +490,10 @@ impl Engine {
     pub async fn stop(&self, id: &str) -> Result<RuntimeSnapshot, Error> {
         let mut lifecycle = self.lifecycle.lock().await;
         self.repo.get(id).await?.ok_or(Error::Missing)?;
+        if let Some(instance) = lifecycle.running.get(id) {
+            let snap = instance.snapshot().await;
+            self.sync_channel_online(&mut lifecycle, id, &snap).await;
+        }
         stop_instance(&mut lifecycle.running, id).await?;
         self.persist_running_ids(&lifecycle.running).await;
         Ok(stopped())
@@ -426,13 +504,25 @@ impl Engine {
         if call_id.is_empty() {
             return Err(DriverError::Invalid("推流标识 (call_id) 不能为空".into()).into());
         }
-        let lifecycle = self.lifecycle.lock().await;
+        let mut lifecycle = self.lifecycle.lock().await;
         self.repo.get(id).await?.ok_or(Error::Missing)?;
-        let instance = lifecycle
-            .running
-            .get(id)
-            .ok_or(Error::Conflict("设备尚未启动"))?;
-        Ok(instance.stop_stream(call_id).await?)
+        let (stopped, snap) = {
+            let instance = lifecycle
+                .running
+                .get(id)
+                .ok_or(Error::Conflict("设备尚未启动"))?;
+            let stopped = instance.stop_stream(call_id).await?;
+            let snap = if stopped {
+                Some(instance.snapshot().await)
+            } else {
+                None
+            };
+            (stopped, snap)
+        };
+        if let Some(snap) = snap {
+            self.sync_channel_online(&mut lifecycle, id, &snap).await;
+        }
+        Ok(stopped)
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
@@ -440,6 +530,7 @@ impl Engine {
         stop_instance(&mut lifecycle.running, id).await?;
         if self.repo.delete(id).await? {
             self.persist_running_ids(&lifecycle.running).await;
+            self.remove_channel_online(&mut lifecycle, id).await;
             Ok(())
         } else {
             Err(Error::Missing)
@@ -447,16 +538,22 @@ impl Engine {
     }
 
     pub async fn action(&self, id: &str, action: &str, params: Value) -> Result<Value, Error> {
-        let lifecycle = self.lifecycle.lock().await;
+        let mut lifecycle = self.lifecycle.lock().await;
         let spec = self.repo.get(id).await?.ok_or(Error::Missing)?;
         if !self.registry.action_allowed(&spec.driver, action) {
             return Err(DriverError::Unsupported("驱动没有声明该动作".into()).into());
         }
-        let instance = lifecycle
-            .running
-            .get(id)
-            .ok_or(Error::Conflict("设备尚未启动"))?;
-        Ok(instance.action(action, params).await?)
+        let (outcome, snap) = {
+            let instance = lifecycle
+                .running
+                .get(id)
+                .ok_or(Error::Conflict("设备尚未启动"))?;
+            let outcome = instance.action(action, params).await?;
+            let snap = instance.snapshot().await;
+            (outcome, snap)
+        };
+        self.sync_channel_online(&mut lifecycle, id, &snap).await;
+        Ok(outcome)
     }
 
     pub async fn get_setting(&self, key: &str) -> Result<Option<Value>, Error> {
@@ -470,6 +567,27 @@ impl Engine {
     pub async fn shutdown(&self) {
         let mut lifecycle = self.lifecycle.lock().await;
         lifecycle.closing = true;
+        let mut snapshots = Vec::with_capacity(lifecycle.running.len());
+        for (id, instance) in &lifecycle.running {
+            if let Some(states) = extract_channel_online(&instance.snapshot().await) {
+                snapshots.push((id.clone(), states));
+            }
+        }
+        if !snapshots.is_empty() {
+            let map = self.channel_online_map(&mut lifecycle).await;
+            let mut changed = false;
+            for (id, states) in snapshots {
+                if states.iter().all(|&online| online) {
+                    changed |= map.remove(&id).is_some();
+                } else if map.get(&id) != Some(&states) {
+                    map.insert(id, states);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.persist_channel_online_map(map).await;
+            }
+        }
         for (id, instance) in lifecycle.running.drain() {
             if let Err(err) = instance.stop().await {
                 tracing::warn!(%id, %err, "device shutdown failed");
@@ -539,6 +657,15 @@ async fn stop_instance(running: &mut Instances, id: &str) -> Result<(), DriverEr
         running.remove(id);
     }
     Ok(())
+}
+
+fn extract_channel_online(snapshot: &RuntimeSnapshot) -> Option<Vec<bool>> {
+    let arr = snapshot.details.get("channel_online")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_bool()?);
+    }
+    Some(out)
 }
 
 fn stopped() -> RuntimeSnapshot {

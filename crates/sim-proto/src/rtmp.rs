@@ -293,6 +293,14 @@ impl ProtocolDriver for RtmpDriver {
     }
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
+        self.start_with_channel_online(spec, None).await
+    }
+
+    async fn start_with_channel_online(
+        &self,
+        spec: DeviceSpec,
+        channel_online: Option<&[bool]>,
+    ) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let (cfg, parsed) = Config::parse(&spec.config)?;
         let audio_mode = parse_audio_mode(cfg.audio_mode.as_deref())?;
         let clip = self
@@ -309,15 +317,18 @@ impl ProtocolDriver for RtmpDriver {
         )?;
         let fault = resolve_fault_profile(cfg.fault.clone())?;
 
+        let initial_online =
+            crate::resolve_channel_online(usize::from(cfg.channels), channel_online);
         let mut channels = Vec::with_capacity(usize::from(cfg.channels));
         let mut rxs = Vec::with_capacity(usize::from(cfg.channels));
         for ch in 1..=cfg.channels {
-            let (tx, rx) = watch::channel(true);
+            let online = initial_online[usize::from(ch - 1)];
+            let (tx, rx) = watch::channel(online);
             let runtime = Arc::new(ChannelRuntime {
                 channel: ch,
                 call_id: format!("rtmp-{}-ch{ch}", spec.id),
                 destination: parsed.channel_url(ch, cfg.channels),
-                online: AtomicBool::new(true),
+                online: AtomicBool::new(online),
                 publishing: AtomicBool::new(false),
                 frames_sent: AtomicU64::new(0),
                 bytes_sent: AtomicU64::new(0),

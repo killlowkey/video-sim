@@ -319,6 +319,14 @@ impl ProtocolDriver for OnvifDriver {
     }
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
+        self.start_with_channel_online(spec, None).await
+    }
+
+    async fn start_with_channel_online(
+        &self,
+        spec: DeviceSpec,
+        channel_online: Option<&[bool]>,
+    ) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let cfg = Config::parse(&spec.config)?;
         let audio_mode = parse_audio_mode(cfg.audio_mode.as_deref())?;
         let clip = self
@@ -355,6 +363,7 @@ impl ProtocolDriver for OnvifDriver {
         let http_port = listener.local_addr().map_err(runtime)?.port();
         let options = RtspOptions {
             fault: resolve_fault_profile(cfg.fault.clone())?,
+            initial_channel_online: channel_online.map(ToOwned::to_owned),
             ..RtspOptions::default()
         };
         let rtsp = spawn_rtsp(

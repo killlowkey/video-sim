@@ -600,7 +600,7 @@ export function DeviceDetailPage({
               <p className="empty-inline">
                 {isRunningOrStarting
                   ? '通道离线时会断开该路实时视频，其他通道不受影响。'
-                  : '设备启动后可切换通道状态。每次启动时，所有通道默认在线。'}
+                  : '设备启动后可切换通道状态，离线状态会在重启后保留。'}
               </p>
             )}
             <ul className="detail-channel-list">

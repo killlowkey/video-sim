@@ -818,6 +818,14 @@ impl ProtocolDriver for GbDriver {
     }
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
+        self.start_with_channel_online(spec, None).await
+    }
+
+    async fn start_with_channel_online(
+        &self,
+        spec: DeviceSpec,
+        channel_online: Option<&[bool]>,
+    ) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let cfg = Config::parse(&spec.config)?;
         let global = self.settings.read().unwrap().clone();
         let operator = Operator::resolve(&cfg, &global)?;
@@ -842,6 +850,7 @@ impl ProtocolDriver for GbDriver {
                 operator,
                 router,
                 fault,
+                channel_online,
                 Arc::clone(&self.platform),
                 Arc::clone(&self.traffic),
             )
@@ -996,18 +1005,21 @@ async fn start(
         operator,
         router,
         SharedFaultProfile::default(),
+        None,
         platform,
         traffic,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_with_router(
     cfg: Config,
     name: String,
     operator: Operator,
     router: ChannelMediaRouter,
     fault: SharedFaultProfile,
+    channel_online: Option<&[bool]>,
     platform: Arc<RwLock<PlatformSettings>>,
     traffic: Arc<TrafficMeter>,
 ) -> Result<GbInstance, DriverError> {
@@ -1019,7 +1031,7 @@ async fn start_with_router(
         active_streams: 0,
         registration: "registering",
         streams: Vec::new(),
-        channel_online: vec![true; channels.len()],
+        channel_online: crate::resolve_channel_online(channels.len(), channel_online),
     }));
     let presets = Arc::new(Mutex::new(PresetStore::new(&channels)));
     let upstream = operator.upstream;

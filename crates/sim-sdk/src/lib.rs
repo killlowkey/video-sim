@@ -24,6 +24,17 @@ pub trait ProtocolDriver: Send + Sync {
     fn descriptor(&self) -> DriverDescriptor;
     fn validate(&self, config: &Value) -> Result<(), DriverError>;
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError>;
+
+    /// Start a device with previously persisted per-channel online states (1-based order).
+    /// Drivers supporting per-channel availability override this to apply states before
+    /// accepting connections or publishing streams.
+    async fn start_with_channel_online(
+        &self,
+        spec: DeviceSpec,
+        _channel_online: Option<&[bool]>,
+    ) -> Result<Box<dyn DeviceInstance>, DriverError> {
+        self.start(spec).await
+    }
 }
 
 /// A driver must release its resources on drop as well as on explicit shutdown.

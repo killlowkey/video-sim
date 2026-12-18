@@ -934,6 +934,7 @@ async fn tcp_passive_mode_and_audio_ps_stream_work_in_port_range() {
         op,
         router,
         SharedFaultProfile::default(),
+        None,
         Arc::new(RwLock::new(PlatformSettings::default())),
         Arc::new(TrafficMeter::default()),
     )
@@ -1009,6 +1010,59 @@ async fn tcp_passive_mode_and_audio_ps_stream_work_in_port_range() {
         .await
         .unwrap();
     assert_eq!(fault_res["enabled"], true);
+
+    let platform_shutdown = async {
+        let (deregister, _) = recv(&platform, |m| {
+            m.method == Some(SipMethod::Register) && m.get_header("Expires") == Some("0")
+        })
+        .await;
+        send(&platform, peer, &reply(&deregister, "200 OK").serialize()).await;
+    };
+    let (stopped, ()) = tokio::join!(instance.stop(), platform_shutdown);
+    stopped.unwrap();
+}
+
+#[tokio::test]
+async fn start_with_channel_online_applies_initial_offline_state() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "channels": 3 })).unwrap();
+    let channels = cfg.channel_ids();
+    let router = ChannelMediaRouter::single(
+        Arc::new(MediaLibrary::in_memory()),
+        StreamProfile::new(builtin_clip(), None, None),
+    );
+    let instance = start_with_router(
+        cfg,
+        "camera".into(),
+        operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        router,
+        SharedFaultProfile::default(),
+        Some(&[false, true, false]),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (register, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform, peer, &reply(&register, "200 OK").serialize()).await;
+    let (keepalive, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform, peer, &reply(&keepalive, "200 OK").serialize()).await;
+
+    assert_eq!(
+        instance.snapshot().await.details["channel_online"],
+        json!([false, true, false])
+    );
+    assert_eq!(
+        catalog_statuses(&platform, peer, 1).await,
+        vec![
+            (channels[0].clone(), "OFF".to_owned()),
+            (channels[1].clone(), "ON".to_owned()),
+            (channels[2].clone(), "OFF".to_owned()),
+        ]
+    );
 
     let platform_shutdown = async {
         let (deregister, _) = recv(&platform, |m| {
