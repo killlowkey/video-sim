@@ -137,6 +137,10 @@ pub struct GbSettings {
     pub password: String,
     #[serde(default = "default_gb_transport")]
     pub transport: String,
+    #[serde(default)]
+    pub media_port_min: u16,
+    #[serde(default)]
+    pub media_port_max: u16,
 }
 
 impl GbSettings {
@@ -187,6 +191,8 @@ impl Default for GbSettings {
             domain: String::new(),
             password: String::new(),
             transport: default_gb_transport(),
+            media_port_min: 0,
+            media_port_max: 0,
         }
     }
 }
@@ -200,6 +206,12 @@ pub struct MediaFileInfo {
     pub frames: usize,
     pub native_fps: u32,
     pub natural_bitrate_kbps: u32,
+    pub video_codec: String,
+    pub has_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

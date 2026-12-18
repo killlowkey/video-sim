@@ -1,12 +1,21 @@
-//! Pure-Rust H.264 extractor for ISO BMFF (.mp4 / .mov) files, including fragmented MP4 (fMP4).
+//! Pure-Rust H.264 / H.265 (HEVC) video and AAC / G.711 audio extractor for ISO BMFF
+//! (.mp4 / .mov), including fragmented MP4 (fMP4).
 
-use crate::{OwnedAccessUnit, annex_b_nalus};
+use bytes::Bytes;
+
+use crate::audio::{
+    AudioCodec, AudioFrame, AudioTrack, aac_specific_config, parse_aac_specific_config,
+};
+use crate::{OwnedAccessUnit, VideoCodec, annex_b_nalus};
 
 pub struct ExtractedMp4 {
-    pub sps: Vec<u8>,
-    pub pps: Vec<u8>,
+    pub video_codec: VideoCodec,
+    pub vps: Option<Bytes>,
+    pub sps: Bytes,
+    pub pps: Bytes,
     pub units: Vec<OwnedAccessUnit>,
     pub native_fps: u32,
+    pub audio: Option<AudioTrack>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +80,7 @@ pub fn looks_like_mp4(data: &[u8]) -> bool {
     !iter_boxes(data).is_empty()
 }
 
-pub fn extract_h264(data: &[u8]) -> Result<ExtractedMp4, String> {
+pub fn extract_media(data: &[u8]) -> Result<ExtractedMp4, String> {
     let top_boxes = iter_boxes(data);
     let moov = top_boxes
         .iter()
@@ -80,26 +89,63 @@ pub fn extract_h264(data: &[u8]) -> Result<ExtractedMp4, String> {
         .ok_or_else(|| "MP4 缺少 moov 索引，暂不支持".to_owned())?;
 
     let trex_defaults = parse_mvex_trex(moov);
-    let mut non_h264_codec: Option<&'static str> = None;
+    let mut non_supported_codec: Option<&'static str> = None;
+    let mut video_out: Option<ExtractedVideo> = None;
+    let mut audio_out: Option<AudioTrack> = None;
 
     for trak in iter_boxes(moov).into_iter().filter(|b| &b.kind == b"trak") {
-        match parse_video_track(data, &top_boxes, trak.payload, &trex_defaults)? {
-            TrackOutcome::Extracted(extracted) => return Ok(extracted),
-            TrackOutcome::OtherVideoCodec(codec) => {
-                non_h264_codec.get_or_insert(codec);
+        if video_out.is_none() {
+            match parse_video_track(data, &top_boxes, trak.payload, &trex_defaults)? {
+                VideoTrackOutcome::Extracted(extracted) => {
+                    video_out = Some(extracted);
+                    continue;
+                }
+                VideoTrackOutcome::OtherVideoCodec(codec) => {
+                    non_supported_codec.get_or_insert(codec);
+                    continue;
+                }
+                VideoTrackOutcome::NotVideo => {}
             }
-            TrackOutcome::NotVideo => {}
+        }
+        if audio_out.is_none()
+            && let Ok(Some(track)) =
+                parse_audio_track(data, &top_boxes, trak.payload, &trex_defaults)
+        {
+            audio_out = Some(track);
         }
     }
 
-    if let Some(codec) = non_h264_codec {
-        return Err(format!("该 MP4 视频编码为 {codec}，当前仅支持 H.264 (AVC)"));
+    if let Some(video) = video_out {
+        return Ok(ExtractedMp4 {
+            video_codec: video.video_codec,
+            vps: video.vps,
+            sps: video.sps,
+            pps: video.pps,
+            units: video.units,
+            native_fps: video.native_fps,
+            audio: audio_out,
+        });
     }
-    Err("MP4 文件中未找到 H.264 (AVC) 视频轨".into())
+
+    if let Some(codec) = non_supported_codec {
+        return Err(format!(
+            "该 MP4 视频编码为 {codec}，纯 Rust 路径支持 H.264 (AVC) 与 H.265 (HEVC)"
+        ));
+    }
+    Err("MP4 文件中未找到 H.264/H.265 视频轨".into())
 }
 
-enum TrackOutcome {
-    Extracted(ExtractedMp4),
+struct ExtractedVideo {
+    video_codec: VideoCodec,
+    vps: Option<Bytes>,
+    sps: Bytes,
+    pps: Bytes,
+    units: Vec<OwnedAccessUnit>,
+    native_fps: u32,
+}
+
+enum VideoTrackOutcome {
+    Extracted(ExtractedVideo),
     OtherVideoCodec(&'static str),
     NotVideo,
 }
@@ -120,8 +166,6 @@ fn parse_mvex_trex(moov: &[u8]) -> Vec<TrexDefaults> {
         if &bx.kind != b"trex" || bx.payload.len() < 24 {
             continue;
         }
-        // FullBox (4) + track_ID (4) + default_sample_description_index (4)
-        // + default_sample_duration (4) + default_sample_size (4) + default_sample_flags (4)
         let track_id = u32::from_be_bytes(bx.payload[4..8].try_into().unwrap());
         let default_sample_duration = u32::from_be_bytes(bx.payload[12..16].try_into().unwrap());
         let default_sample_size = u32::from_be_bytes(bx.payload[16..20].try_into().unwrap());
@@ -149,30 +193,12 @@ fn parse_tkhd_track_id(trak: &[u8]) -> Option<u32> {
     }
 }
 
-fn parse_video_track(
-    file: &[u8],
+fn collect_track_sample_offsets(
     top_boxes: &[BoxSlice<'_>],
     trak: &[u8],
+    stbl: &[u8],
     trex_list: &[TrexDefaults],
-) -> Result<TrackOutcome, String> {
-    let Some(mdia) = find_box(trak, b"mdia") else {
-        return Ok(TrackOutcome::NotVideo);
-    };
-    let Some(minf) = find_box(mdia, b"minf") else {
-        return Ok(TrackOutcome::NotVideo);
-    };
-    let Some(stbl) = find_box(minf, b"stbl") else {
-        return Ok(TrackOutcome::NotVideo);
-    };
-    let Some(stsd) = find_box(stbl, b"stsd") else {
-        return Ok(TrackOutcome::NotVideo);
-    };
-    let avcc = match parse_stsd_avcc(stsd)? {
-        StsdMatch::Avcc(info) => info,
-        StsdMatch::OtherVideo(codec) => return Ok(TrackOutcome::OtherVideoCodec(codec)),
-        StsdMatch::None => return Ok(TrackOutcome::NotVideo),
-    };
-
+) -> Result<(Vec<(usize, usize)>, u64), String> {
     let mut offsets: Vec<(usize, usize)> = Vec::new();
     let mut frag_duration_sum: u64 = 0;
 
@@ -184,16 +210,14 @@ fn parse_video_track(
             } else if let Some(co64) = find_box(stbl, b"co64") {
                 parse_co64(co64)?
             } else {
-                return Err("MP4 视频轨缺少 stco/co64".into());
+                return Err("MP4 轨道缺少 stco/co64".into());
             };
-            let stsc = parse_stsc(
-                find_box(stbl, b"stsc").ok_or_else(|| "MP4 视频轨缺少 stsc".to_owned())?,
-            )?;
+            let stsc =
+                parse_stsc(find_box(stbl, b"stsc").ok_or_else(|| "MP4 轨道缺少 stsc".to_owned())?)?;
             offsets = expand_sample_offsets(&sample_sizes, &chunk_offsets, &stsc)?;
         }
     }
 
-    // Fragmented MP4 (fMP4): samples live in top-level `moof` + `mdat` boxes.
     if offsets.is_empty() {
         let track_id = parse_tkhd_track_id(trak);
         let trex = track_id
@@ -204,6 +228,36 @@ fn parse_video_track(
         frag_duration_sum = dur_sum;
     }
 
+    Ok((offsets, frag_duration_sum))
+}
+
+fn parse_video_track(
+    file: &[u8],
+    top_boxes: &[BoxSlice<'_>],
+    trak: &[u8],
+    trex_list: &[TrexDefaults],
+) -> Result<VideoTrackOutcome, String> {
+    let Some(mdia) = find_box(trak, b"mdia") else {
+        return Ok(VideoTrackOutcome::NotVideo);
+    };
+    let Some(minf) = find_box(mdia, b"minf") else {
+        return Ok(VideoTrackOutcome::NotVideo);
+    };
+    let Some(stbl) = find_box(minf, b"stbl") else {
+        return Ok(VideoTrackOutcome::NotVideo);
+    };
+    let Some(stsd) = find_box(stbl, b"stsd") else {
+        return Ok(VideoTrackOutcome::NotVideo);
+    };
+
+    let codec_cfg = match parse_stsd_video(stsd)? {
+        StsdVideoMatch::Supported(info) => info,
+        StsdVideoMatch::OtherVideo(codec) => return Ok(VideoTrackOutcome::OtherVideoCodec(codec)),
+        StsdVideoMatch::None => return Ok(VideoTrackOutcome::NotVideo),
+    };
+
+    let (offsets, frag_duration_sum) =
+        collect_track_sample_offsets(top_boxes, trak, stbl, trex_list)?;
     if offsets.is_empty() {
         return Err("MP4 视频轨没有有效帧".into());
     }
@@ -212,8 +266,10 @@ fn parse_video_track(
         .unwrap_or(25)
         .clamp(1, 60);
 
-    let mut sps = avcc.sps;
-    let mut pps = avcc.pps;
+    let video_codec = codec_cfg.codec;
+    let mut vps = codec_cfg.vps;
+    let mut sps = codec_cfg.sps;
+    let mut pps = codec_cfg.pps;
     let mut units = Vec::with_capacity(offsets.len());
 
     for (offset, size) in offsets {
@@ -224,33 +280,47 @@ fn parse_video_track(
             return Err("MP4 文件不完整或已损坏".into());
         }
         let sample_bytes = &file[offset..end];
-        let mut nalus = extract_sample_nalus(sample_bytes, avcc.length_size);
+        let mut nalus = extract_sample_nalus(sample_bytes, codec_cfg.length_size);
         if nalus.is_empty() {
             continue;
         }
         let mut is_key = false;
         for nalu in &nalus {
-            let nalu_type = nalu[0] & 31;
-            if nalu_type == 5 {
-                is_key = true;
-            } else if nalu_type == 7 && sps.is_none() {
-                sps = Some(nalu.clone());
-            } else if nalu_type == 8 && pps.is_none() {
-                pps = Some(nalu.clone());
+            match video_codec {
+                VideoCodec::H264 => {
+                    let nalu_type = nalu[0] & 31;
+                    if nalu_type == 5 {
+                        is_key = true;
+                    } else if nalu_type == 7 && sps.is_none() {
+                        sps = Some(nalu.clone());
+                    } else if nalu_type == 8 && pps.is_none() {
+                        pps = Some(nalu.clone());
+                    }
+                }
+                VideoCodec::H265 => {
+                    if nalu.len() >= 2 {
+                        let nalu_type = (nalu[0] >> 1) & 0x3f;
+                        if matches!(nalu_type, 16..=21) {
+                            is_key = true;
+                        } else if nalu_type == 32 && vps.is_none() {
+                            vps = Some(nalu.clone());
+                        } else if nalu_type == 33 && sps.is_none() {
+                            sps = Some(nalu.clone());
+                        } else if nalu_type == 34 && pps.is_none() {
+                            pps = Some(nalu.clone());
+                        }
+                    }
+                }
             }
         }
         if is_key {
-            let has_sps = nalus.iter().any(|n| n[0] & 31 == 7);
-            let has_pps = nalus.iter().any(|n| n[0] & 31 == 8);
-            let mut full = Vec::with_capacity(nalus.len() + 2);
-            if !has_sps && let Some(ref s) = sps {
-                full.push(s.clone());
-            }
-            if !has_pps && let Some(ref p) = pps {
-                full.push(p.clone());
-            }
-            full.extend(nalus);
-            nalus = full;
+            nalus = ensure_keyframe_param_sets(
+                video_codec,
+                nalus,
+                vps.as_ref(),
+                sps.as_ref(),
+                pps.as_ref(),
+            );
         }
         units.push(OwnedAccessUnit {
             nalus,
@@ -258,30 +328,30 @@ fn parse_video_track(
         });
     }
 
-    let sps = sps.ok_or_else(|| "MP4 视频轨缺少 H.264 SPS 参数集".to_owned())?;
-    let pps = pps.ok_or_else(|| "MP4 视频轨缺少 H.264 PPS 参数集".to_owned())?;
+    let sps = sps.ok_or_else(|| format!("MP4 {} 视频轨缺少 SPS 参数集", video_codec.as_str()))?;
+    let pps = pps.ok_or_else(|| format!("MP4 {} 视频轨缺少 PPS 参数集", video_codec.as_str()))?;
 
     if units.is_empty() {
-        return Err("MP4 未提取到有效 H.264 帧".into());
+        return Err("MP4 未提取到有效视频帧".into());
     }
     if !units.iter().any(|u| u.is_key_frame) {
         units[0].is_key_frame = true;
     }
-    // Ensure every keyframe carries SPS/PPS (covers in-band avc3 where SPS/PPS appeared later).
     for unit in &mut units {
         if unit.is_key_frame {
-            let has_sps = unit.nalus.iter().any(|n| n[0] & 31 == 7);
-            let has_pps = unit.nalus.iter().any(|n| n[0] & 31 == 8);
-            if !has_pps {
-                unit.nalus.insert(0, pps.clone());
-            }
-            if !has_sps {
-                unit.nalus.insert(0, sps.clone());
-            }
+            unit.nalus = ensure_keyframe_param_sets(
+                video_codec,
+                std::mem::take(&mut unit.nalus),
+                vps.as_ref(),
+                Some(&sps),
+                Some(&pps),
+            );
         }
     }
 
-    Ok(TrackOutcome::Extracted(ExtractedMp4 {
+    Ok(VideoTrackOutcome::Extracted(ExtractedVideo {
+        video_codec,
+        vps,
         sps,
         pps,
         units,
@@ -289,7 +359,169 @@ fn parse_video_track(
     }))
 }
 
-fn extract_sample_nalus(sample_bytes: &[u8], length_size: usize) -> Vec<Vec<u8>> {
+fn ensure_keyframe_param_sets(
+    codec: VideoCodec,
+    nalus: Vec<Bytes>,
+    vps: Option<&Bytes>,
+    sps: Option<&Bytes>,
+    pps: Option<&Bytes>,
+) -> Vec<Bytes> {
+    match codec {
+        VideoCodec::H264 => {
+            let has_sps = nalus.iter().any(|n| !n.is_empty() && n[0] & 31 == 7);
+            let has_pps = nalus.iter().any(|n| !n.is_empty() && n[0] & 31 == 8);
+            if has_sps && has_pps {
+                return nalus;
+            }
+            let mut full = Vec::with_capacity(nalus.len() + 2);
+            if !has_sps && let Some(s) = sps {
+                full.push(s.clone());
+            }
+            if !has_pps && let Some(p) = pps {
+                full.push(p.clone());
+            }
+            full.extend(nalus);
+            full
+        }
+        VideoCodec::H265 => {
+            let has_vps = nalus
+                .iter()
+                .any(|n| n.len() >= 2 && (n[0] >> 1) & 0x3f == 32);
+            let has_sps = nalus
+                .iter()
+                .any(|n| n.len() >= 2 && (n[0] >> 1) & 0x3f == 33);
+            let has_pps = nalus
+                .iter()
+                .any(|n| n.len() >= 2 && (n[0] >> 1) & 0x3f == 34);
+            if (has_vps || vps.is_none()) && has_sps && has_pps {
+                return nalus;
+            }
+            let mut full = Vec::with_capacity(nalus.len() + 3);
+            if !has_vps && let Some(v) = vps {
+                full.push(v.clone());
+            }
+            if !has_sps && let Some(s) = sps {
+                full.push(s.clone());
+            }
+            if !has_pps && let Some(p) = pps {
+                full.push(p.clone());
+            }
+            full.extend(nalus);
+            full
+        }
+    }
+}
+
+fn parse_audio_track(
+    file: &[u8],
+    top_boxes: &[BoxSlice<'_>],
+    trak: &[u8],
+    trex_list: &[TrexDefaults],
+) -> Result<Option<AudioTrack>, String> {
+    let Some(mdia) = find_box(trak, b"mdia") else {
+        return Ok(None);
+    };
+    let Some(minf) = find_box(mdia, b"minf") else {
+        return Ok(None);
+    };
+    let Some(stbl) = find_box(minf, b"stbl") else {
+        return Ok(None);
+    };
+    let Some(stsd) = find_box(stbl, b"stsd") else {
+        return Ok(None);
+    };
+    let Some(audio_cfg) = parse_stsd_audio(stsd) else {
+        return Ok(None);
+    };
+
+    let (offsets, _) = collect_track_sample_offsets(top_boxes, trak, stbl, trex_list)?;
+    if offsets.is_empty() {
+        return Ok(None);
+    }
+
+    match audio_cfg.codec {
+        AudioCodec::Aac => {
+            let default_ticks = parse_first_stts_delta(stbl)
+                .unwrap_or(1024)
+                .clamp(128, 4096);
+            let mut frames = Vec::with_capacity(offsets.len());
+            for (offset, size) in offsets {
+                let Some(end) = offset.checked_add(size) else {
+                    continue;
+                };
+                if end > file.len() || size == 0 {
+                    continue;
+                }
+                frames.push(AudioFrame {
+                    data: Bytes::copy_from_slice(&file[offset..end]),
+                    duration_ticks: default_ticks,
+                });
+            }
+            if frames.is_empty() {
+                return Ok(None);
+            }
+            let config = if audio_cfg.config.is_empty() {
+                Bytes::copy_from_slice(&aac_specific_config(
+                    audio_cfg.sample_rate,
+                    audio_cfg.channels,
+                ))
+            } else {
+                audio_cfg.config
+            };
+            Ok(Some(AudioTrack {
+                codec: AudioCodec::Aac,
+                sample_rate: audio_cfg.sample_rate,
+                channels: audio_cfg.channels,
+                config,
+                frames,
+            }))
+        }
+        AudioCodec::Pcma | AudioCodec::Pcmu => {
+            // Re-chunk G.711 samples into standard 20ms RTP frames (160 bytes @ 8kHz mono).
+            let chunk_bytes = ((audio_cfg.sample_rate as usize / 50)
+                * usize::from(audio_cfg.channels.max(1)))
+            .clamp(80, 1024);
+            let mut raw = Vec::new();
+            for (offset, size) in offsets {
+                if let Some(end) = offset.checked_add(size)
+                    && end <= file.len()
+                {
+                    raw.extend_from_slice(&file[offset..end]);
+                }
+            }
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            let frames: Vec<AudioFrame> = raw
+                .chunks(chunk_bytes)
+                .filter(|c| !c.is_empty())
+                .map(|c| AudioFrame {
+                    data: Bytes::copy_from_slice(c),
+                    duration_ticks: (c.len() / usize::from(audio_cfg.channels.max(1))).max(1)
+                        as u32,
+                })
+                .collect();
+            Ok(Some(AudioTrack {
+                codec: audio_cfg.codec,
+                sample_rate: audio_cfg.sample_rate,
+                channels: audio_cfg.channels,
+                config: Bytes::new(),
+                frames,
+            }))
+        }
+    }
+}
+
+fn parse_first_stts_delta(stbl: &[u8]) -> Option<u32> {
+    let stts = find_box(stbl, b"stts")?;
+    if stts.len() < 16 {
+        return None;
+    }
+    let delta = u32::from_be_bytes(stts[12..16].try_into().ok()?);
+    (delta > 0).then_some(delta)
+}
+
+fn extract_sample_nalus(sample_bytes: &[u8], length_size: usize) -> Vec<Bytes> {
     let mut nalus = Vec::new();
     let mut pos = 0usize;
     let mut valid_avcc = true;
@@ -306,16 +538,15 @@ fn extract_sample_nalus(sample_bytes: &[u8], length_size: usize) -> Vec<Vec<u8>>
         let nalu = &sample_bytes[pos..pos + nalu_len];
         pos += nalu_len;
         if !nalu.is_empty() {
-            nalus.push(nalu.to_vec());
+            nalus.push(Bytes::copy_from_slice(nalu));
         }
     }
     if !nalus.is_empty() && valid_avcc {
         return nalus;
     }
-    // Fallback for non-standard MP4s storing Annex-B start codes inside samples.
     let fallback = annex_b_nalus(sample_bytes);
     if !fallback.is_empty() {
-        return fallback.into_iter().map(|n| n.to_vec()).collect();
+        return fallback.into_iter().map(Bytes::copy_from_slice).collect();
     }
     nalus
 }
@@ -358,7 +589,7 @@ fn extract_fragment_offsets(
                 p += 8;
             }
             if flags & 0x000002 != 0 {
-                p += 4; // sample_description_index
+                p += 4;
             }
             let mut default_duration = trex.default_sample_duration;
             if flags & 0x000008 != 0 {
@@ -390,7 +621,7 @@ fn extract_fragment_offsets(
                 let trun_flags = u32::from_be_bytes([0, d[1], d[2], d[3]]);
                 let sample_count = u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize;
                 if out.len().saturating_add(sample_count) > 500_000 {
-                    return Err("视频帧数超过上限".into());
+                    return Err("媒体帧数超过上限".into());
                 }
                 let mut tp = 8usize;
                 let mut cur_offset = if trun_flags & 0x000001 != 0 {
@@ -408,7 +639,7 @@ fn extract_fragment_offsets(
                     running_offset
                 };
                 if trun_flags & 0x000004 != 0 {
-                    tp += 4; // first_sample_flags
+                    tp += 4;
                 }
 
                 for _ in 0..sample_count {
@@ -436,13 +667,13 @@ fn extract_fragment_offsets(
                         if tp + 4 > d.len() {
                             break;
                         }
-                        tp += 4; // sample_flags
+                        tp += 4;
                     }
                     if trun_flags & 0x000800 != 0 {
                         if tp + 4 > d.len() {
                             break;
                         }
-                        tp += 4; // sample_composition_time_offset
+                        tp += 4;
                     }
                     if size > 0 {
                         out.push((cur_offset, size));
@@ -460,35 +691,41 @@ fn extract_fragment_offsets(
     Ok((out, total_duration))
 }
 
-struct AvccInfo {
+struct VideoCodecConfig {
+    codec: VideoCodec,
     length_size: usize,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+    vps: Option<Bytes>,
+    sps: Option<Bytes>,
+    pps: Option<Bytes>,
 }
 
-enum StsdMatch {
-    Avcc(AvccInfo),
+enum StsdVideoMatch {
+    Supported(VideoCodecConfig),
     OtherVideo(&'static str),
     None,
 }
 
-fn parse_stsd_avcc(stsd: &[u8]) -> Result<StsdMatch, String> {
+fn parse_stsd_video(stsd: &[u8]) -> Result<StsdVideoMatch, String> {
     if stsd.len() < 8 {
-        return Ok(StsdMatch::None);
+        return Ok(StsdVideoMatch::None);
     }
     let entries = &stsd[8..];
     let mut other_video = None;
     for entry in iter_boxes(entries) {
         if matches!(&entry.kind, b"avc1" | b"avc2" | b"avc3" | b"avc4") {
-            // VisualSampleEntry has 78 bytes of fixed fields before child boxes
             if entry.payload.len() <= 78 {
                 continue;
             }
             if let Some(avcc) = find_box(&entry.payload[78..], b"avcC") {
-                return parse_avcc(avcc).map(StsdMatch::Avcc);
+                return parse_avcc(avcc).map(StsdVideoMatch::Supported);
             }
         } else if matches!(&entry.kind, b"hvc1" | b"hev1") {
-            other_video.get_or_insert("H.265 (HEVC)");
+            if entry.payload.len() <= 78 {
+                continue;
+            }
+            if let Some(hvcc) = find_box(&entry.payload[78..], b"hvcC") {
+                return parse_hvcc(hvcc).map(StsdVideoMatch::Supported);
+            }
         } else if &entry.kind == b"av01" {
             other_video.get_or_insert("AV1");
         } else if matches!(&entry.kind, b"vp09" | b"vp08") {
@@ -498,12 +735,12 @@ fn parse_stsd_avcc(stsd: &[u8]) -> Result<StsdMatch, String> {
         }
     }
     Ok(match other_video {
-        Some(codec) => StsdMatch::OtherVideo(codec),
-        None => StsdMatch::None,
+        Some(codec) => StsdVideoMatch::OtherVideo(codec),
+        None => StsdVideoMatch::None,
     })
 }
 
-fn parse_avcc(data: &[u8]) -> Result<AvccInfo, String> {
+fn parse_avcc(data: &[u8]) -> Result<VideoCodecConfig, String> {
     if data.len() < 7 {
         return Err("MP4 avcC 头长度无效".into());
     }
@@ -521,7 +758,7 @@ fn parse_avcc(data: &[u8]) -> Result<AvccInfo, String> {
             return Err("MP4 avcC SPS 越界".into());
         }
         if sps.is_none() && len > 0 {
-            sps = Some(data[pos..pos + len].to_vec());
+            sps = Some(Bytes::copy_from_slice(&data[pos..pos + len]));
         }
         pos += len;
     }
@@ -539,16 +776,212 @@ fn parse_avcc(data: &[u8]) -> Result<AvccInfo, String> {
                 return Err("MP4 avcC PPS 越界".into());
             }
             if pps.is_none() && len > 0 {
-                pps = Some(data[pos..pos + len].to_vec());
+                pps = Some(Bytes::copy_from_slice(&data[pos..pos + len]));
             }
             pos += len;
         }
     }
-    Ok(AvccInfo {
+    Ok(VideoCodecConfig {
+        codec: VideoCodec::H264,
         length_size,
+        vps: None,
         sps,
         pps,
     })
+}
+
+fn parse_hvcc(data: &[u8]) -> Result<VideoCodecConfig, String> {
+    if data.len() < 23 {
+        return Err("MP4 hvcC 头长度无效".into());
+    }
+    let length_size = usize::from((data[21] & 0x03) + 1);
+    let num_arrays = usize::from(data[22]);
+    let mut pos = 23usize;
+    let mut vps = None;
+    let mut sps = None;
+    let mut pps = None;
+
+    for _ in 0..num_arrays {
+        if pos + 3 > data.len() {
+            break;
+        }
+        let nalu_type = data[pos] & 0x3f;
+        let num_nalus = u16::from_be_bytes([data[pos + 1], data[pos + 2]]) as usize;
+        pos += 3;
+        for _ in 0..num_nalus {
+            if pos + 2 > data.len() {
+                return Err("MP4 hvcC NALU 数据损坏".into());
+            }
+            let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > data.len() {
+                return Err("MP4 hvcC NALU 越界".into());
+            }
+            if len > 0 {
+                let bytes = Bytes::copy_from_slice(&data[pos..pos + len]);
+                match nalu_type {
+                    32 if vps.is_none() => vps = Some(bytes),
+                    33 if sps.is_none() => sps = Some(bytes),
+                    34 if pps.is_none() => pps = Some(bytes),
+                    _ => {}
+                }
+            }
+            pos += len;
+        }
+    }
+
+    Ok(VideoCodecConfig {
+        codec: VideoCodec::H265,
+        length_size,
+        vps,
+        sps,
+        pps,
+    })
+}
+
+struct AudioCodecConfig {
+    codec: AudioCodec,
+    sample_rate: u32,
+    channels: u8,
+    config: Bytes,
+}
+
+fn parse_stsd_audio(stsd: &[u8]) -> Option<AudioCodecConfig> {
+    if stsd.len() < 8 {
+        return None;
+    }
+    for entry in iter_boxes(&stsd[8..]) {
+        if entry.payload.len() < 28 {
+            continue;
+        }
+        let version = u16::from_be_bytes([entry.payload[8], entry.payload[9]]);
+        let channels = u16::from_be_bytes([entry.payload[16], entry.payload[17]]).clamp(1, 8) as u8;
+        let sample_rate = u32::from(u16::from_be_bytes([entry.payload[24], entry.payload[25]]));
+        let child_offset = match version {
+            0 => 28,
+            1 => 44,
+            2 => 64,
+            _ => 28,
+        };
+        let children = entry.payload.get(child_offset..).unwrap_or(&[]);
+
+        match &entry.kind {
+            b"mp4a" => {
+                let esds = find_box(children, b"esds").or_else(|| {
+                    find_box(children, b"wave").and_then(|wave| find_box(wave, b"esds"))
+                });
+                let asc = esds.and_then(parse_esds_asc);
+                let (sr, ch, config) = if let Some(asc_bytes) = asc {
+                    let (asr, ach) = parse_aac_specific_config(&asc_bytes)
+                        .unwrap_or((if sample_rate > 0 { sample_rate } else { 48_000 }, channels));
+                    (asr, ach, asc_bytes)
+                } else {
+                    let sr = if sample_rate > 0 { sample_rate } else { 48_000 };
+                    (
+                        sr,
+                        channels,
+                        Bytes::copy_from_slice(&aac_specific_config(sr, channels)),
+                    )
+                };
+                return Some(AudioCodecConfig {
+                    codec: AudioCodec::Aac,
+                    sample_rate: sr,
+                    channels: ch,
+                    config,
+                });
+            }
+            b"alaw" => {
+                return Some(AudioCodecConfig {
+                    codec: AudioCodec::Pcma,
+                    sample_rate: if sample_rate > 0 { sample_rate } else { 8000 },
+                    channels,
+                    config: Bytes::new(),
+                });
+            }
+            b"ulaw" => {
+                return Some(AudioCodecConfig {
+                    codec: AudioCodec::Pcmu,
+                    sample_rate: if sample_rate > 0 { sample_rate } else { 8000 },
+                    channels,
+                    config: Bytes::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn read_mp4_descr_len(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut len = 0usize;
+    for _ in 0..4 {
+        if *pos >= data.len() {
+            return None;
+        }
+        let b = data[*pos];
+        *pos += 1;
+        len = (len << 7) | usize::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            return Some(len);
+        }
+    }
+    Some(len)
+}
+
+fn parse_esds_asc(esds: &[u8]) -> Option<Bytes> {
+    if esds.len() < 8 {
+        return None;
+    }
+    let mut pos = 4usize; // Skip FullBox version + flags
+    while pos < esds.len() {
+        let tag = esds[pos];
+        pos += 1;
+        let len = read_mp4_descr_len(esds, &mut pos)?;
+        let end = pos.checked_add(len)?.min(esds.len());
+        match tag {
+            0x03 => {
+                // ES_DescrTag: 2B ES_ID + 1B flags
+                if pos + 3 > end {
+                    return None;
+                }
+                let flags = esds[pos + 2];
+                pos += 3;
+                if flags & 0x80 != 0 {
+                    pos = pos.saturating_add(2);
+                }
+                if flags & 0x40 != 0 && pos < end {
+                    let url_len = usize::from(esds[pos]);
+                    pos = pos.saturating_add(1 + url_len);
+                }
+                if flags & 0x20 != 0 {
+                    pos = pos.saturating_add(2);
+                }
+            }
+            0x04 => {
+                // DecoderConfigDescrTag: 1B objectType + 12B fixed fields
+                if pos + 13 > end {
+                    return None;
+                }
+                let object_type = esds[pos];
+                // 0x40 = MPEG-4 Audio (AAC), 0x67 = MPEG-2 AAC-LC
+                if object_type != 0x40 && object_type != 0x67 {
+                    return None;
+                }
+                pos += 13;
+            }
+            0x05 => {
+                // DecSpecificInfoTag => AudioSpecificConfig
+                if end > pos {
+                    return Some(Bytes::copy_from_slice(&esds[pos..end]));
+                }
+                return None;
+            }
+            _ => {
+                pos = end;
+            }
+        }
+    }
+    None
 }
 
 fn parse_stsz(data: &[u8]) -> Result<Vec<usize>, String> {
@@ -558,7 +991,7 @@ fn parse_stsz(data: &[u8]) -> Result<Vec<usize>, String> {
     let default_size = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
     let count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
     if count > 500_000 {
-        return Err("视频帧数超过上限".into());
+        return Err("媒体帧数超过上限".into());
     }
     if default_size != 0 {
         return Ok(vec![default_size; count]);

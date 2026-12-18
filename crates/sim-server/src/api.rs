@@ -377,6 +377,10 @@ async fn list_media(State(state): State<ApiState>) -> Json<Vec<MediaFileInfo>> {
             frames: m.frames,
             native_fps: m.native_fps,
             natural_bitrate_kbps: m.natural_bitrate_kbps,
+            video_codec: m.video_codec.as_str().to_owned(),
+            has_audio: m.has_audio,
+            audio_codec: m.audio_codec.map(|c| c.as_str().to_owned()),
+            audio_sample_rate: m.audio_sample_rate,
         })
         .collect();
     Json(items)
@@ -466,6 +470,10 @@ async fn upload_media(
             frames: saved.frames,
             native_fps: saved.native_fps,
             natural_bitrate_kbps: saved.natural_bitrate_kbps,
+            video_codec: saved.video_codec.as_str().to_owned(),
+            has_audio: saved.has_audio,
+            audio_codec: saved.audio_codec.map(|c| c.as_str().to_owned()),
+            audio_sample_rate: saved.audio_sample_rate,
         }),
     )
         .into_response()
@@ -506,6 +514,8 @@ struct DeviceStreamEntry {
     frames_sent: u64,
     bytes_sent: u64,
     started_at_ms: u64,
+    has_audio: bool,
+    fault_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -589,6 +599,14 @@ fn extract_device_streams(device: &DeviceWithState) -> Vec<DeviceStreamEntry> {
                     .get("started_at_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                has_audio: obj
+                    .get("has_audio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                fault_active: obj
+                    .get("fault_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 start_time: obj
                     .get("start_time")
                     .and_then(Value::as_str)
@@ -706,6 +724,63 @@ fn extract_device_channels(
             .collect();
     }
 
+    if device.driver == "rtmp" {
+        let mut urls: Vec<String> = details
+            .get("stream_urls")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if urls.is_empty() {
+            let count = cfg
+                .get("channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 64) as usize;
+            let base_url = cfg
+                .get("target_url")
+                .and_then(Value::as_str)
+                .unwrap_or("rtmp://");
+            for i in 1..=count {
+                if count == 1 {
+                    urls.push(base_url.to_owned());
+                } else {
+                    urls.push(format!("{base_url}_ch{i}"));
+                }
+            }
+        }
+        return urls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, ep)| {
+                let label = format!("CH{:02}", idx + 1);
+                let active_count = active_streams
+                    .iter()
+                    .filter(|s| s.channel_id == label)
+                    .count();
+                DeviceChannelStream {
+                    device_id: device.id.clone(),
+                    device_name: device.name.clone(),
+                    driver: device.driver.clone(),
+                    status: status.clone(),
+                    channel_index: idx + 1,
+                    channel_label: label,
+                    endpoint: ep,
+                    protocol: "RTMP".into(),
+                    media_file: media_file.clone(),
+                    fps,
+                    bitrate_kbps,
+                    codec: codec.clone(),
+                    active_count,
+                }
+            })
+            .collect();
+    }
+
     let mut urls: Vec<String> = details
         .get("stream_urls")
         .and_then(Value::as_array)
@@ -767,7 +842,7 @@ fn extract_device_channels(
                 channel_index: idx + 1,
                 channel_label: format!("CH{:02}", idx + 1),
                 endpoint: ep,
-                protocol: "RTSP/TCP".into(),
+                protocol: "RTSP".into(),
                 media_file: media_file.clone(),
                 fps,
                 bitrate_kbps,

@@ -131,7 +131,7 @@ async fn rtsp_negotiates_video_and_tears_down_on_loopback() {
         "SETUP",
         &track,
         3,
-        "Transport: RTP/AVP;unicast;client_port=5000-5001\r\n",
+        "Transport: RTP/AVP;multicast;client_port=5000-5001\r\n",
     )
     .await;
     assert!(
@@ -425,4 +425,165 @@ async fn ffmpeg_decodes_rtsp_across_sample_loop() {
         .collect();
     assert_eq!(checksums.len(), 22);
     assert_eq!(checksums[..2], checksums[20..]);
+}
+
+#[tokio::test]
+async fn rtsp_supports_udp_dual_track_audio_digest_auth_and_substream() {
+    let instance = start_driver(
+        "rtsp",
+        json!({
+            "port": 0,
+            "channels": 2,
+            "audio_mode": "force_pcma",
+            "auth_mode": "digest",
+            "username": "cam",
+            "password": "secret",
+            "sub_fps": 10,
+            "sub_bitrate_kbps": 256
+        }),
+    )
+    .await;
+    let details = instance.snapshot().await.details;
+    assert_eq!(details["codec"], "H264+PCMA");
+    assert_eq!(details["has_audio"], true);
+    let url = details["stream_urls"][0].as_str().unwrap().to_owned();
+    let sub_url = details["sub_stream_urls"][0].as_str().unwrap().to_owned();
+    let addr = url
+        .strip_prefix("rtsp://")
+        .unwrap()
+        .split_once('/')
+        .unwrap()
+        .0;
+
+    let mut stream = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    // Unauthenticated DESCRIBE must return 401 with Digest challenge
+    send(&mut stream, "DESCRIBE", &sub_url, 1, "").await;
+    let (unauth, _) = text(&mut stream).await;
+    assert!(unauth.starts_with("RTSP/1.0 401"), "{unauth}");
+    let nonce = unauth
+        .lines()
+        .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+        .and_then(|v| v.split("nonce=\"").nth(1))
+        .and_then(|v| v.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    let digest_hdr = |method: &str, uri: &str| {
+        use md5::{Digest, Md5};
+        let ha1 = format!("{:x}", Md5::digest(b"cam:VideoSim:secret"));
+        let ha2 = format!("{:x}", Md5::digest(format!("{method}:{uri}").as_bytes()));
+        let resp = format!(
+            "{:x}",
+            Md5::digest(format!("{ha1}:{nonce}:{ha2}").as_bytes())
+        );
+        format!(
+            "Authorization: Digest username=\"cam\", realm=\"VideoSim\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{resp}\"\r\n"
+        )
+    };
+
+    // Authenticated DESCRIBE advertises both video trackID=0 and PCMA audio trackID=1
+    send(
+        &mut stream,
+        "DESCRIBE",
+        &sub_url,
+        2,
+        &digest_hdr("DESCRIBE", &sub_url),
+    )
+    .await;
+    let (hdr, sdp) = text(&mut stream).await;
+    assert!(hdr.starts_with("RTSP/1.0 200 OK"), "{hdr}");
+    assert!(sdp.contains("m=video 0 RTP/AVP 96"), "{sdp}");
+    assert!(sdp.contains("m=audio 0 RTP/AVP 8"), "{sdp}");
+    assert!(sdp.contains("PCMA/8000"), "{sdp}");
+    assert!(sdp.contains("trackID=1"), "{sdp}");
+
+    // SETUP video track over UDP unicast
+    let video_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let video_rtcp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let v_rtp_port = video_udp.local_addr().unwrap().port();
+    let v_rtcp_port = video_rtcp.local_addr().unwrap().port();
+    let v_track = format!("{sub_url}/trackID=0");
+    send(
+        &mut stream,
+        "SETUP",
+        &v_track,
+        3,
+        &format!(
+            "{}Transport: RTP/AVP;unicast;client_port={v_rtp_port}-{v_rtcp_port}\r\n",
+            digest_hdr("SETUP", &v_track)
+        ),
+    )
+    .await;
+    let (v_resp, _) = text(&mut stream).await;
+    assert!(v_resp.starts_with("RTSP/1.0 200 OK"), "{v_resp}");
+    assert!(v_resp.contains("server_port="), "{v_resp}");
+    let session = v_resp
+        .lines()
+        .find_map(|line| line.strip_prefix("Session: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // SETUP audio track over UDP unicast on the same Session
+    let audio_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let audio_rtcp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a_rtp_port = audio_udp.local_addr().unwrap().port();
+    let a_rtcp_port = audio_rtcp.local_addr().unwrap().port();
+    let a_track = format!("{sub_url}/trackID=1");
+    send(
+        &mut stream,
+        "SETUP",
+        &a_track,
+        4,
+        &format!(
+            "{}Session: {session}\r\nTransport: RTP/AVP;unicast;client_port={a_rtp_port}-{a_rtcp_port}\r\n",
+            digest_hdr("SETUP", &a_track)
+        ),
+    )
+    .await;
+    let (a_resp, _) = text(&mut stream).await;
+    assert!(a_resp.starts_with("RTSP/1.0 200 OK"), "{a_resp}");
+
+    // PLAY and receive real UDP video (PT=96) and audio (PT=8) RTP packets
+    send(
+        &mut stream,
+        "PLAY",
+        &sub_url,
+        5,
+        &format!("{}Session: {session}\r\n", digest_hdr("PLAY", &sub_url)),
+    )
+    .await;
+    let (play_resp, _) = text(&mut stream).await;
+    assert!(play_resp.starts_with("RTSP/1.0 200 OK"), "{play_resp}");
+
+    let mut vbuf = [0u8; 2048];
+    let n_v = timeout(Duration::from_secs(2), video_udp.recv(&mut vbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n_v > 12);
+    assert_eq!(vbuf[1] & 0x7f, 96);
+
+    let mut abuf = [0u8; 2048];
+    let n_a = timeout(Duration::from_secs(2), audio_udp.recv(&mut abuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n_a, 12 + 160);
+    assert_eq!(abuf[1] & 0x7f, 8);
+
+    // Verify fault injection action
+    let fault_out = instance
+        .action(
+            "set_fault_profile",
+            json!({ "enabled": true, "packet_loss_pct": 10.0, "delay_ms": 5 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fault_out["enabled"], true);
+    assert_eq!(instance.snapshot().await.details["fault_active"], true);
+
+    instance.stop().await.unwrap();
 }

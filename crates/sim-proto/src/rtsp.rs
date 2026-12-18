@@ -1,36 +1,50 @@
-//! RTSP/1.0 server supporting embedded and uploaded H.264 streams with configurable FPS and bitrate.
+//! RTSP/1.0 server supporting H.264/H.265 + AAC/G.711 dual-track streams,
+//! TCP interleaved and UDP unicast transport, Basic/Digest auth, main/sub streams,
+//! per-channel media routing, and runtime weak-network fault injection.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sim_media::{
-    BUILTIN_ID, MediaLibrary, RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RtpPacketizer, StreamProfile,
+    AudioCodec, AudioTrack, BUILTIN_ID, FaultInjector, MediaLibrary, NetFaultProfile,
+    RTP_HEADER_LEN, RTP_PAYLOAD_TYPE, RtpPacketizer, SharedFaultProfile, StreamProfile,
 };
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
     PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+use crate::channel_media::{
+    ChannelMediaOverride, ChannelMediaRouter, SET_FAULT_PROFILE, SWITCH_MEDIA, apply_fault_action,
+    apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
+    resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
+};
+use crate::ports::PortPool;
 use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
-const MAX_CLIENTS: usize = 32;
+const DEFAULT_MAX_CLIENTS: usize = 128;
+const MAX_CLIENTS_LIMIT: usize = 1024;
+const MAX_CHANNELS: u16 = 64;
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 8192;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(65);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, PAUSE";
 const CHANNEL_OFFLINE: &str = "503 Service Unavailable";
+const AUTH_REALM: &str = "VideoSim";
 pub(crate) const TOGGLE_CHANNEL_STATUS: &str = "toggle_channel_status";
 
 pub(crate) fn channel_status_action(max_channels: u16) -> ActionDescriptor {
@@ -49,10 +63,68 @@ pub(crate) fn channel_status_action(max_channels: u16) -> ActionDescriptor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum RtspAuthMode {
+    #[default]
+    None,
+    Basic,
+    Digest,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RtspAuth {
+    pub(crate) mode: RtspAuthMode,
+    pub(crate) username: String,
+    pub(crate) password: String,
+}
+
+impl RtspAuth {
+    fn is_enabled(&self) -> bool {
+        self.mode != RtspAuthMode::None && !self.username.is_empty()
+    }
+}
+
+fn parse_auth_mode(raw: Option<&str>) -> Result<RtspAuthMode, DriverError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(RtspAuthMode::None);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "none" | "off" => Ok(RtspAuthMode::None),
+        "basic" => Ok(RtspAuthMode::Basic),
+        "digest" => Ok(RtspAuthMode::Digest),
+        _ => Err(DriverError::Invalid(
+            "RTSP 鉴权模式仅支持 none、basic 或 digest".into(),
+        )),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RtspOptions {
+    pub(crate) auth: RtspAuth,
+    pub(crate) max_clients: usize,
+    pub(crate) port_pool: PortPool,
+    pub(crate) fault: SharedFaultProfile,
+}
+
+impl Default for RtspOptions {
+    fn default() -> Self {
+        Self {
+            auth: RtspAuth::default(),
+            max_clients: DEFAULT_MAX_CLIENTS,
+            port_pool: PortPool::new(0, 0).unwrap(),
+            fault: SharedFaultProfile::default(),
+        }
+    }
+}
+
 pub(crate) struct RtspDriver {
     pub(crate) media: Arc<MediaLibrary>,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
     pub(crate) traffic: Arc<TrafficMeter>,
+}
+
+fn default_channels() -> u16 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -60,17 +132,48 @@ pub(crate) struct RtspDriver {
 struct Config {
     #[serde(default)]
     port: u16,
+    #[serde(default = "default_channels")]
+    channels: u16,
     #[serde(default)]
     media_file: Option<String>,
     #[serde(default)]
     fps: Option<u32>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    audio_mode: Option<String>,
+    #[serde(default)]
+    sub_media_file: Option<String>,
+    #[serde(default)]
+    sub_fps: Option<u32>,
+    #[serde(default)]
+    sub_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    channel_media: Vec<ChannelMediaOverride>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    max_clients: Option<usize>,
+    #[serde(default)]
+    udp_port_min: u16,
+    #[serde(default)]
+    udp_port_max: u16,
+    #[serde(default)]
+    fault: Option<NetFaultProfile>,
 }
 
 impl Config {
     fn parse(value: &Value) -> Result<Self, DriverError> {
         let cfg = config::<Self>(value)?;
+        if !(1..=MAX_CHANNELS).contains(&cfg.channels) {
+            return Err(DriverError::Invalid(format!(
+                "通道数量须在 1–{MAX_CHANNELS} 之间"
+            )));
+        }
         if let Some(fps) = cfg.fps
             && !(1..=60).contains(&fps)
         {
@@ -83,6 +186,40 @@ impl Config {
                 "目标码率 (bitrate_kbps) 不能超过 16384".into(),
             ));
         }
+        if let Some(fps) = cfg.sub_fps
+            && !(1..=60).contains(&fps)
+        {
+            return Err(DriverError::Invalid("子码流帧率须在 1–60 之间".into()));
+        }
+        if let Some(bitrate) = cfg.sub_bitrate_kbps
+            && bitrate > 16384
+        {
+            return Err(DriverError::Invalid("子码流码率不能超过 16384".into()));
+        }
+        parse_audio_mode(cfg.audio_mode.as_deref())?;
+        validate_channel_overrides(&cfg.channel_media, cfg.channels)?;
+        let auth_mode = parse_auth_mode(cfg.auth_mode.as_deref())?;
+        if auth_mode != RtspAuthMode::None
+            && cfg
+                .username
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Err(DriverError::Invalid("启用 RTSP 鉴权时须填写用户名".into()));
+        }
+        if let Some(max) = cfg.max_clients
+            && !(1..=MAX_CLIENTS_LIMIT).contains(&max)
+        {
+            return Err(DriverError::Invalid(format!(
+                "最大并发客户端数须在 1–{MAX_CLIENTS_LIMIT} 之间"
+            )));
+        }
+        PortPool::new(cfg.udp_port_min, cfg.udp_port_max).map_err(DriverError::Invalid)?;
+        if let Some(ref f) = cfg.fault {
+            f.validate().map_err(DriverError::Invalid)?;
+        }
         Ok(cfg)
     }
 }
@@ -92,10 +229,10 @@ pub(crate) struct RtspStreamSnapshot {
     pub(crate) call_id: String,
     pub(crate) channel_id: String,
     pub(crate) stream_type: &'static str,
-    pub(crate) protocol: &'static str,
+    pub(crate) protocol: String,
     pub(crate) destination: String,
     pub(crate) ssrc: String,
-    pub(crate) codec: &'static str,
+    pub(crate) codec: String,
     pub(crate) media_file: String,
     pub(crate) fps: u32,
     pub(crate) bitrate_kbps: u32,
@@ -104,23 +241,46 @@ pub(crate) struct RtspStreamSnapshot {
     pub(crate) frames_sent: u64,
     pub(crate) bytes_sent: u64,
     pub(crate) started_at_ms: u64,
+    pub(crate) has_audio: bool,
+    pub(crate) fault_active: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StreamSource {
-    Live(u16),
+    Live { channel: u16, sub: bool },
     Replay(u16),
+}
+
+impl StreamSource {
+    fn channel(self) -> u16 {
+        match self {
+            Self::Live { channel, .. } | Self::Replay(channel) => channel,
+        }
+    }
+
+    fn is_sub(self) -> bool {
+        matches!(self, Self::Live { sub: true, .. })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrackKind {
+    Video,
+    Audio,
 }
 
 struct RtspLiveStream {
     call_id: String,
     channel_id: String,
     source: StreamSource,
+    protocol: String,
     destination: String,
     ssrc: String,
-    media_file: String,
-    fps: u32,
-    bitrate_kbps: u32,
+    codec: Mutex<String>,
+    media_file: Mutex<String>,
+    fps: AtomicU64,
+    bitrate_kbps: AtomicU64,
+    has_audio: AtomicBool,
     started_at_ms: u64,
     speed_bits: AtomicU64,
     paused: AtomicBool,
@@ -130,7 +290,6 @@ struct RtspLiveStream {
 
 struct RtspStreamEntry {
     stats: Arc<RtspLiveStream>,
-    // Dropping the entry wakes the client and closes its connection.
     _cancel_on_drop: oneshot::Sender<()>,
 }
 
@@ -155,7 +314,6 @@ impl RtspPlayback {
 
 #[derive(Clone)]
 pub(crate) struct RtspChannelStatus {
-    // Keep play registration and offline transitions under the same lock.
     playback: Arc<Mutex<RtspPlayback>>,
 }
 
@@ -173,9 +331,9 @@ impl RtspChannelStatus {
             .ok_or_else(|| DriverError::Invalid(format!("通道须在 1–{count} 之间")))?;
         *current = online;
         if !online {
-            playback
-                .streams
-                .retain(|_, entry| entry.stats.source != StreamSource::Live(channel));
+            playback.streams.retain(|_, entry| {
+                !matches!(entry.stats.source, StreamSource::Live { channel: ch, .. } if ch == channel)
+            });
         }
         Ok(())
     }
@@ -190,10 +348,11 @@ struct RtspPeers {
     active: Mutex<BTreeMap<u64, ConnectedPeer>>,
     channel_status: RtspChannelStatus,
     traffic: Arc<TrafficMeter>,
+    fault: SharedFaultProfile,
 }
 
 impl RtspPeers {
-    fn new(channels: u16, traffic: Arc<TrafficMeter>) -> Self {
+    fn new(channels: u16, traffic: Arc<TrafficMeter>, fault: SharedFaultProfile) -> Self {
         Self {
             next_id: AtomicU64::new(0),
             active: Mutex::new(BTreeMap::new()),
@@ -204,8 +363,10 @@ impl RtspPeers {
                 })),
             },
             traffic,
+            fault,
         }
     }
+
     fn register(&self, peer_addr: SocketAddr) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let now = now_unix_ms();
@@ -237,14 +398,17 @@ impl RtspPeers {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_stream(
         &self,
         id: u64,
         call_id: String,
         channel_id: &str,
         source: StreamSource,
+        protocol: String,
         ssrc: u32,
         profile: &StreamProfile,
+        has_audio: bool,
     ) -> Option<(Arc<RtspLiveStream>, oneshot::Receiver<()>)> {
         let destination = self
             .active
@@ -254,20 +418,28 @@ impl RtspPeers {
             .map(|p| p.remote_addr.clone())
             .unwrap_or_default();
         let mut playback = self.channel_status.playback.lock().unwrap();
-        if let StreamSource::Live(channel) = source
+        if let StreamSource::Live { channel, .. } = source
             && !playback.is_online(channel)
         {
             return None;
         }
+        let codec_label = if has_audio {
+            profile.codec_label()
+        } else {
+            profile.clip.video_codec.as_str().to_owned()
+        };
         let stats = Arc::new(RtspLiveStream {
             call_id,
             channel_id: channel_id.to_owned(),
             source,
+            protocol,
             destination,
             ssrc: format!("{ssrc:08X}"),
-            media_file: profile.clip.id.clone(),
-            fps: profile.fps,
-            bitrate_kbps: profile.effective_bitrate_kbps(),
+            codec: Mutex::new(codec_label),
+            media_file: Mutex::new(profile.clip.id.clone()),
+            fps: AtomicU64::new(u64::from(profile.fps)),
+            bitrate_kbps: AtomicU64::new(u64::from(profile.effective_bitrate_kbps())),
+            has_audio: AtomicBool::new(has_audio),
             started_at_ms: now_unix_ms(),
             speed_bits: AtomicU64::new(1.0f64.to_bits()),
             paused: AtomicBool::new(false),
@@ -314,6 +486,7 @@ impl RtspPeers {
     }
 
     fn stream_snapshots(&self) -> Vec<RtspStreamSnapshot> {
+        let fault_active = self.fault.is_active();
         self.channel_status
             .playback
             .lock()
@@ -325,21 +498,24 @@ impl RtspPeers {
                 call_id: s.call_id.clone(),
                 channel_id: s.channel_id.clone(),
                 stream_type: match s.source {
-                    StreamSource::Live(_) => "Play",
+                    StreamSource::Live { sub: false, .. } => "Play",
+                    StreamSource::Live { sub: true, .. } => "SubStream",
                     StreamSource::Replay(_) => "Playback",
                 },
-                protocol: "RTSP/TCP",
+                protocol: s.protocol.clone(),
                 destination: s.destination.clone(),
                 ssrc: s.ssrc.clone(),
-                codec: "H264",
-                media_file: s.media_file.clone(),
-                fps: s.fps,
-                bitrate_kbps: s.bitrate_kbps,
+                codec: s.codec.lock().unwrap().clone(),
+                media_file: s.media_file.lock().unwrap().clone(),
+                fps: s.fps.load(Ordering::Relaxed) as u32,
+                bitrate_kbps: s.bitrate_kbps.load(Ordering::Relaxed) as u32,
                 speed: f64::from_bits(s.speed_bits.load(Ordering::Relaxed)),
                 paused: s.paused.load(Ordering::Relaxed),
                 frames_sent: s.frames_sent.load(Ordering::Relaxed),
                 bytes_sent: s.bytes_sent.load(Ordering::Relaxed),
                 started_at_ms: s.started_at_ms,
+                has_audio: s.has_audio.load(Ordering::Relaxed),
+                fault_active,
             })
             .collect()
     }
@@ -359,8 +535,11 @@ impl Drop for RtspPeerGuard {
 pub(crate) struct RtspServer {
     pub(crate) worker: Worker,
     pub(crate) port: u16,
+    pub(crate) channels: u16,
     pub(crate) platform: Arc<RwLock<PlatformSettings>>,
-    pub(crate) profile: StreamProfile,
+    pub(crate) router: ChannelMediaRouter,
+    pub(crate) fault: SharedFaultProfile,
+    pub(crate) auth_mode: RtspAuthMode,
     peers: Arc<RtspPeers>,
 }
 
@@ -371,6 +550,28 @@ impl RtspServer {
 
     pub(crate) fn url(&self) -> String {
         format!("rtsp://{}:{}/live", self.display_host(), self.port)
+    }
+
+    pub(crate) fn stream_urls(&self) -> Vec<String> {
+        let host = self.display_host();
+        if self.channels <= 1 {
+            vec![format!("rtsp://{host}:{}/live", self.port)]
+        } else {
+            (1..=self.channels)
+                .map(|ch| format!("rtsp://{host}:{}/live/ch{ch}", self.port))
+                .collect()
+        }
+    }
+
+    pub(crate) fn sub_stream_urls(&self) -> Vec<String> {
+        let host = self.display_host();
+        if self.channels <= 1 {
+            vec![format!("rtsp://{host}:{}/live/sub", self.port)]
+        } else {
+            (1..=self.channels)
+                .map(|ch| format!("rtsp://{host}:{}/live/ch{ch}/sub", self.port))
+                .collect()
+        }
     }
 
     pub(crate) fn channel_status(&self) -> RtspChannelStatus {
@@ -415,34 +616,41 @@ pub(crate) async fn spawn_rtsp(
     bind_ip: Ipv4Addr,
     port: u16,
     channels: u16,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
     platform: Arc<RwLock<PlatformSettings>>,
     traffic: Arc<TrafficMeter>,
+    options: RtspOptions,
 ) -> Result<RtspServer, DriverError> {
     let addr = SocketAddrV4::new(bind_ip, port);
     let listener = bind_tcp_v4(addr).map_err(runtime)?;
     let bound_port = listener.local_addr().map_err(runtime)?.port();
-    let serve_profile = profile.clone();
-    let serve_platform = Arc::clone(&platform);
     let channels = channels.max(1);
-    let peers = Arc::new(RtspPeers::new(channels, traffic));
+    let peers = Arc::new(RtspPeers::new(channels, traffic, options.fault.clone()));
     let serve_peers = Arc::clone(&peers);
+    let serve_router = router.clone();
+    let serve_platform = Arc::clone(&platform);
+    let fault = options.fault.clone();
+    let auth_mode = options.auth.mode;
     let worker = Worker::spawn(move |stop| {
         serve(
             listener,
             bound_port,
             channels,
-            serve_profile,
+            serve_router,
             serve_platform,
             serve_peers,
+            options,
             stop,
         )
     });
     Ok(RtspServer {
         worker,
         port: bound_port,
+        channels,
         platform,
-        profile,
+        router,
+        fault,
+        auth_mode,
         peers,
     })
 }
@@ -457,18 +665,63 @@ impl ProtocolDriver for RtspDriver {
         DriverDescriptor {
             id: "rtsp".into(),
             name: "RTSP".into(),
-            description: "RTSP 1.0 H.264 实时推流服务，支持自定义推流文件、帧率与码率。".into(),
+            description: "RTSP 1.0 音视频推流服务，支持 H.264/H.265、AAC/G.711 双轨、TCP/UDP 单播、鉴权、主子码流与弱网注入。".into(),
             config_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
+                    "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "audio_mode": audio_mode_schema(),
+                    "sub_media_file": { "type": "string" },
+                    "sub_fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "sub_bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "auth_mode": { "type": "string", "enum": ["none", "digest", "basic"], "default": "none" },
+                    "username": { "type": "string", "maxLength": 64 },
+                    "password": { "type": "string", "maxLength": 128 },
+                    "max_clients": { "type": "integer", "minimum": 1, "maximum": MAX_CLIENTS_LIMIT, "default": DEFAULT_MAX_CLIENTS },
+                    "udp_port_min": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
+                    "udp_port_max": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
+                    "channel_media": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["channel"],
+                            "properties": {
+                                "channel": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS },
+                                "media_file": { "type": "string" },
+                                "sub_media_file": { "type": "string" },
+                                "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                                "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                                "audio_mode": audio_mode_schema()
+                            }
+                        }
+                    },
+                    "fault": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "enabled": { "type": "boolean", "default": false },
+                            "packet_loss_pct": { "type": "number", "minimum": 0, "maximum": 50, "default": 0 },
+                            "burst_loss_len": { "type": "integer", "minimum": 0, "maximum": 20, "default": 1 },
+                            "delay_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 0 },
+                            "jitter_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0 },
+                            "drop_keyframes": { "type": "boolean", "default": false },
+                            "corrupt_pct": { "type": "number", "minimum": 0, "maximum": 20, "default": 0 },
+                            "freeze_until_ms": { "type": "integer", "minimum": 0, "default": 0 }
+                        }
+                    }
                 }
             }),
-            actions: vec![channel_status_action(1)],
+            actions: vec![
+                channel_status_action(MAX_CHANNELS),
+                fault_action_descriptor(),
+                switch_media_action_descriptor(MAX_CHANNELS),
+            ],
         }
     }
 
@@ -478,18 +731,57 @@ impl ProtocolDriver for RtspDriver {
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let settings = Config::parse(&spec.config)?;
+        let audio_mode = parse_audio_mode(settings.audio_mode.as_deref())?;
         let clip = self
             .media
             .resolve(settings.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
-        let profile = StreamProfile::new(clip, settings.fps, settings.bitrate_kbps);
+        let main_profile =
+            StreamProfile::with_audio(clip, settings.fps, settings.bitrate_kbps, audio_mode);
+        let sub_profile = if settings.sub_media_file.is_some()
+            || settings.sub_fps.is_some()
+            || settings.sub_bitrate_kbps.is_some()
+        {
+            let sub_clip = match settings.sub_media_file.as_deref() {
+                Some(f) => self.media.resolve(Some(f)).map_err(DriverError::Invalid)?,
+                None => Arc::clone(&main_profile.clip),
+            };
+            Some(StreamProfile::with_audio(
+                sub_clip,
+                settings.sub_fps.or(Some(main_profile.fps.min(15))),
+                settings.sub_bitrate_kbps,
+                audio_mode,
+            ))
+        } else {
+            None
+        };
+        let router = ChannelMediaRouter::new(
+            Arc::clone(&self.media),
+            settings.channels,
+            main_profile,
+            sub_profile,
+            &settings.channel_media,
+        )?;
+        let auth_mode = parse_auth_mode(settings.auth_mode.as_deref())?;
+        let options = RtspOptions {
+            auth: RtspAuth {
+                mode: auth_mode,
+                username: settings.username.unwrap_or_default().trim().to_owned(),
+                password: settings.password.unwrap_or_default(),
+            },
+            max_clients: settings.max_clients.unwrap_or(DEFAULT_MAX_CLIENTS),
+            port_pool: PortPool::new(settings.udp_port_min, settings.udp_port_max)
+                .map_err(DriverError::Invalid)?,
+            fault: resolve_fault_profile(settings.fault)?,
+        };
         let server = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,
             settings.port,
-            1,
-            profile,
+            settings.channels,
+            router,
             Arc::clone(&self.platform),
             Arc::clone(&self.traffic),
+            options,
         )
         .await?;
         Ok(Box::new(RtspInstance { server }))
@@ -511,18 +803,31 @@ impl DeviceInstance for RtspInstance {
             self.server.streams()
         };
         let url = self.server.url();
+        let stream_urls = self.server.stream_urls();
+        let sub_stream_urls = self.server.sub_stream_urls();
+        let main = self.server.router.default_main();
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
                 "url": url,
-                "stream_urls": [&url],
+                "stream_urls": stream_urls,
+                "sub_stream_urls": sub_stream_urls,
+                "channels": self.server.channels,
                 "channel_online": self.server.channel_status().snapshot(),
                 "port": self.server.port,
-                "transport": "tcp-interleaved",
-                "codec": "H264",
-                "media_file": self.server.profile.clip.id,
-                "fps": self.server.profile.fps,
-                "bitrate_kbps": self.server.profile.effective_bitrate_kbps(),
+                "transport": "tcp+udp",
+                "auth_mode": match self.server.auth_mode {
+                    RtspAuthMode::None => "none",
+                    RtspAuthMode::Basic => "basic",
+                    RtspAuthMode::Digest => "digest",
+                },
+                "codec": main.codec_label(),
+                "has_audio": main.effective_audio().is_some(),
+                "media_file": main.clip.id,
+                "fps": main.fps,
+                "bitrate_kbps": main.effective_bitrate_kbps(),
+                "fault_active": self.server.fault.is_active(),
+                "fault": self.server.fault.get(),
                 "streaming": !stopped && !streams.is_empty(),
                 "active_streams": streams.len(),
                 "streams": streams,
@@ -535,6 +840,8 @@ impl DeviceInstance for RtspInstance {
     async fn action(&self, action: &str, params: Value) -> Result<Value, DriverError> {
         match action {
             TOGGLE_CHANNEL_STATUS => self.server.toggle_channel_status(&params),
+            SET_FAULT_PROFILE => apply_fault_action(&self.server.fault, &params),
+            SWITCH_MEDIA => apply_switch_media_action(&self.server.router, &params),
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }
@@ -552,23 +859,26 @@ impl DeviceInstance for RtspInstance {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     listener: TcpListener,
     bound_port: u16,
     channels: u16,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
     platform: Arc<RwLock<PlatformSettings>>,
     peers: Arc<RtspPeers>,
+    options: RtspOptions,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), DriverError> {
     let mut clients = JoinSet::new();
+    let max_clients = options.max_clients.clamp(1, MAX_CLIENTS_LIMIT);
     loop {
         tokio::select! {
             _ = &mut stop => break,
             _ = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted.map_err(runtime)?;
-                if clients.len() < MAX_CLIENTS {
+                if clients.len() < max_clients {
                     let host = {
                         let plat = platform.read().unwrap();
                         if let Some(configured) = plat.configured_host() {
@@ -581,17 +891,38 @@ async fn serve(
                             "127.0.0.1".into()
                         }
                     };
+                    let local_bind_ip = stream
+                        .local_addr()
+                        .ok()
+                        .and_then(|a| match a.ip() {
+                            IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+                            _ => None,
+                        })
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
                     let base = format!("rtsp://{host}:{bound_port}");
-                    let prof = profile.clone();
+                    let client_router = router.clone();
                     let peer_id = peers.register(peer_addr);
                     let guard = RtspPeerGuard {
                         peers: Arc::clone(&peers),
                         id: peer_id,
                     };
                     let peer_tracker = Arc::clone(&peers);
+                    let client_opts = options.clone();
                     clients.spawn(async move {
                         let _guard = guard;
-                        let _ = client(stream, &base, &host, channels, prof, peer_tracker, peer_id).await;
+                        let _ = client(
+                            stream,
+                            peer_addr,
+                            local_bind_ip,
+                            &base,
+                            &host,
+                            channels,
+                            client_router,
+                            peer_tracker,
+                            peer_id,
+                            client_opts,
+                        )
+                        .await;
                     });
                 }
             }
@@ -708,126 +1039,268 @@ fn path(target: &str) -> &str {
     }
 }
 
-fn match_stream_path(target: &str, channels: u16) -> Option<(StreamSource, bool)> {
-    let trailing_track_after_query = target.contains('?') && target.ends_with("/trackID=0");
+fn strip_track_suffix(input: &str) -> (&str, Option<TrackKind>) {
+    if let Some(base) = input.strip_suffix("/trackID=0") {
+        (base, Some(TrackKind::Video))
+    } else if let Some(base) = input.strip_suffix("/trackID=1") {
+        (base, Some(TrackKind::Audio))
+    } else if input == "trackID=0" {
+        ("", Some(TrackKind::Video))
+    } else if input == "trackID=1" {
+        ("", Some(TrackKind::Audio))
+    } else {
+        (input, None)
+    }
+}
+
+fn match_stream_path(target: &str, channels: u16) -> Option<(StreamSource, Option<TrackKind>)> {
+    let trailing_track_after_query = if target.contains('?') {
+        if target.ends_with("/trackID=0") {
+            Some(TrackKind::Video)
+        } else if target.ends_with("/trackID=1") {
+            Some(TrackKind::Audio)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let clean = target
         .split('?')
         .next()
         .unwrap_or(target)
         .strip_prefix('/')?;
     let (prefix, rest) = clean.split_once('/').unwrap_or((clean, ""));
-    let (channel, track) = match rest {
-        "" => (1, trailing_track_after_query),
-        "trackID=0" => (1, true),
+    let (rest, track_from_path) = strip_track_suffix(rest.trim_end_matches('/'));
+    let track = track_from_path.or(trailing_track_after_query);
+    let rest = rest.trim_end_matches('/');
+
+    let (channel, sub) = match rest {
+        "" | "main" => (1, false),
+        "sub" => (1, true),
         _ => {
-            let rest = rest.strip_prefix("ch")?;
-            let (number, track) = match rest.strip_suffix("/trackID=0") {
-                Some(number) => (number, true),
-                None => (rest.trim_end_matches('/'), trailing_track_after_query),
+            let after_ch = rest.strip_prefix("ch")?;
+            let (num_str, sub) = match after_ch.split_once('/') {
+                Some((n, "sub")) => (n, true),
+                Some((n, "main")) | Some((n, "")) => (n, false),
+                Some(_) => return None,
+                None => (after_ch, false),
             };
-            let channel = number
+            let channel = num_str
                 .parse::<u16>()
                 .ok()
                 .filter(|n| (1..=channels).contains(n))?;
-            (channel, track)
+            (channel, sub)
         }
     };
+
     let source = match prefix {
-        "live" => StreamSource::Live(channel),
-        "replay" => StreamSource::Replay(channel),
+        "live" => StreamSource::Live { channel, sub },
+        "replay" if !sub => StreamSource::Replay(channel),
         _ => return None,
     };
     Some((source, track))
 }
 
-fn channels(transport: &str) -> Option<(u8, u8)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientTransport {
+    TcpInterleaved(u8, u8),
+    Udp { rtp_port: u16, rtcp_port: u16 },
+}
+
+fn parse_transport_header(transport: &str) -> Option<ClientTransport> {
     for alternative in transport.split(',') {
         let mut fields = alternative.trim().split(';').map(str::trim);
-        if fields
-            .next()
-            .is_none_or(|f| !f.eq_ignore_ascii_case("RTP/AVP/TCP"))
-        {
+        let Some(proto) = fields.next() else {
+            continue;
+        };
+        let is_tcp = proto.eq_ignore_ascii_case("RTP/AVP/TCP");
+        let is_udp =
+            proto.eq_ignore_ascii_case("RTP/AVP") || proto.eq_ignore_ascii_case("RTP/AVP/UDP");
+        if !is_tcp && !is_udp {
             continue;
         }
         let mut channels = None;
+        let mut client_ports = None;
         let mut valid = true;
         for field in fields {
             if field.eq_ignore_ascii_case("multicast") {
                 valid = false;
             }
-            if let Some((name, value)) = field.split_once('=')
-                && name.eq_ignore_ascii_case("interleaved")
-            {
-                let pair = value
-                    .split_once('-')
-                    .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)));
-                if pair.is_none_or(|(a, b)| a.checked_add(1) != Some(b)) || channels.is_some() {
-                    valid = false;
+            if let Some((name, value)) = field.split_once('=') {
+                if is_tcp && name.eq_ignore_ascii_case("interleaved") {
+                    let pair = value
+                        .split_once('-')
+                        .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)));
+                    if pair.is_none_or(|(a, b)| a.checked_add(1) != Some(b)) || channels.is_some() {
+                        valid = false;
+                    }
+                    channels = pair;
+                } else if is_udp && name.eq_ignore_ascii_case("client_port") {
+                    let pair = if let Some((a, b)) = value.split_once('-') {
+                        Some((a.parse::<u16>().ok()?, b.parse::<u16>().ok()?))
+                    } else {
+                        let a = value.parse::<u16>().ok()?;
+                        Some((a, a.saturating_add(1)))
+                    };
+                    if pair.is_none_or(|(a, b)| a == 0 || b == 0) || client_ports.is_some() {
+                        valid = false;
+                    }
+                    client_ports = pair;
                 }
-                channels = pair;
             }
         }
-        if valid {
-            return channels.or(Some((0, 1)));
+        if !valid {
+            continue;
+        }
+        if is_tcp {
+            let (rtp, rtcp) = channels.unwrap_or((0, 1));
+            return Some(ClientTransport::TcpInterleaved(rtp, rtcp));
+        }
+        if let Some((rtp_port, rtcp_port)) = client_ports {
+            return Some(ClientTransport::Udp {
+                rtp_port,
+                rtcp_port,
+            });
         }
     }
     None
 }
 
-struct Stream {
-    channels: (u8, u8),
-    source: StreamSource,
-    session: String,
+fn verify_auth(auth: &RtspAuth, nonce: &str, request: &Request) -> bool {
+    if !auth.is_enabled() {
+        return true;
+    }
+    let Some(header) = request.headers.get("authorization") else {
+        return false;
+    };
+    match auth.mode {
+        RtspAuthMode::None => true,
+        RtspAuthMode::Basic => {
+            let Some(encoded) = header.strip_prefix("Basic ").map(str::trim) else {
+                return false;
+            };
+            let Ok(decoded) = STANDARD.decode(encoded) else {
+                return false;
+            };
+            let Ok(cred) = std::str::from_utf8(&decoded) else {
+                return false;
+            };
+            let Some((u, p)) = cred.split_once(':') else {
+                return false;
+            };
+            u == auth.username && p == auth.password
+        }
+        RtspAuthMode::Digest => {
+            let Some(rest) = header.strip_prefix("Digest ").map(str::trim) else {
+                return false;
+            };
+            let params = parse_digest_params(rest);
+            let Some(username) = params.get("username") else {
+                return false;
+            };
+            let Some(realm) = params.get("realm") else {
+                return false;
+            };
+            let Some(req_nonce) = params.get("nonce") else {
+                return false;
+            };
+            let Some(uri) = params.get("uri") else {
+                return false;
+            };
+            let Some(response) = params.get("response") else {
+                return false;
+            };
+            if username != &auth.username || realm != AUTH_REALM || req_nonce != nonce {
+                return false;
+            }
+            let ha1 = md5_hex(&format!("{}:{}:{}", auth.username, realm, auth.password));
+            let ha2 = md5_hex(&format!("{}:{}", request.method, uri));
+            let expected = md5_hex(&format!("{ha1}:{nonce}:{ha2}"));
+            response.eq_ignore_ascii_case(&expected)
+        }
+    }
+}
+
+fn parse_digest_params(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for part in raw.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').to_owned();
+        map.insert(key, val);
+    }
+    map
+}
+
+fn md5_hex(input: &str) -> String {
+    format!("{:x}", Md5::digest(input.as_bytes()))
+}
+
+enum TrackTransport {
+    TcpInterleaved(u8, u8),
+    Udp { rtp: UdpSocket, rtcp: UdpSocket },
+}
+
+impl TrackTransport {
+    fn is_udp(&self) -> bool {
+        matches!(self, Self::Udp { .. })
+    }
+
+    async fn send_rtp(&self, tcp_out: &mut Vec<u8>, packet: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::TcpInterleaved(ch, _) => {
+                let before = tcp_out.len();
+                interleave(tcp_out, *ch, packet);
+                Ok(tcp_out.len() - before)
+            }
+            Self::Udp { rtp, .. } => {
+                timeout(WRITE_TIMEOUT, rtp.send(packet)).await??;
+                Ok(packet.len())
+            }
+        }
+    }
+
+    async fn send_rtcp(&self, tcp_out: &mut Vec<u8>, report: &[u8]) -> io::Result<()> {
+        match self {
+            Self::TcpInterleaved(_, rtcp_ch) => {
+                interleave(tcp_out, *rtcp_ch, report);
+                Ok(())
+            }
+            Self::Udp { rtcp, .. } => {
+                let _ = timeout(WRITE_TIMEOUT, rtcp.send(report)).await;
+                Ok(())
+            }
+        }
+    }
+}
+
+struct TrackState {
+    transport: TrackTransport,
     packetizer: RtpPacketizer,
-    profile: StreamProfile,
     timestamp: u32,
     index: usize,
     packets: u32,
     octets: u32,
-    playing: bool,
 }
 
-impl Stream {
-    fn new(channels: (u8, u8), source: StreamSource, profile: StreamProfile) -> Self {
+impl TrackState {
+    fn new(transport: TrackTransport, payload_type: u8) -> Self {
         Self {
-            channels,
-            source,
-            session: format!("{:016x}", rand::random::<u64>()),
-            packetizer: RtpPacketizer::new(rand::random(), rand::random()),
-            profile,
+            transport,
+            packetizer: RtpPacketizer::with_payload_type(
+                rand::random(),
+                rand::random(),
+                payload_type,
+            ),
             timestamp: rand::random(),
             index: 0,
             packets: 0,
             octets: 0,
-            playing: false,
         }
-    }
-
-    fn matches(&self, request: &Request) -> bool {
-        request
-            .headers
-            .get("session")
-            .is_some_and(|s| s.split(';').next() == Some(self.session.as_str()))
-    }
-
-    fn advance(&mut self, out: &mut Vec<u8>) {
-        let index = self.index;
-        let (nalus, _) = self.profile.frame_nalus(index);
-        for packet in self.packetizer.h264_nalus(&nalus, self.timestamp) {
-            interleave(out, self.channels.0, &packet);
-            self.packets = self.packets.wrapping_add(1);
-            self.octets = self
-                .octets
-                .wrapping_add((packet.len() - RTP_HEADER_LEN) as u32);
-        }
-        let report_stride = usize::try_from(self.profile.fps).unwrap_or(10).max(1) * 5;
-        if index.is_multiple_of(report_stride) {
-            interleave(out, self.channels.1, &self.sender_report());
-        }
-        self.timestamp = self
-            .timestamp
-            .wrapping_add(self.profile.rtp_ticks_per_frame());
-        self.index = index.wrapping_add(1);
     }
 
     fn sender_report(&self) -> Vec<u8> {
@@ -853,20 +1326,199 @@ impl Stream {
     }
 }
 
+struct Stream {
+    source: StreamSource,
+    session: String,
+    profile: StreamProfile,
+    video: Option<TrackState>,
+    audio: Option<TrackState>,
+    playing: bool,
+    speed: f64,
+}
+
+impl Stream {
+    fn new(source: StreamSource, profile: StreamProfile) -> Self {
+        Self {
+            source,
+            session: format!("{:016x}", rand::random::<u64>()),
+            profile,
+            video: None,
+            audio: None,
+            playing: false,
+            speed: 1.0,
+        }
+    }
+
+    fn matches(&self, request: &Request) -> bool {
+        request
+            .headers
+            .get("session")
+            .is_some_and(|s| s.split(';').next() == Some(self.session.as_str()))
+    }
+
+    fn protocol_label(&self) -> String {
+        let any_udp = self.video.as_ref().is_some_and(|t| t.transport.is_udp())
+            || self.audio.as_ref().is_some_and(|t| t.transport.is_udp());
+        if any_udp {
+            "RTSP/UDP".into()
+        } else {
+            "RTSP/TCP".into()
+        }
+    }
+
+    fn primary_ssrc(&self) -> u32 {
+        self.video
+            .as_ref()
+            .or(self.audio.as_ref())
+            .map(|t| t.packetizer.ssrc)
+            .unwrap_or(0)
+    }
+
+    async fn advance_video(
+        &mut self,
+        tcp_out: &mut Vec<u8>,
+        fault: &NetFaultProfile,
+        injector: &mut FaultInjector,
+    ) -> io::Result<usize> {
+        let Some(ref mut track) = self.video else {
+            return Ok(0);
+        };
+        let index = track.index;
+        let (nalus, is_key) = self.profile.frame_nalus(index);
+        let mut sent_bytes = 0usize;
+
+        if !injector.is_frozen(fault) && !injector.should_drop_frame(fault, is_key) {
+            let packets = track.packetizer.video_nalus(
+                self.profile.clip.video_codec,
+                &nalus,
+                track.timestamp,
+            );
+            for mut packet in packets {
+                if injector.should_drop_packet(fault) {
+                    continue;
+                }
+                injector.maybe_corrupt(fault, &mut packet, RTP_HEADER_LEN);
+                sent_bytes += track.transport.send_rtp(tcp_out, &packet).await?;
+                track.packets = track.packets.wrapping_add(1);
+                track.octets = track
+                    .octets
+                    .wrapping_add((packet.len() - RTP_HEADER_LEN) as u32);
+            }
+            let report_stride = usize::try_from(self.profile.fps).unwrap_or(10).max(1) * 5;
+            if index.is_multiple_of(report_stride) {
+                let sr = track.sender_report();
+                track.transport.send_rtcp(tcp_out, &sr).await?;
+            }
+        }
+
+        track.timestamp = track
+            .timestamp
+            .wrapping_add(self.profile.rtp_ticks_per_frame());
+        track.index = index.wrapping_add(1);
+        Ok(sent_bytes)
+    }
+
+    async fn advance_audio(
+        &mut self,
+        tcp_out: &mut Vec<u8>,
+        fault: &NetFaultProfile,
+        injector: &mut FaultInjector,
+    ) -> io::Result<usize> {
+        let Some(audio_track) = self.profile.effective_audio() else {
+            return Ok(0);
+        };
+        if audio_track.frames.is_empty() {
+            return Ok(0);
+        }
+        let Some(ref mut track) = self.audio else {
+            return Ok(0);
+        };
+        let index = track.index;
+        let frame = &audio_track.frames[index % audio_track.frames.len()];
+        let mut sent_bytes = 0usize;
+
+        if !injector.is_frozen(fault) && !injector.should_drop_packet(fault) {
+            let mut packet = match audio_track.codec {
+                AudioCodec::Pcma | AudioCodec::Pcmu => {
+                    track
+                        .packetizer
+                        .audio_g711(&frame.data, track.timestamp, index == 0)
+                }
+                AudioCodec::Aac => track.packetizer.audio_aac(&frame.data, track.timestamp),
+            };
+            injector.maybe_corrupt(fault, &mut packet, RTP_HEADER_LEN);
+            sent_bytes += track.transport.send_rtp(tcp_out, &packet).await?;
+            track.packets = track.packets.wrapping_add(1);
+            track.octets = track
+                .octets
+                .wrapping_add((packet.len() - RTP_HEADER_LEN) as u32);
+            if index.is_multiple_of(250) {
+                let sr = track.sender_report();
+                track.transport.send_rtcp(tcp_out, &sr).await?;
+            }
+        }
+
+        track.timestamp = track.timestamp.wrapping_add(frame.duration_ticks.max(1));
+        track.index = index.wrapping_add(1);
+        Ok(sent_bytes)
+    }
+}
+
 fn interleave(out: &mut Vec<u8>, channel: u8, packet: &[u8]) {
     out.extend_from_slice(&[b'$', channel]);
     out.extend_from_slice(&(packet.len() as u16).to_be_bytes());
     out.extend_from_slice(packet);
 }
 
+fn audio_interval_for(track: Option<&AudioTrack>, speed: f64) -> Duration {
+    let base = track
+        .map(|t| t.frame_duration(0))
+        .unwrap_or(Duration::from_millis(20));
+    let scaled_ns = (base.as_nanos() as f64 / speed.max(0.25)).clamp(2_000_000.0, 2_000_000_000.0);
+    Duration::from_nanos(scaled_ns as u64)
+}
+
+async fn drain_udp_rtcp(stream: Option<&Stream>, buf_v: &mut [u8], buf_a: &mut [u8]) -> bool {
+    let Some(s) = stream else {
+        std::future::pending::<()>().await;
+        return false;
+    };
+    let v_rtcp = match s.video.as_ref().map(|t| &t.transport) {
+        Some(TrackTransport::Udp { rtcp, .. }) => Some(rtcp),
+        _ => None,
+    };
+    let a_rtcp = match s.audio.as_ref().map(|t| &t.transport) {
+        Some(TrackTransport::Udp { rtcp, .. }) => Some(rtcp),
+        _ => None,
+    };
+    match (v_rtcp, a_rtcp) {
+        (Some(v), Some(a)) => {
+            tokio::select! {
+                res = v.recv(buf_v) => res.is_ok(),
+                res = a.recv(buf_a) => res.is_ok(),
+            }
+        }
+        (Some(v), None) => v.recv(buf_v).await.is_ok(),
+        (None, Some(a)) => a.recv(buf_a).await.is_ok(),
+        (None, None) => {
+            std::future::pending::<()>().await;
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn client(
     stream: TcpStream,
+    peer_addr: SocketAddr,
+    local_bind_ip: Ipv4Addr,
     base: &str,
     sdp_host: &str,
     channel_count: u16,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
     peers: Arc<RtspPeers>,
     peer_id: u64,
+    options: RtspOptions,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (read, mut writer) = stream.into_split();
@@ -874,40 +1526,137 @@ async fn client(
     let mut active_stream: Option<Stream> = None;
     let mut live_stats: Option<Arc<RtspLiveStream>> = None;
     let mut cancel = None;
-    let mut ticker = interval(profile.frame_period());
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut out = Vec::new();
+    let default_profile = router.default_main();
+    let mut video_ticker = interval(default_profile.frame_period());
+    video_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut audio_ticker = interval(Duration::from_millis(20));
+    audio_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut out = Vec::with_capacity(4096);
+    let mut rtcp_buf_v = [0u8; 512];
+    let mut rtcp_buf_a = [0u8; 512];
     let mut content_base = format!("{base}/live/");
+    let nonce = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
+    let mut injector = FaultInjector::new(rand::random());
+
     loop {
         let request = {
             let request = timeout(CLIENT_TIMEOUT, read_request(&mut reader));
             tokio::pin!(request);
             loop {
+                let video_playing = active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.playing && s.video.is_some());
+                let audio_playing = active_stream.as_ref().is_some_and(|s| {
+                    s.playing && s.audio.is_some() && s.profile.effective_audio().is_some()
+                });
                 tokio::select! {
                     _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
                     result = &mut request => break result??,
-                    _ = ticker.tick(), if active_stream.as_ref().is_some_and(|s| s.playing) => {
-                        out.clear();
-                        active_stream.as_mut().unwrap().advance(&mut out);
-                        tokio::select! {
-                            biased;
-                            _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
-                            result = write(&mut writer, &out) => result?,
+                    got_rtcp = drain_udp_rtcp(active_stream.as_ref(), &mut rtcp_buf_v, &mut rtcp_buf_a) => {
+                        if got_rtcp {
+                            peers.update(peer_id, None, None);
                         }
-                        peers.traffic.record(1, out.len() as u64);
-                        if let Some(ref stats) = live_stats {
-                            stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes_sent.fetch_add(out.len() as u64, Ordering::Relaxed);
+                    }
+                    _ = video_ticker.tick(), if video_playing => {
+                        let fault = options.fault.get();
+                        if let Some(delay) = injector.extra_delay(&fault) {
+                            tokio::select! {
+                                biased;
+                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        let s = active_stream.as_mut().unwrap();
+                        // Hot-swap media profile seamlessly when switch_media updates the channel.
+                        let latest = router.profile_for(s.source.channel(), s.source.is_sub());
+                        if !Arc::ptr_eq(&latest.clip, &s.profile.clip)
+                            || latest.fps != s.profile.fps
+                            || latest.bitrate_kbps != s.profile.bitrate_kbps
+                        {
+                            let old_fps = s.profile.fps;
+                            s.profile = latest;
+                            if s.profile.fps != old_fps {
+                                let base_ns = s.profile.frame_period().as_nanos() as f64;
+                                let scaled_ns = (base_ns / s.speed).clamp(2_000_000.0, 2_000_000_000.0) as u64;
+                                video_ticker = interval(Duration::from_nanos(scaled_ns));
+                                video_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                            }
+                            if let Some(ref stats) = live_stats {
+                                *stats.media_file.lock().unwrap() = s.profile.clip.id.clone();
+                                *stats.codec.lock().unwrap() = if s.audio.is_some() {
+                                    s.profile.codec_label()
+                                } else {
+                                    s.profile.clip.video_codec.as_str().to_owned()
+                                };
+                                stats.fps.store(u64::from(s.profile.fps), Ordering::Relaxed);
+                                stats.bitrate_kbps.store(u64::from(s.profile.effective_bitrate_kbps()), Ordering::Relaxed);
+                            }
+                        }
+                        out.clear();
+                        let sent_bytes = s.advance_video(&mut out, &fault, &mut injector).await?;
+                        if !out.is_empty() {
+                            tokio::select! {
+                                biased;
+                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                result = write(&mut writer, &out) => result?,
+                            }
+                        }
+                        if sent_bytes > 0 {
+                            peers.traffic.record(1, sent_bytes as u64);
+                            if let Some(ref stats) = live_stats {
+                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    _ = audio_ticker.tick(), if audio_playing => {
+                        let fault = options.fault.get();
+                        let s = active_stream.as_mut().unwrap();
+                        out.clear();
+                        let sent_bytes = s.advance_audio(&mut out, &fault, &mut injector).await?;
+                        if !out.is_empty() {
+                            tokio::select! {
+                                biased;
+                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                result = write(&mut writer, &out) => result?,
+                            }
+                        }
+                        if sent_bytes > 0 {
+                            peers.traffic.record(0, sent_bytes as u64);
+                            if let Some(ref stats) = live_stats {
+                                stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
             }
         };
+
         let cseq = request.seq;
         let target = path(&request.target);
         peers.update(peer_id, None, None);
+
+        if request.method != "OPTIONS" && !verify_auth(&options.auth, &nonce, &request) {
+            let challenge = match options.auth.mode {
+                RtspAuthMode::Basic => {
+                    format!("WWW-Authenticate: Basic realm=\"{AUTH_REALM}\"\r\n")
+                }
+                RtspAuthMode::Digest => format!(
+                    "WWW-Authenticate: Digest realm=\"{AUTH_REALM}\", nonce=\"{nonce}\", algorithm=MD5\r\n"
+                ),
+                RtspAuthMode::None => String::new(),
+            };
+            respond(&mut writer, cseq, "401 Unauthorized", &challenge, "").await?;
+            continue;
+        }
+
         let stream_path = match_stream_path(target, channel_count);
-        let session = active_stream.as_mut().filter(|s| s.matches(&request));
+        let session_matches = active_stream.as_ref().is_some_and(|s| s.matches(&request));
+
         match (request.method.as_str(), stream_path) {
             ("OPTIONS", _) if stream_path.is_some() || target == "*" => {
                 respond(
@@ -922,15 +1671,16 @@ async fn client(
             (_, None) => {
                 respond(&mut writer, cseq, "404 Not Found", "", "").await?;
             }
-            ("DESCRIBE", Some((StreamSource::Live(channel), false)))
-            | ("SETUP", Some((StreamSource::Live(channel), true)))
-            | ("PLAY", Some((StreamSource::Live(channel), _)))
+            ("DESCRIBE", Some((StreamSource::Live { channel, .. }, None)))
+            | ("SETUP", Some((StreamSource::Live { channel, .. }, Some(_))))
+            | ("PLAY", Some((StreamSource::Live { channel, .. }, _)))
                 if !peers.channel_status.is_online(channel) =>
             {
                 respond(&mut writer, cseq, CHANNEL_OFFLINE, "", "").await?;
             }
-            ("DESCRIBE", Some((_, false))) => {
+            ("DESCRIBE", Some((source, None))) => {
                 peers.update(peer_id, Some("协商拉流"), Some(target.to_owned()));
+                let profile = router.profile_for(source.channel(), source.is_sub());
                 let no_query = request.target.split('?').next().unwrap_or(&request.target);
                 let prefix = if no_query.starts_with("rtsp://") {
                     ""
@@ -939,8 +1689,13 @@ async fn client(
                 };
                 content_base = format!("{prefix}{}/", no_query.trim_end_matches('/'));
                 let bitrate = profile.effective_bitrate_kbps();
+                let video_rtpmap = profile.clip.video_codec.rtpmap_encoding();
+                let audio_sdp = profile
+                    .effective_audio()
+                    .map(|a| a.sdp_lines(1))
+                    .unwrap_or_default();
                 let sdp = format!(
-                    "v=0\r\no=- 0 0 IN IP4 {sdp_host}\r\ns=Video-Sim\r\nc=IN IP4 {sdp_host}\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} H264/90000\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n",
+                    "v=0\r\no=- 0 0 IN IP4 {sdp_host}\r\ns=Video-Sim\r\nc=IN IP4 {sdp_host}\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} {video_rtpmap}\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n{audio_sdp}",
                     profile.clip.fmtp, profile.fps
                 );
                 respond(
@@ -952,55 +1707,152 @@ async fn client(
                 )
                 .await?;
             }
-            ("SETUP", Some((source, true))) => {
-                let Some(pair) = request
+            ("SETUP", Some((source, Some(track_kind)))) => {
+                let Some(client_transport) = request
                     .headers
                     .get("transport")
-                    .and_then(|value| channels(value))
+                    .and_then(|value| parse_transport_header(value))
                 else {
                     respond(&mut writer, cseq, "461 Unsupported Transport", "", "").await?;
                     continue;
                 };
-                if active_stream.is_some() {
-                    respond(
-                        &mut writer,
-                        cseq,
-                        "455 Method Not Valid in This State",
-                        "",
-                        "",
-                    )
-                    .await?;
+
+                let profile = router.profile_for(source.channel(), source.is_sub());
+                if track_kind == TrackKind::Audio && profile.effective_audio().is_none() {
+                    respond(&mut writer, cseq, "404 Not Found", "", "").await?;
                     continue;
                 }
-                if request.headers.contains_key("session") {
+
+                let has_session_hdr = request.headers.contains_key("session");
+                if let Some(ref existing) = active_stream {
+                    if has_session_hdr && !existing.matches(&request) {
+                        respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
+                        continue;
+                    }
+                    if existing.source != source {
+                        respond(
+                            &mut writer,
+                            cseq,
+                            "455 Method Not Valid in This State",
+                            "",
+                            "",
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let already_setup = match track_kind {
+                        TrackKind::Video => existing.video.is_some(),
+                        TrackKind::Audio => existing.audio.is_some(),
+                    };
+                    if already_setup {
+                        respond(
+                            &mut writer,
+                            cseq,
+                            "455 Method Not Valid in This State",
+                            "",
+                            "",
+                        )
+                        .await?;
+                        continue;
+                    }
+                } else if has_session_hdr {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 }
-                let new = Stream::new(pair, source, profile.clone());
-                let (rtp, rtcp) = pair;
-                let transport = format!(
-                    "Transport: RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp};ssrc={:08X}\r\nSession: {};timeout={}\r\n",
-                    new.packetizer.ssrc,
-                    new.session,
+
+                let (track_transport, transport_resp) = match client_transport {
+                    ClientTransport::TcpInterleaved(rtp, rtcp) => (
+                        TrackTransport::TcpInterleaved(rtp, rtcp),
+                        format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}"),
+                    ),
+                    ClientTransport::Udp {
+                        rtp_port,
+                        rtcp_port,
+                    } => {
+                        let peer_ip = match peer_addr.ip() {
+                            IpAddr::V4(v4) => v4,
+                            IpAddr::V6(_) => {
+                                respond(&mut writer, cseq, "461 Unsupported Transport", "", "")
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let Ok((rtp_sock, rtcp_sock)) =
+                            options.port_pool.bind_udp_pair(local_bind_ip).await
+                        else {
+                            respond(&mut writer, cseq, "500 Internal Server Error", "", "").await?;
+                            continue;
+                        };
+                        if rtp_sock
+                            .connect(SocketAddrV4::new(peer_ip, rtp_port))
+                            .await
+                            .is_err()
+                            || rtcp_sock
+                                .connect(SocketAddrV4::new(peer_ip, rtcp_port))
+                                .await
+                                .is_err()
+                        {
+                            respond(&mut writer, cseq, "500 Internal Server Error", "", "").await?;
+                            continue;
+                        }
+                        let server_rtp = rtp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                        let server_rtcp = rtcp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                        (
+                            TrackTransport::Udp {
+                                rtp: rtp_sock,
+                                rtcp: rtcp_sock,
+                            },
+                            format!(
+                                "RTP/AVP;unicast;client_port={rtp_port}-{rtcp_port};server_port={server_rtp}-{server_rtcp}"
+                            ),
+                        )
+                    }
+                };
+
+                let pt = match track_kind {
+                    TrackKind::Video => RTP_PAYLOAD_TYPE,
+                    TrackKind::Audio => profile
+                        .effective_audio()
+                        .map(|a| a.codec.rtp_payload_type())
+                        .unwrap_or(8),
+                };
+                let track = TrackState::new(track_transport, pt);
+                let ssrc = track.packetizer.ssrc;
+
+                let s = active_stream.get_or_insert_with(|| Stream::new(source, profile));
+                match track_kind {
+                    TrackKind::Video => s.video = Some(track),
+                    TrackKind::Audio => s.audio = Some(track),
+                }
+
+                let extra = format!(
+                    "Transport: {transport_resp};ssrc={ssrc:08X}\r\nSession: {};timeout={}\r\n",
+                    s.session,
                     CLIENT_TIMEOUT.as_secs()
                 );
-                respond(&mut writer, cseq, "200 OK", &transport, "").await?;
-                active_stream = Some(new);
+                respond(&mut writer, cseq, "200 OK", &extra, "").await?;
             }
             ("PLAY", Some((source, _))) => {
-                let Some(session) = session.filter(|s| s.source == source) else {
+                let Some(session) = active_stream
+                    .as_mut()
+                    .filter(|s| session_matches && s.source == source)
+                else {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 };
                 if live_stats.is_none() {
                     let clean_target = target.split('?').next().unwrap_or(target);
+                    let has_audio =
+                        session.audio.is_some() && session.profile.effective_audio().is_some();
                     let Some((stats, cancelled)) = peers.start_stream(
                         peer_id,
                         session.session.clone(),
                         clean_target,
                         source,
-                        session.packetizer.ssrc,
+                        session.protocol_label(),
+                        session.primary_ssrc(),
                         &session.profile,
+                        has_audio,
                     ) else {
                         respond(&mut writer, cseq, CHANNEL_OFFLINE, "", "").await?;
                         continue;
@@ -1015,19 +1867,41 @@ async fn client(
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .map(|s| s.clamp(0.25, 16.0));
                 if let Some(spd) = scale {
-                    let base_ns = session.profile.frame_period().as_nanos() as f64;
-                    let scaled_ns = (base_ns / spd).clamp(2_000_000.0, 2_000_000_000.0) as u64;
-                    ticker = interval(Duration::from_nanos(scaled_ns));
-                    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    session.speed = spd;
                 }
+                let base_ns = session.profile.frame_period().as_nanos() as f64;
+                let scaled_ns =
+                    (base_ns / session.speed).clamp(2_000_000.0, 2_000_000_000.0) as u64;
+                video_ticker = interval(Duration::from_nanos(scaled_ns));
+                video_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+                let a_dur = audio_interval_for(session.profile.effective_audio(), session.speed);
+                audio_ticker = interval(a_dur);
+                audio_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
                 let scale_hdr = scale
                     .map(|s| format!("Scale: {s:.2}\r\n"))
                     .unwrap_or_default();
+
+                let mut rtp_info_parts = Vec::new();
+                if let Some(ref v) = session.video {
+                    rtp_info_parts.push(format!(
+                        "url={content_base}trackID=0;seq={};rtptime={}",
+                        v.packetizer.next_sequence(),
+                        v.timestamp
+                    ));
+                }
+                if let Some(ref a) = session.audio {
+                    rtp_info_parts.push(format!(
+                        "url={content_base}trackID=1;seq={};rtptime={}",
+                        a.packetizer.next_sequence(),
+                        a.timestamp
+                    ));
+                }
+                let rtp_info = rtp_info_parts.join(",");
                 let info = format!(
-                    "Session: {}\r\nRange: npt=0.000-\r\n{scale_hdr}RTP-Info: url={content_base}trackID=0;seq={};rtptime={}\r\n",
+                    "Session: {}\r\nRange: npt=0.000-\r\n{scale_hdr}RTP-Info: {rtp_info}\r\n",
                     session.session,
-                    session.packetizer.next_sequence(),
-                    session.timestamp
                 );
                 respond(&mut writer, cseq, "200 OK", &info, "").await?;
                 if let Some(ref stats) = live_stats {
@@ -1037,13 +1911,14 @@ async fn client(
                     }
                 }
                 if !session.playing {
-                    ticker.reset_immediately();
+                    video_ticker.reset_immediately();
+                    audio_ticker.reset_immediately();
                 }
                 session.playing = true;
                 peers.update(peer_id, Some("拉流播放"), Some(target.to_owned()));
             }
             ("PAUSE", _) => {
-                let Some(session) = session else {
+                let Some(session) = active_stream.as_mut().filter(|_| session_matches) else {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 };
@@ -1061,7 +1936,7 @@ async fn client(
                 .await?;
             }
             ("GET_PARAMETER" | "TEARDOWN", _) => {
-                if let Some(session) = session {
+                if let Some(session) = active_stream.as_mut().filter(|_| session_matches) {
                     respond(
                         &mut writer,
                         cseq,

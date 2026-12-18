@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
+use sim_media::{BUILTIN_ID, MediaLibrary, NetFaultProfile, StreamProfile};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
     PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
@@ -19,7 +19,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::rtsp::{RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action, spawn_rtsp};
+use crate::channel_media::{
+    ChannelMediaOverride, ChannelMediaRouter, SET_FAULT_PROFILE, SWITCH_MEDIA, apply_fault_action,
+    apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
+    resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
+};
+use crate::rtsp::{
+    RtspOptions, RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action, spawn_rtsp,
+};
 use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
@@ -83,6 +90,18 @@ struct Config {
     fps: Option<u32>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    audio_mode: Option<String>,
+    #[serde(default)]
+    sub_media_file: Option<String>,
+    #[serde(default)]
+    sub_fps: Option<u32>,
+    #[serde(default)]
+    sub_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    channel_media: Vec<ChannelMediaOverride>,
+    #[serde(default)]
+    fault: Option<NetFaultProfile>,
 }
 
 impl Config {
@@ -107,6 +126,21 @@ impl Config {
             return Err(DriverError::Invalid(
                 "目标码率 (bitrate_kbps) 不能超过 16384".into(),
             ));
+        }
+        if let Some(fps) = cfg.sub_fps
+            && !(1..=60).contains(&fps)
+        {
+            return Err(DriverError::Invalid("子码流帧率须在 1–60 之间".into()));
+        }
+        if let Some(bitrate) = cfg.sub_bitrate_kbps
+            && bitrate > 16384
+        {
+            return Err(DriverError::Invalid("子码流码率不能超过 16384".into()));
+        }
+        parse_audio_mode(cfg.audio_mode.as_deref())?;
+        validate_channel_overrides(&cfg.channel_media, cfg.channels)?;
+        if let Some(ref f) = cfg.fault {
+            f.validate().map_err(DriverError::Invalid)?;
         }
         Ok(cfg)
     }
@@ -152,7 +186,7 @@ struct OnvifContext {
     http_port: u16,
     rtsp_port: u16,
     platform: Arc<RwLock<PlatformSettings>>,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
     ptz: Mutex<PtzState>,
     soap_peers: Mutex<BTreeMap<String, SoapPeer>>,
 }
@@ -235,7 +269,11 @@ impl ProtocolDriver for OnvifDriver {
                     "ptz_enabled": { "type": "boolean", "default": true },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "audio_mode": audio_mode_schema(),
+                    "sub_media_file": { "type": "string" },
+                    "sub_fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "sub_bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
                 }
             }),
             actions: vec![
@@ -270,6 +308,8 @@ impl ProtocolDriver for OnvifDriver {
                     }),
                 },
                 channel_status_action(MAX_CHANNELS),
+                fault_action_descriptor(),
+                switch_media_action_descriptor(MAX_CHANNELS),
             ],
         }
     }
@@ -280,21 +320,51 @@ impl ProtocolDriver for OnvifDriver {
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let cfg = Config::parse(&spec.config)?;
+        let audio_mode = parse_audio_mode(cfg.audio_mode.as_deref())?;
         let clip = self
             .media
             .resolve(cfg.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
-        let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
+        let main_profile = StreamProfile::with_audio(clip, cfg.fps, cfg.bitrate_kbps, audio_mode);
+        let sub_profile = if cfg.sub_media_file.is_some()
+            || cfg.sub_fps.is_some()
+            || cfg.sub_bitrate_kbps.is_some()
+        {
+            let sub_clip = match cfg.sub_media_file.as_deref() {
+                Some(f) => self.media.resolve(Some(f)).map_err(DriverError::Invalid)?,
+                None => Arc::clone(&main_profile.clip),
+            };
+            Some(StreamProfile::with_audio(
+                sub_clip,
+                cfg.sub_fps.or(Some(main_profile.fps.min(15))),
+                cfg.sub_bitrate_kbps,
+                audio_mode,
+            ))
+        } else {
+            None
+        };
+        let router = ChannelMediaRouter::new(
+            Arc::clone(&self.media),
+            cfg.channels,
+            main_profile,
+            sub_profile,
+            &cfg.channel_media,
+        )?;
         let listener =
             bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port)).map_err(runtime)?;
         let http_port = listener.local_addr().map_err(runtime)?.port();
+        let options = RtspOptions {
+            fault: resolve_fault_profile(cfg.fault.clone())?,
+            ..RtspOptions::default()
+        };
         let rtsp = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,
             cfg.rtsp_port,
             cfg.channels,
-            profile.clone(),
+            router.clone(),
             Arc::clone(&self.platform),
             Arc::clone(&self.traffic),
+            options,
         )
         .await?;
         let ctx = Arc::new(OnvifContext {
@@ -304,7 +374,7 @@ impl ProtocolDriver for OnvifDriver {
             http_port,
             rtsp_port: rtsp.port,
             platform: Arc::clone(&self.platform),
-            profile,
+            router,
             ptz: Mutex::new(PtzState::default()),
             soap_peers: Mutex::new(BTreeMap::new()),
         });
@@ -345,6 +415,7 @@ impl DeviceInstance for OnvifInstance {
         } else {
             self.rtsp.streams()
         };
+        let main = self.ctx.router.default_main();
         RuntimeSnapshot {
             status: if stopped { "stopped" } else { "running" }.into(),
             details: json!({
@@ -353,16 +424,20 @@ impl DeviceInstance for OnvifInstance {
                 "rtsp_port": self.ctx.rtsp_port,
                 "rtsp_url": rtsp_url,
                 "stream_urls": stream_urls,
+                "sub_stream_urls": self.rtsp.sub_stream_urls(),
                 "channel_online": self.rtsp.channel_status().snapshot(),
                 "username": self.ctx.cfg.username,
                 "channels": self.ctx.cfg.channels,
                 "manufacturer": self.ctx.cfg.manufacturer,
                 "model": self.ctx.cfg.model,
                 "ptz": format!("P {:.2} / T {:.2} / Z {:.2}", ptz.pan, ptz.tilt, ptz.zoom),
-                "codec": "H264",
-                "media_file": self.ctx.profile.clip.id,
-                "fps": self.ctx.profile.fps,
-                "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps(),
+                "codec": main.codec_label(),
+                "has_audio": main.effective_audio().is_some(),
+                "media_file": main.clip.id,
+                "fps": main.fps,
+                "bitrate_kbps": main.effective_bitrate_kbps(),
+                "fault_active": self.rtsp.fault.is_active(),
+                "fault": self.rtsp.fault.get(),
                 "streaming": !stopped && !streams.is_empty(),
                 "active_streams": streams.len(),
                 "streams": streams,
@@ -422,6 +497,8 @@ impl DeviceInstance for OnvifInstance {
                 Ok(json!({ "preset": input.preset, "pan": pan, "tilt": tilt, "zoom": zoom }))
             }
             TOGGLE_CHANNEL_STATUS => self.rtsp.toggle_channel_status(&params),
+            SET_FAULT_PROFILE => apply_fault_action(&self.rtsp.fault, &params),
+            SWITCH_MEDIA => apply_switch_media_action(&self.rtsp.router, &params),
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }
@@ -620,18 +697,26 @@ fn dispatch_soap(
         "GetNetworkInterfaces" => format!(
             "<tds:GetNetworkInterfacesResponse><tds:NetworkInterfaces token=\"eth0\"><tt:Enabled>true</tt:Enabled><tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config><tt:Manual><tt:Address>{host_ip}</tt:Address><tt:PrefixLength>24</tt:PrefixLength></tt:Manual><tt:DHCP>false</tt:DHCP></tt:Config></tt:IPv4></tds:NetworkInterfaces></tds:GetNetworkInterfacesResponse>"
         ),
-        "GetVideoSources" => build_video_sources(ctx.cfg.channels, ctx.profile.fps),
+        "GetVideoSources" => build_video_sources(ctx.cfg.channels, ctx.router.default_main().fps),
         "GetProfiles" => build_profiles(ctx),
         "GetVideoEncoderConfigurations" => build_encoder_configs(ctx),
         "GetStreamUri" => {
             let token = find_text(action_node, "ProfileToken").unwrap_or("Profile_1");
-            let ch_idx = token
+            let is_sub = token.ends_with("_Sub");
+            let base_token = token.strip_suffix("_Sub").unwrap_or(token);
+            let ch_idx = base_token
                 .strip_prefix("Profile_")
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&n| n >= 1 && n <= ctx.cfg.channels)
                 .unwrap_or(1);
             let uri = if ctx.cfg.channels == 1 {
-                format!("rtsp://{host_ip}:{}/live", ctx.rtsp_port)
+                if is_sub {
+                    format!("rtsp://{host_ip}:{}/live/sub", ctx.rtsp_port)
+                } else {
+                    format!("rtsp://{host_ip}:{}/live", ctx.rtsp_port)
+                }
+            } else if is_sub {
+                format!("rtsp://{host_ip}:{}/live/ch{ch_idx}/sub", ctx.rtsp_port)
             } else {
                 format!("rtsp://{host_ip}:{}/live/ch{ch_idx}", ctx.rtsp_port)
             };
@@ -862,12 +947,14 @@ fn build_video_sources(channels: u16, fps: u32) -> String {
 }
 
 fn build_encoder_configs(ctx: &OnvifContext) -> String {
-    let fps = ctx.profile.fps;
-    let bitrate = ctx.profile.effective_bitrate_kbps();
     let mut items = String::new();
     for ch in 1..=ctx.cfg.channels {
+        let prof = ctx.router.profile_for(ch, false);
+        let enc = prof.clip.video_codec.as_str();
         items.push_str(&format!(
-            "<trt:Configurations token=\"VideoEncoder_{ch}\"><tt:Name>H264_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{bitrate}</tt:BitrateLimit></tt:RateControl></trt:Configurations>"
+            "<trt:Configurations token=\"VideoEncoder_{ch}\"><tt:Name>{enc}_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{enc}</tt:Encoding><tt:Resolution><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl></trt:Configurations>",
+            prof.fps,
+            prof.effective_bitrate_kbps()
         ));
     }
     format!(
@@ -876,10 +963,10 @@ fn build_encoder_configs(ctx: &OnvifContext) -> String {
 }
 
 fn build_profiles(ctx: &OnvifContext) -> String {
-    let fps = ctx.profile.fps;
-    let bitrate = ctx.profile.effective_bitrate_kbps();
     let mut profiles = String::new();
     for ch in 1..=ctx.cfg.channels {
+        let main = ctx.router.profile_for(ch, false);
+        let enc = main.clip.video_codec.as_str();
         let ptz_xml = if ctx.cfg.ptz_enabled {
             format!(
                 "<tt:PTZConfiguration token=\"PTZConfig_{ch}\"><tt:Name>PTZ_{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:NodeToken>PTZNode_{ch}</tt:NodeToken></tt:PTZConfiguration>"
@@ -887,14 +974,43 @@ fn build_profiles(ctx: &OnvifContext) -> String {
         } else {
             String::new()
         };
+        let audio_xml = main
+            .effective_audio()
+            .map(|a| {
+                let a_enc = match a.codec {
+                    sim_media::AudioCodec::Aac => "AAC",
+                    sim_media::AudioCodec::Pcma | sim_media::AudioCodec::Pcmu => "G711",
+                };
+                format!(
+                    "<tt:AudioEncoderConfiguration token=\"AudioEncoder_{ch}\"><tt:Name>Audio_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{a_enc}</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>{}</tt:SampleRate></tt:AudioEncoderConfiguration>",
+                    a.sample_rate / 1000
+                )
+            })
+            .unwrap_or_default();
         profiles.push_str(&format!(
             "<trt:Profiles token=\"Profile_{ch}\" fixed=\"true\">\
 <tt:Name>Channel_{ch}</tt:Name>\
 <tt:VideoSourceConfiguration token=\"VideoSourceConfig_{ch}\"><tt:Name>Source_{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>VideoSource_{ch}</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"1280\" height=\"720\"/></tt:VideoSourceConfiguration>\
-<tt:VideoEncoderConfiguration token=\"VideoEncoder_{ch}\"><tt:Name>H264_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{bitrate}</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration>\
-{ptz_xml}\
-</trt:Profiles>"
+<tt:VideoEncoderConfiguration token=\"VideoEncoder_{ch}\"><tt:Name>{enc}_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{enc}</tt:Encoding><tt:Resolution><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:Resolution><tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration>\
+{audio_xml}{ptz_xml}\
+</trt:Profiles>",
+            main.fps,
+            main.effective_bitrate_kbps()
         ));
+        if ctx.router.has_sub_stream() {
+            let sub = ctx.router.profile_for(ch, true);
+            let sub_enc = sub.clip.video_codec.as_str();
+            profiles.push_str(&format!(
+                "<trt:Profiles token=\"Profile_{ch}_Sub\" fixed=\"true\">\
+<tt:Name>Channel_{ch}_Sub</tt:Name>\
+<tt:VideoSourceConfiguration token=\"VideoSourceConfig_{ch}\"><tt:Name>Source_{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>VideoSource_{ch}</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"640\" height=\"360\"/></tt:VideoSourceConfiguration>\
+<tt:VideoEncoderConfiguration token=\"VideoEncoder_{ch}_Sub\"><tt:Name>{sub_enc}_CH{ch}_Sub</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{sub_enc}</tt:Encoding><tt:Resolution><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration>\
+{audio_xml}\
+</trt:Profiles>",
+                sub.fps,
+                sub.effective_bitrate_kbps()
+            ));
+        }
     }
     format!("<trt:GetProfilesResponse>{profiles}</trt:GetProfilesResponse>")
 }

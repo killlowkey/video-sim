@@ -86,6 +86,8 @@ export function SettingsPage({
   const [domain, setDomain] = useState(gbSettings.domain)
   const [password, setPassword] = useState(gbSettings.password)
   const [transport, setTransport] = useState<'udp' | 'tcp'>(gbSettings.transport === 'tcp' ? 'tcp' : 'udp')
+  const [mediaPortMin, setMediaPortMin] = useState(() => (gbSettings.media_port_min ? String(gbSettings.media_port_min) : ''))
+  const [mediaPortMax, setMediaPortMax] = useState(() => (gbSettings.media_port_max ? String(gbSettings.media_port_max) : ''))
   const [showPass, setShowPass] = useState(false)
   const [gbBusy, setGbBusy] = useState(false)
   const [gbError, setGbError] = useState('')
@@ -98,6 +100,8 @@ export function SettingsPage({
     setDomain(gbSettings.domain)
     setPassword(gbSettings.password)
     setTransport(gbSettings.transport === 'tcp' ? 'tcp' : 'udp')
+    setMediaPortMin(gbSettings.media_port_min ? String(gbSettings.media_port_min) : '')
+    setMediaPortMax(gbSettings.media_port_max ? String(gbSettings.media_port_max) : '')
   }, [gbSettings])
 
   // MCP state
@@ -144,6 +148,12 @@ export function SettingsPage({
       setGbError('端口须在 1–65535 之间')
       return
     }
+    const minPort = mediaPortMin.trim() ? Number(mediaPortMin.trim()) : 0
+    const maxPort = mediaPortMax.trim() ? Number(mediaPortMax.trim()) : 0
+    if ((minPort !== 0 || maxPort !== 0) && (!Number.isInteger(minPort) || !Number.isInteger(maxPort) || minPort < 1024 || maxPort > 65535 || maxPort < minPort)) {
+      setGbError('媒体端口范围须留空，或满足 1024 <= 起始 <= 结束 <= 65535')
+      return
+    }
     setGbBusy(true)
     try {
       const saved = await api.saveGbSettings({
@@ -154,6 +164,8 @@ export function SettingsPage({
         domain: domain.trim(),
         password: password.trim(),
         transport,
+        media_port_min: minPort,
+        media_port_max: maxPort,
       })
       onGbSaved(saved)
     } catch (err) {
@@ -492,6 +504,38 @@ export function SettingsPage({
                     { value: 'udp', label: 'UDP' },
                     { value: 'tcp', label: 'TCP' },
                   ]}
+                />
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <label htmlFor="settings-gb-port-min" className="settings-row-label">媒体端口段</label>
+              <div className="settings-row-control">
+                <input
+                  id="settings-gb-port-min"
+                  aria-label="媒体起始端口"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  step={1}
+                  className="mono"
+                  disabled={gbBusy}
+                  value={mediaPortMin}
+                  placeholder="起始 (可选)"
+                  onChange={e => setMediaPortMin(e.target.value)}
+                />
+                <span className="cell-muted">–</span>
+                <input
+                  aria-label="媒体结束端口"
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  step={1}
+                  className="mono"
+                  disabled={gbBusy}
+                  value={mediaPortMax}
+                  placeholder="结束 (可选)"
+                  onChange={e => setMediaPortMax(e.target.value)}
                 />
               </div>
             </div>

@@ -152,6 +152,87 @@ const FIELD_META: Record<string, FieldMeta> = {
     mono: true,
     section: 'media',
   },
+  audio_mode: {
+    label: '音频模式',
+    section: 'media',
+  },
+  sub_media_file: {
+    label: '子码流文件',
+    section: 'media',
+  },
+  sub_fps: {
+    label: '子码流帧率',
+    placeholder: '自动',
+    mono: true,
+    section: 'media',
+  },
+  sub_bitrate_kbps: {
+    label: '子码流码率 (kbps)',
+    placeholder: '自动',
+    mono: true,
+    section: 'media',
+  },
+  sub_stream: {
+    label: '切换到子码流',
+  },
+  auth_mode: {
+    label: 'RTSP 鉴权',
+    section: 'primary',
+  },
+  max_clients: {
+    label: '最大并发拉流数',
+    placeholder: '128',
+    mono: true,
+    section: 'primary',
+  },
+  udp_port_min: {
+    label: 'UDP 起始端口',
+    placeholder: '自动',
+    mono: true,
+    section: 'primary',
+  },
+  udp_port_max: {
+    label: 'UDP 结束端口',
+    placeholder: '自动',
+    mono: true,
+    section: 'primary',
+  },
+  media_port_min: {
+    label: '媒体起始端口',
+    placeholder: '自动',
+    mono: true,
+    section: 'gb_override',
+  },
+  media_port_max: {
+    label: '媒体结束端口',
+    placeholder: '自动',
+    mono: true,
+    section: 'gb_override',
+  },
+  target_url: {
+    label: 'RTMP 推流地址',
+    placeholder: 'rtmp://127.0.0.1:1935/live/cam01',
+    mono: true,
+    section: 'primary',
+  },
+  reconnect_interval_ms: {
+    label: '断线重连间隔 (ms)',
+    placeholder: '3000',
+    mono: true,
+    section: 'primary',
+  },
+  reconnects: { label: '累计重连次数', mono: true },
+  last_error: { label: '最近错误' },
+  has_audio: { label: '音频轨道' },
+  fault_active: { label: '弱网注入中' },
+  enabled: { label: '启用弱网注入' },
+  packet_loss_pct: { label: '随机丢包率 (%)', placeholder: '0', mono: true },
+  burst_loss_len: { label: '突发丢包长度', placeholder: '1', mono: true },
+  delay_ms: { label: '固定延迟 (ms)', placeholder: '0', mono: true },
+  jitter_ms: { label: '发送抖动 (ms)', placeholder: '0', mono: true },
+  drop_keyframes: { label: '丢弃关键帧 (IDR)' },
+  corrupt_pct: { label: '载荷损坏率 (%)', placeholder: '0', mono: true },
+  freeze_ms: { label: '一次性卡顿冻结 (ms)', placeholder: '0', mono: true },
   url: { label: '播放地址', mono: true },
   rtsp_url: { label: 'RTSP 播放地址', mono: true },
   xaddr: { label: 'ONVIF 服务地址', mono: true },
@@ -220,6 +301,9 @@ export function protocolMeta(driverId: string, driver?: Driver): ProtocolVisual 
   if (id === 'rtsp' || id.includes('rtsp')) {
     return { label: 'RTSP', tone: 'rtsp', defaultNamePrefix: 'RTSP 摄像机' }
   }
+  if (id === 'rtmp' || id.includes('rtmp')) {
+    return { label: 'RTMP', tone: 'rtsp', defaultNamePrefix: 'RTMP 推流源' }
+  }
   if (id === 'itc_nettv') {
     return { label: 'ItcNetTVSDK', tone: 'sdk', defaultNamePrefix: 'ITC SDK 设备' }
   }
@@ -260,7 +344,7 @@ export function parseSchemaFields(
     const rawType = primarySchemaType(prop.type)
 
     let kind: FieldKind = 'string'
-    if (key === 'media_file') {
+    if (key === 'media_file' || key === 'sub_media_file') {
       kind = 'media'
     } else if (enumValues?.length) {
       kind = 'enum'
@@ -518,6 +602,8 @@ function formatRegistration(value: string): { text: string; tone: 'good' | 'info
 function formatTransport(value: string): string {
   switch (value) {
     case 'tcp-interleaved': return 'TCP 交织'
+    case 'tcp+udp': return 'TCP / UDP 单播'
+    case 'rtmp': return 'RTMP 主动推流'
     case 'udp': return 'UDP'
     case 'tcp': return 'TCP'
     default: return value
@@ -542,6 +628,8 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
       || key === 'sdk_port'
       || key === 'upstream_host'
       || key === 'upstream_port'
+      || key === 'fault'
+      || key === 'sub_stream_urls'
     ) continue
 
     if (key === 'registration' && typeof value === 'string') {
@@ -578,8 +666,8 @@ export function formatDetailEntries(details: unknown): DisplayEntry[] {
       continue
     }
     const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
-    const copyable = ['url', 'rtsp_url', 'xaddr', 'sdk_url', 'device_id', 'local_sip', 'upstream', 'platform_id', 'serial_number'].includes(key)
-      || /^(rtsp|http|https|sip):\/\//i.test(text)
+    const copyable = ['url', 'rtsp_url', 'target_url', 'xaddr', 'sdk_url', 'device_id', 'local_sip', 'upstream', 'platform_id', 'serial_number'].includes(key)
+      || /^(rtsp|rtmp|http|https|sip):\/\//i.test(text)
     entries.push({
       key,
       label: fieldLabel(key),
@@ -647,6 +735,7 @@ export function parseGbStreams(details: unknown): GbStreamInfo[] {
 export function formatStreamType(streamType: string): string {
   switch (streamType.toLowerCase()) {
     case 'play': return '实时预览'
+    case 'substream': return '子码流'
     case 'playback': return '录像回放'
     case 'download': return '录像下载'
     default: return streamType

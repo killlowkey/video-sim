@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sim_media::{BUILTIN_ID, MediaLibrary, StreamProfile};
+use sim_media::{BUILTIN_ID, MediaLibrary, NetFaultProfile, StreamProfile};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
     PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
@@ -24,11 +24,16 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, interval, sleep, timeout};
 
+use crate::channel_media::{
+    ChannelMediaOverride, ChannelMediaRouter, SET_FAULT_PROFILE, SWITCH_MEDIA, apply_fault_action,
+    apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
+    resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
+};
 use crate::itc_events::{
     MAX_UPLOAD_IMAGE_BYTES, apply_alarm_overrides, build_classroom_head, resolve_custom_image,
     resolve_event, scenario_events,
 };
-use crate::rtsp::{RtspChannelStatus, RtspServer, spawn_rtsp};
+use crate::rtsp::{RtspChannelStatus, RtspOptions, RtspServer, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
@@ -103,6 +108,12 @@ struct Config {
     fps: Option<u32>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    audio_mode: Option<String>,
+    #[serde(default)]
+    channel_media: Vec<ChannelMediaOverride>,
+    #[serde(default)]
+    fault: Option<NetFaultProfile>,
 }
 
 impl Config {
@@ -141,6 +152,11 @@ impl Config {
             return Err(DriverError::Invalid(
                 "目标码率 (bitrate_kbps) 不能超过 16384".into(),
             ));
+        }
+        parse_audio_mode(cfg.audio_mode.as_deref())?;
+        validate_channel_overrides(&cfg.channel_media, cfg.channels)?;
+        if let Some(ref f) = cfg.fault {
+            f.validate().map_err(DriverError::Invalid)?;
         }
         Ok(cfg)
     }
@@ -1620,7 +1636,8 @@ impl ProtocolDriver for ItcNetTvDriver {
                     "serial_number": { "type": "string", "maxLength": 64 },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "audio_mode": audio_mode_schema()
                 }
             }),
             actions: vec![
@@ -1728,6 +1745,8 @@ impl ProtocolDriver for ItcNetTvDriver {
                         }
                     }),
                 },
+                fault_action_descriptor(),
+                switch_media_action_descriptor(MAX_CHANNELS),
             ],
         }
     }
@@ -1738,11 +1757,23 @@ impl ProtocolDriver for ItcNetTvDriver {
 
     async fn start(&self, spec: DeviceSpec) -> Result<Box<dyn DeviceInstance>, DriverError> {
         let cfg = Config::parse(&spec.config)?;
+        let audio_mode = parse_audio_mode(cfg.audio_mode.as_deref())?;
         let clip = self
             .media
             .resolve(cfg.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
-        let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
+        let profile = StreamProfile::with_audio(clip, cfg.fps, cfg.bitrate_kbps, audio_mode);
+        let router = ChannelMediaRouter::new(
+            Arc::clone(&self.media),
+            cfg.channels,
+            profile.clone(),
+            None,
+            &cfg.channel_media,
+        )?;
+        let options = RtspOptions {
+            fault: resolve_fault_profile(cfg.fault.clone())?,
+            ..RtspOptions::default()
+        };
         let listener =
             bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port)).map_err(runtime)?;
         let http_port = listener.local_addr().map_err(runtime)?.port();
@@ -1750,9 +1781,10 @@ impl ProtocolDriver for ItcNetTvDriver {
             Ipv4Addr::UNSPECIFIED,
             cfg.rtsp_port,
             cfg.channels,
-            profile.clone(),
+            router,
             Arc::clone(&self.platform),
             Arc::clone(&self.traffic),
+            options,
         )
         .await?;
 
@@ -1864,10 +1896,13 @@ impl DeviceInstance for ItcInstance {
                 "events_sent": self.ctx.event_seq.load(Ordering::Relaxed),
                 "auto_event": auto_event,
                 "recent_events": recent_events,
-                "codec": "H264",
-                "media_file": self.ctx.profile.clip.id,
-                "fps": self.ctx.profile.fps,
-                "bitrate_kbps": self.ctx.profile.effective_bitrate_kbps(),
+                "codec": self.rtsp.router.default_main().codec_label(),
+                "has_audio": self.rtsp.router.default_main().effective_audio().is_some(),
+                "media_file": self.rtsp.router.default_main().clip.id,
+                "fps": self.rtsp.router.default_main().fps,
+                "bitrate_kbps": self.rtsp.router.default_main().effective_bitrate_kbps(),
+                "fault_active": self.rtsp.fault.is_active(),
+                "fault": self.rtsp.fault.get(),
                 "streaming": !stopped && !streams.is_empty(),
                 "active_streams": streams.len(),
                 "streams": streams,
@@ -1934,6 +1969,8 @@ impl DeviceInstance for ItcInstance {
                 )?;
                 Ok(json!(record))
             }
+            SET_FAULT_PROFILE => apply_fault_action(&self.rtsp.fault, &params),
+            SWITCH_MEDIA => apply_switch_media_action(&self.rtsp.router, &params),
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }

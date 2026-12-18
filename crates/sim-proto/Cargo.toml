@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 gb28181-rs = "0.15"
 md-5 = "0.10"
 rand = "0.9"

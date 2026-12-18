@@ -148,7 +148,7 @@ export function SchemaForm({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mp4,.h264,.264,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
+              accept=".mp4,.h264,.264,.h265,.265,.hevc,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
               className="sr-only"
               onChange={e => void handleQuickUpload(e, field.key)}
             />

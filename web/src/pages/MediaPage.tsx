@@ -100,7 +100,7 @@ export function MediaPage({
         <input
           ref={inputRef}
           type="file"
-          accept=".mp4,.h264,.264,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
+          accept=".mp4,.h264,.264,.h265,.265,.hevc,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
           className="sr-only"
           onChange={handleFileChange}
         />
@@ -129,6 +129,7 @@ export function MediaPage({
               <thead>
                 <tr>
                   <th>名称</th>
+                  <th>编码 / 音轨</th>
                   <th>大小</th>
                   <th>帧数</th>
                   <th>帧率</th>
@@ -144,6 +145,19 @@ export function MediaPage({
                         <Film size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                         <span>{item.name}</span>
                         {item.builtin && <span className="sub-tag">内置</span>}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="cell-stack">
+                        <span className="sub-tag mono">{item.video_codec || 'H264'}</span>
+                        {item.has_audio ? (
+                          <span className="sub-tag mono">
+                            {item.audio_codec || 'AUDIO'}
+                            {item.audio_sample_rate ? ` ${Math.round(item.audio_sample_rate / 1000)}k` : ''}
+                          </span>
+                        ) : (
+                          <span className="cell-muted">无音轨</span>
+                        )}
                       </div>
                     </td>
                     <td className="mono">{formatBytes(item.size_bytes)}</td>

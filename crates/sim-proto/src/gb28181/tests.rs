@@ -53,6 +53,8 @@ fn multi_channel_and_override_resolution() {
         domain: REALM.into(),
         password: "global-pass".into(),
         transport: "udp".into(),
+        media_port_min: 0,
+        media_port_max: 0,
     };
     let cfg = Config {
         device_id: DEVICE.into(),
@@ -68,6 +70,11 @@ fn multi_channel_and_override_resolution() {
         media_file: None,
         fps: None,
         bitrate_kbps: None,
+        audio_mode: None,
+        media_port_min: None,
+        media_port_max: None,
+        channel_media: Vec::new(),
+        fault: None,
     };
     let resolved = Operator::resolve(&cfg, &global).unwrap();
     assert_eq!(resolved.upstream.port(), 5061);
@@ -91,6 +98,11 @@ fn multi_channel_and_override_resolution() {
         media_file: None,
         fps: None,
         bitrate_kbps: None,
+        audio_mode: None,
+        media_port_min: None,
+        media_port_max: None,
+        channel_media: Vec::new(),
+        fault: None,
     };
     let default_resolved = Operator::resolve(&minimal, &empty_global).unwrap();
     assert_eq!(default_resolved.upstream.to_string(), "127.0.0.1:5060");
@@ -210,6 +222,11 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
             media_file: None,
             fps: None,
             bitrate_kbps: None,
+            audio_mode: None,
+            media_port_min: None,
+            media_port_max: None,
+            channel_media: Vec::new(),
+            fault: None,
         },
         "相机&<test>".into(),
         operator(&platform.local_addr().unwrap().to_string()).unwrap(),
@@ -865,6 +882,133 @@ async fn loopback_channel_status_controls_catalog_and_live_only() {
     assert_eq!(catalog_statuses(&platform, peer, 3).await, both_online);
     let answer = invite_to(&platform, peer, &channels[1], "restored-live", &live_offer).await;
     assert!(ok(&answer));
+
+    let platform_shutdown = async {
+        let (deregister, _) = recv(&platform, |m| {
+            m.method == Some(SipMethod::Register) && m.get_header("Expires") == Some("0")
+        })
+        .await;
+        send(&platform, peer, &reply(&deregister, "200 OK").serialize()).await;
+    };
+    let (stopped, ()) = tokio::join!(instance.stop(), platform_shutdown);
+    stopped.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_passive_mode_and_audio_ps_stream_work_in_port_range() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let platform_addr = platform.local_addr().unwrap().to_string();
+    let mut op = operator(&platform_addr).unwrap();
+    op.port_pool = PortPool::new(41_000, 41_100).unwrap();
+
+    let cfg = Config {
+        device_id: DEVICE.into(),
+        channels: 1,
+        transport: Some("udp".into()),
+        local_port: 0,
+        upstream_host: None,
+        upstream_port: None,
+        upstream: None,
+        platform_id: None,
+        domain: None,
+        password: None,
+        media_file: None,
+        fps: Some(15),
+        bitrate_kbps: None,
+        audio_mode: Some("force_pcma".into()),
+        media_port_min: Some(41_000),
+        media_port_max: Some(41_100),
+        channel_media: Vec::new(),
+        fault: None,
+    };
+    let profile = StreamProfile::with_audio(
+        builtin_clip(),
+        Some(15),
+        None,
+        sim_media::AudioMode::ForcePcma,
+    );
+    let router = ChannelMediaRouter::single(Arc::new(MediaLibrary::in_memory()), profile);
+    let instance = start_with_router(
+        cfg,
+        "PassiveCam".into(),
+        op,
+        router,
+        SharedFaultProfile::default(),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+
+    // Register without challenge
+    let (reg, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform, peer, &reply(&reg, "200 OK").serialize()).await;
+
+    // Send INVITE offering TCP active (platform connects to device's passive listener)
+    let passive_offer = format!(
+        "v=0\r\no={PLATFORM} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 9 TCP/RTP/AVP 96\r\na=recvonly\r\na=setup:active\r\na=rtpmap:96 PS/90000\r\ny=0000000888\r\n"
+    );
+    send(
+        &platform,
+        peer,
+        &request("INVITE", "tcp-passive-call", 1, None, &passive_offer),
+    )
+    .await;
+    let (answer, _) = recv(&platform, ok).await;
+    assert!(answer.body.contains("a=setup:passive"));
+    let ans_sdp = SdpSession::parse(&answer.body).unwrap();
+    let listen_port = ans_sdp.media[0].port;
+    assert!(
+        (41_000..=41_100).contains(&listen_port),
+        "port {listen_port} outside pool"
+    );
+    let to_tag = parameter(answer.get_header("To").unwrap(), "tag").unwrap();
+    send(
+        &platform,
+        peer,
+        &request("ACK", "tcp-passive-call", 1, Some(to_tag), ""),
+    )
+    .await;
+
+    // Platform actively connects to device's passive TCP media listener and reads RFC 4571 framed RTP/PS
+    let mut media_tcp = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect(("127.0.0.1", listen_port)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let mut len_buf = [0u8; 2];
+    timeout(Duration::from_secs(2), media_tcp.read_exact(&mut len_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt_len = u16::from_be_bytes(len_buf) as usize;
+    assert!(pkt_len > 12);
+    let mut rtp = vec![0u8; pkt_len];
+    timeout(Duration::from_secs(2), media_tcp.read_exact(&mut rtp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rtp[0], 0x80);
+    assert_eq!(rtp[1] & 0x7f, 96);
+
+    // Check snapshot reflects TCP-Passive and H264+PCMA/PS
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap = instance.snapshot().await;
+    assert_eq!(snap.details["codec"], "H264+PCMA/PS");
+    assert_eq!(snap.details["streams"][0]["protocol"], "TCP-Passive");
+
+    // Test set_fault_profile action on GB device
+    let fault_res = instance
+        .action(
+            SET_FAULT_PROFILE,
+            json!({ "enabled": true, "packet_loss_pct": 5.0 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fault_res["enabled"], true);
 
     let platform_shutdown = async {
         let (deregister, _) = recv(&platform, |m| {

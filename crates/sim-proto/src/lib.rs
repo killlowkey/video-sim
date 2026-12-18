@@ -1,9 +1,12 @@
 //! Protocol simulator drivers: RTSP, GB/T 28181, ONVIF Profile S, and ItcNetTVSDK.
 
+mod channel_media;
 mod gb28181;
 mod itc_events;
 mod itc_nettv;
 mod onvif;
+mod ports;
+mod rtmp;
 mod rtsp;
 
 use std::future::Future;
@@ -72,8 +75,13 @@ pub fn drivers_with_context(
             traffic: Arc::clone(&traffic),
         }),
         Arc::new(itc_nettv::ItcNetTvDriver {
+            media: Arc::clone(&media),
+            platform: Arc::clone(&platform_settings),
+            traffic: Arc::clone(&traffic),
+        }),
+        Arc::new(rtmp::RtmpDriver {
             media,
-            platform: platform_settings,
+            _platform: platform_settings,
             traffic,
         }),
     ]
@@ -159,7 +167,7 @@ mod tests {
                 .iter()
                 .map(|d| d.descriptor().id)
                 .collect::<Vec<_>>(),
-            ["rtsp", "gb28181", "onvif", "itc_nettv"]
+            ["rtsp", "gb28181", "onvif", "itc_nettv", "rtmp"]
         );
         assert!(
             drivers[0]

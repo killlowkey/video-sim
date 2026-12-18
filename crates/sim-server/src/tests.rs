@@ -65,6 +65,13 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
             .iter()
             .any(|d| d["id"] == "custom_sdk")
     );
+    assert!(
+        drivers_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "rtmp")
+    );
 
     let response = app
         .clone()
@@ -211,7 +218,10 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
         .unwrap();
     let up_res = app.clone().oneshot(upload_req).await?;
     assert_eq!(up_res.status(), 201);
-    assert_eq!(body(up_res).await["frames"], 120);
+    let up_body = body(up_res).await;
+    assert_eq!(up_body["frames"], 120);
+    assert_eq!(up_body["video_codec"], "H264");
+    assert_eq!(up_body["has_audio"], false);
 
     // Create ONVIF device using uploaded file & custom bitrate
     let onvif_res = app

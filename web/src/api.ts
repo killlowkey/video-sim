@@ -59,8 +59,8 @@ export const DEFAULT_GB_PORT = 5060
 export interface GbStreamInfo {
   call_id: string
   channel_id: string
-  stream_type: 'Play' | 'Playback' | 'Download' | string
-  protocol: 'UDP' | 'TCP' | 'RTSP/TCP' | string
+  stream_type: 'Play' | 'Playback' | 'Download' | 'SubStream' | string
+  protocol: 'UDP' | 'TCP' | 'TCP-Passive' | 'RTSP/TCP' | 'RTSP/UDP' | 'RTMP' | string
   destination: string
   local_port?: number
   ssrc: string
@@ -75,6 +75,8 @@ export interface GbStreamInfo {
   frames_sent: number
   bytes_sent: number
   started_at_ms: number
+  has_audio?: boolean
+  fault_active?: boolean
 }
 
 export interface DeviceStreamEntry extends GbStreamInfo {
@@ -260,6 +262,8 @@ export interface GbSettings {
   domain: string
   password: string
   transport: 'udp' | 'tcp' | string
+  media_port_min?: number
+  media_port_max?: number
 }
 
 export interface PlatformSettings {
@@ -280,6 +284,10 @@ export interface MediaFileInfo {
   frames: number
   native_fps: number
   natural_bitrate_kbps: number
+  video_codec?: 'H264' | 'H265' | string
+  has_audio?: boolean
+  audio_codec?: string
+  audio_sample_rate?: number
 }
 
 export interface Health {

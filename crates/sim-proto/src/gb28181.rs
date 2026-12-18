@@ -6,29 +6,39 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gb28181_rs::charset::decode_wire_body;
 use gb28181_rs::client::parse_401_challenge;
-use gb28181_rs::ps::mux_h264_to_ps;
 use gb28181_rs::sip::{
     DigestAuthParams, SdpSession, SipMessage, SipMethod, SipStatusCode, build_digest_auth,
     build_invite_response, build_register_request, random_branch, random_tag,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sim_media::{BUILTIN_ID, MediaLibrary, RtpPacketizer, StreamProfile};
+use sim_media::{
+    BUILTIN_ID, FaultInjector, MediaLibrary, NetFaultProfile, RTP_HEADER_LEN, RtpPacketizer,
+    SharedFaultProfile, StreamProfile, mux_audio_to_ps, mux_video_to_ps,
+};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, DeviceInstance,
     DeviceSpec, DriverDescriptor, DriverError, GbSettings, PlatformSettings, ProtocolDriver,
     RuntimeSnapshot, TrafficMeter, async_trait,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
+use crate::channel_media::{
+    ChannelMediaOverride, ChannelMediaRouter, SET_FAULT_PROFILE, SWITCH_MEDIA, apply_fault_action,
+    apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
+    resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
+};
+use crate::ports::PortPool;
 use crate::{Worker, config, runtime};
 
 const REGISTER_SECS: u32 = 3600;
@@ -84,6 +94,16 @@ pub(crate) struct Config {
     pub(crate) fps: Option<u32>,
     #[serde(default)]
     pub(crate) bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub(crate) audio_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) media_port_min: Option<u16>,
+    #[serde(default)]
+    pub(crate) media_port_max: Option<u16>,
+    #[serde(default)]
+    pub(crate) channel_media: Vec<ChannelMediaOverride>,
+    #[serde(default)]
+    pub(crate) fault: Option<NetFaultProfile>,
 }
 
 impl Config {
@@ -137,6 +157,16 @@ impl Config {
                 "目标码率 (bitrate_kbps) 不能超过 16384".into(),
             ));
         }
+        parse_audio_mode(cfg.audio_mode.as_deref())?;
+        validate_channel_overrides(&cfg.channel_media, cfg.channels)?;
+        let min_p = cfg.media_port_min.unwrap_or(0);
+        let max_p = cfg.media_port_max.unwrap_or(0);
+        if min_p > 0 || max_p > 0 {
+            PortPool::new(min_p, max_p).map_err(DriverError::Invalid)?;
+        }
+        if let Some(ref f) = cfg.fault {
+            f.validate().map_err(DriverError::Invalid)?;
+        }
         Ok(cfg)
     }
 
@@ -181,6 +211,7 @@ pub fn validate_gb_settings(settings: &GbSettings) -> Result<(), String> {
     if let Some(t) = non_empty(Some(settings.transport.as_str())) {
         parse_transport(t).map_err(|e| e.to_string())?;
     }
+    PortPool::new(settings.media_port_min, settings.media_port_max)?;
     Ok(())
 }
 
@@ -203,6 +234,14 @@ pub fn gb_settings_from_env() -> GbSettings {
             .ok()
             .filter(|v| matches!(v.to_ascii_lowercase().as_str(), "udp" | "tcp"))
             .unwrap_or_else(|| "udp".into()),
+        media_port_min: env::var("VIDEOSIM_GB_MEDIA_PORT_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0),
+        media_port_max: env::var("VIDEOSIM_GB_MEDIA_PORT_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0),
     };
     settings.normalize();
     settings
@@ -277,6 +316,7 @@ struct Operator {
     domain: String,
     password: Option<String>,
     transport: SipTransport,
+    port_pool: PortPool,
 }
 
 impl Operator {
@@ -306,7 +346,21 @@ impl Operator {
             &global.transport,
             &env_fallback.transport,
         );
-        Self::parse(Some(upstream), platform_id, domain, password, transport_raw)
+        let (min_p, max_p) =
+            if cfg.media_port_min.unwrap_or(0) > 0 || cfg.media_port_max.unwrap_or(0) > 0 {
+                (
+                    cfg.media_port_min.unwrap_or(0),
+                    cfg.media_port_max.unwrap_or(0),
+                )
+            } else if global.media_port_min > 0 || global.media_port_max > 0 {
+                (global.media_port_min, global.media_port_max)
+            } else {
+                (env_fallback.media_port_min, env_fallback.media_port_max)
+            };
+        let port_pool = PortPool::new(min_p, max_p).map_err(runtime)?;
+        let mut op = Self::parse(Some(upstream), platform_id, domain, password, transport_raw)?;
+        op.port_pool = port_pool;
+        Ok(op)
     }
 
     fn parse(
@@ -342,6 +396,7 @@ impl Operator {
             domain,
             password: password.filter(|s| !s.is_empty()),
             transport,
+            port_pool: PortPool::new(0, 0).unwrap(),
         })
     }
 }
@@ -426,7 +481,7 @@ struct StreamSnapshot {
     destination: String,
     local_port: u16,
     ssrc: String,
-    codec: &'static str,
+    codec: String,
     media_file: String,
     fps: u32,
     bitrate_kbps: u32,
@@ -439,6 +494,8 @@ struct StreamSnapshot {
     frames_sent: u64,
     bytes_sent: u64,
     started_at_ms: u64,
+    has_audio: bool,
+    fault_active: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -625,11 +682,17 @@ impl PresetStore {
 }
 
 #[derive(Clone)]
+struct LiveStreamRef {
+    snapshot: StreamSnapshot,
+    runtime: Arc<GbStreamRuntime>,
+}
+
+#[derive(Clone)]
 struct Status {
     registered: bool,
     active_streams: usize,
     registration: &'static str,
-    streams: Vec<StreamSnapshot>,
+    streams: Vec<LiveStreamRef>,
     channel_online: Vec<bool>,
 }
 
@@ -655,7 +718,8 @@ struct GbInstance {
     local: SocketAddrV4,
     platform: Arc<RwLock<PlatformSettings>>,
     started_at_ms: u64,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
+    fault: SharedFaultProfile,
 }
 
 #[async_trait]
@@ -683,7 +747,10 @@ impl ProtocolDriver for GbDriver {
                     "password": { "type": "string" },
                     "media_file": { "type": "string", "default": BUILTIN_ID },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 }
+                    "bitrate_kbps": { "type": "integer", "minimum": 0, "maximum": 16384 },
+                    "audio_mode": audio_mode_schema(),
+                    "media_port_min": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "media_port_max": { "type": "integer", "minimum": 0, "maximum": 65535 }
                 }
             }),
             actions: vec![
@@ -740,6 +807,8 @@ impl ProtocolDriver for GbDriver {
                         }
                     }),
                 },
+                fault_action_descriptor(),
+                switch_media_action_descriptor(MAX_CHANNELS),
             ],
         }
     }
@@ -752,17 +821,27 @@ impl ProtocolDriver for GbDriver {
         let cfg = Config::parse(&spec.config)?;
         let global = self.settings.read().unwrap().clone();
         let operator = Operator::resolve(&cfg, &global)?;
+        let audio_mode = parse_audio_mode(cfg.audio_mode.as_deref())?;
         let clip = self
             .media
             .resolve(cfg.media_file.as_deref())
             .map_err(DriverError::Invalid)?;
-        let profile = StreamProfile::new(clip, cfg.fps, cfg.bitrate_kbps);
+        let profile = StreamProfile::with_audio(clip, cfg.fps, cfg.bitrate_kbps, audio_mode);
+        let router = ChannelMediaRouter::new(
+            Arc::clone(&self.media),
+            cfg.channels,
+            profile,
+            None,
+            &cfg.channel_media,
+        )?;
+        let fault = resolve_fault_profile(cfg.fault.clone())?;
         Ok(Box::new(
-            start(
+            start_with_router(
                 cfg,
                 spec.name,
                 operator,
-                profile,
+                router,
+                fault,
                 Arc::clone(&self.platform),
                 Arc::clone(&self.traffic),
             )
@@ -901,11 +980,34 @@ fn extract_tcp_sip(buf: &mut Vec<u8>) -> Option<SipMessage> {
     parse_sip(&frame)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn start(
     cfg: Config,
     name: String,
     operator: Operator,
     profile: StreamProfile,
+    platform: Arc<RwLock<PlatformSettings>>,
+    traffic: Arc<TrafficMeter>,
+) -> Result<GbInstance, DriverError> {
+    let router = ChannelMediaRouter::single(Arc::new(MediaLibrary::in_memory()), profile);
+    start_with_router(
+        cfg,
+        name,
+        operator,
+        router,
+        SharedFaultProfile::default(),
+        platform,
+        traffic,
+    )
+    .await
+}
+
+async fn start_with_router(
+    cfg: Config,
+    name: String,
+    operator: Operator,
+    router: ChannelMediaRouter,
+    fault: SharedFaultProfile,
     platform: Arc<RwLock<PlatformSettings>>,
     traffic: Arc<TrafficMeter>,
 ) -> Result<GbInstance, DriverError> {
@@ -924,6 +1026,7 @@ async fn start(
     let platform_id = operator.platform_id.clone();
     let transport = operator.transport;
     let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (media_event_tx, media_event_rx) = mpsc::unbounded_channel();
     let endpoint = Endpoint {
         link,
         local,
@@ -932,7 +1035,8 @@ async fn start(
         cfg,
         channels: channels.clone(),
         name,
-        profile: profile.clone(),
+        router: router.clone(),
+        fault: fault.clone(),
         status: status.clone(),
         presets: presets.clone(),
         call_id: format!("{:016x}@{}", rand::random::<u64>(), local.ip()),
@@ -946,6 +1050,8 @@ async fn start(
         missed_heartbeats: 0,
         streams: HashMap::new(),
         command_rx,
+        media_event_tx,
+        media_event_rx,
         traffic,
     };
     let worker = Worker::spawn(move |stop| endpoint.run(stop));
@@ -962,7 +1068,8 @@ async fn start(
         local,
         platform,
         started_at_ms: now_unix_ms(),
-        profile,
+        router,
+        fault,
     })
 }
 
@@ -971,6 +1078,20 @@ impl DeviceInstance for GbInstance {
     async fn snapshot(&self) -> RuntimeSnapshot {
         let stopped = self.worker.finished().await;
         let state = self.status.lock().unwrap().clone();
+        let fault_active = self.fault.is_active();
+        let live_streams: Vec<StreamSnapshot> = state
+            .streams
+            .iter()
+            .map(|entry| {
+                let mut snap = entry.snapshot.clone();
+                snap.frames_sent = entry.runtime.frames_sent.load(Ordering::Relaxed);
+                snap.bytes_sent = entry.runtime.bytes_sent.load(Ordering::Relaxed);
+                snap.paused = entry.runtime.paused.load(Ordering::Relaxed);
+                snap.speed = f64::from_bits(entry.runtime.speed_bits.load(Ordering::Relaxed));
+                snap.fault_active = fault_active;
+                snap
+            })
+            .collect();
         let presets = self.presets.lock().unwrap().snapshots();
         let local_sip = match self.platform.read().unwrap().configured_host() {
             Some(host) => format!("{host}:{}", self.local.port()),
@@ -993,7 +1114,7 @@ impl DeviceInstance for GbInstance {
                 last_seen_ms: now,
                 detail: Some(self.platform_id.clone()),
             });
-            for stream in &state.streams {
+            for stream in &live_streams {
                 let ip = stream
                     .destination
                     .rsplit_once(':')
@@ -1012,6 +1133,7 @@ impl DeviceInstance for GbInstance {
                 });
             }
         }
+        let main = self.router.default_main();
         RuntimeSnapshot {
             status: if stopped {
                 "stopped"
@@ -1035,13 +1157,16 @@ impl DeviceInstance for GbInstance {
                 "registered": !stopped && state.registered,
                 "streaming": !stopped && state.active_streams > 0,
                 "active_streams": if stopped { 0 } else { state.active_streams },
-                "streams": if stopped { Vec::<StreamSnapshot>::new() } else { state.streams },
+                "streams": if stopped { Vec::<StreamSnapshot>::new() } else { live_streams },
                 "presets": presets,
                 "transport": self.transport.as_str(),
-                "codec": "H264/PS",
-                "media_file": self.profile.clip.id,
-                "fps": self.profile.fps,
-                "bitrate_kbps": self.profile.effective_bitrate_kbps(),
+                "codec": main.ps_codec_label(),
+                "has_audio": main.effective_audio().is_some(),
+                "media_file": main.clip.id,
+                "fps": main.fps,
+                "bitrate_kbps": main.effective_bitrate_kbps(),
+                "fault_active": self.fault.is_active(),
+                "fault": self.fault.get(),
                 "connection_count": connections.len(),
                 "connections": connections
             }),
@@ -1133,6 +1258,8 @@ impl DeviceInstance for GbInstance {
                 let snap = store.delete_preset(&ch, p.preset_id);
                 Ok(json!(snap))
             }
+            SET_FAULT_PROFILE => apply_fault_action(&self.fault, &params),
+            SWITCH_MEDIA => apply_switch_media_action(&self.router, &params),
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }
@@ -1195,6 +1322,14 @@ struct Registration {
     deadline: Instant,
 }
 
+enum MediaEvent {
+    Ended {
+        call_id: String,
+        channel_id: String,
+        completed: bool,
+    },
+}
+
 struct Endpoint {
     link: SipLink,
     local: SocketAddrV4,
@@ -1203,7 +1338,8 @@ struct Endpoint {
     cfg: Config,
     channels: Vec<String>,
     name: String,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
+    fault: SharedFaultProfile,
     status: Arc<Mutex<Status>>,
     presets: Arc<Mutex<PresetStore>>,
     call_id: String,
@@ -1217,11 +1353,15 @@ struct Endpoint {
     missed_heartbeats: u8,
     streams: HashMap<String, Stream>,
     command_rx: mpsc::UnboundedReceiver<EndpointCommand>,
+    media_event_tx: mpsc::UnboundedSender<MediaEvent>,
+    media_event_rx: mpsc::UnboundedReceiver<MediaEvent>,
     traffic: Arc<TrafficMeter>,
 }
 
 impl Endpoint {
     async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<(), DriverError> {
+        let mut status_ticker = tokio::time::interval(Duration::from_millis(500));
+        status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let wakeup = self.next_wakeup();
             tokio::select! {
@@ -1236,6 +1376,24 @@ impl Endpoint {
                         let _ = reply.send(());
                     }
                 },
+                Some(event) = self.media_event_rx.recv() => match event {
+                    MediaEvent::Ended { call_id, channel_id, completed } => {
+                        if self.streams.remove(&call_id).is_some() {
+                            if completed {
+                                let cseq = self.next_cseq();
+                                let body = format!(
+                                    "<Notify><CmdType>MediaStatus</CmdType><SN>{cseq}</SN><DeviceID>{channel_id}</DeviceID><NotifyType>121</NotifyType></Notify>"
+                                );
+                                let message = self.xml_message(cseq, &body);
+                                let _ = self.send(&message).await;
+                            }
+                            self.update_stream_status();
+                        }
+                    }
+                },
+                _ = status_ticker.tick(), if !self.streams.is_empty() => {
+                    self.update_stream_status();
+                }
                 result = self.link.recv_message() => {
                     match result {
                         Ok(Some(message)) => self.handle(message).await,
@@ -1280,24 +1438,29 @@ impl Endpoint {
         }
         for stream in self.streams.values() {
             next = next.min(stream.deadline);
-            if stream.acked && !stream.paused {
-                next = next.min(stream.next_frame_at);
-            }
         }
         next
     }
 
-    fn build_stream_snapshots(&self) -> Vec<StreamSnapshot> {
-        let mut list: Vec<StreamSnapshot> = self
+    fn build_stream_snapshots(&self) -> Vec<LiveStreamRef> {
+        let fault_active = self.fault.is_active();
+        let mut list: Vec<LiveStreamRef> = self
             .streams
             .values()
             .filter(|s| s.acked)
-            .map(|s| s.snapshot(&self.profile))
+            .map(|s| {
+                let profile = self.router.profile_for(s.channel_num, false);
+                LiveStreamRef {
+                    snapshot: s.snapshot(&profile, fault_active),
+                    runtime: Arc::clone(&s.runtime),
+                }
+            })
             .collect();
         list.sort_by(|a, b| {
-            a.started_at_ms
-                .cmp(&b.started_at_ms)
-                .then_with(|| a.call_id.cmp(&b.call_id))
+            a.snapshot
+                .started_at_ms
+                .cmp(&b.snapshot.started_at_ms)
+                .then_with(|| a.snapshot.call_id.cmp(&b.snapshot.call_id))
         });
         list
     }
@@ -1325,7 +1488,7 @@ impl Endpoint {
                 format!("<sip:{}@{domain}>;tag={}", stream.channel_id, stream.to_tag),
             ),
             ("To", format!("<{uri}>;tag={}", stream.from_tag)),
-            ("Call-ID", stream.invite.call_id),
+            ("Call-ID", stream.invite.call_id.clone()),
             ("CSeq", format!("{cseq} BYE")),
             ("Max-Forwards", "70".into()),
             ("Content-Length", "0".into()),
@@ -1438,48 +1601,15 @@ impl Endpoint {
         }
 
         let mut dead = Vec::new();
-        let mut completed_channels = Vec::new();
-        let mut sent_any = false;
-        for (call_id, stream) in &mut self.streams {
+        for (call_id, stream) in &self.streams {
             if now >= stream.deadline {
                 dead.push(call_id.clone());
-                continue;
             }
-            if !stream.acked || stream.paused || now < stream.next_frame_at {
-                continue;
-            }
-            if stream.is_completed() {
-                completed_channels.push(stream.channel_id.clone());
-                dead.push(call_id.clone());
-                continue;
-            }
-            match stream.frame(&self.profile, &self.traffic, now).await {
-                Ok(()) => {
-                    sent_any = true;
-                    if stream.is_completed() {
-                        completed_channels.push(stream.channel_id.clone());
-                        dead.push(call_id.clone());
-                    }
-                }
-                Err(_) => {
-                    dead.push(call_id.clone());
-                }
-            }
-        }
-        for channel_id in completed_channels {
-            let cseq = self.next_cseq();
-            let body = format!(
-                "<Notify><CmdType>MediaStatus</CmdType><SN>{cseq}</SN><DeviceID>{channel_id}</DeviceID><NotifyType>121</NotifyType></Notify>"
-            );
-            let message = self.xml_message(cseq, &body);
-            let _ = self.send(&message).await;
         }
         if !dead.is_empty() {
             for id in dead {
                 self.streams.remove(&id);
             }
-            self.update_stream_status();
-        } else if sent_any {
             self.update_stream_status();
         }
     }
@@ -1638,8 +1768,13 @@ impl Endpoint {
                     let now = Instant::now();
                     stream.acked = true;
                     stream.deadline = now + PLAY_WINDOW;
-                    stream.next_frame_at = now;
                     stream.started_at_ms = now_unix_ms();
+                    stream.spawn_worker(
+                        self.router.clone(),
+                        self.fault.clone(),
+                        Arc::clone(&self.traffic),
+                        self.media_event_tx.clone(),
+                    );
                     self.update_stream_status();
                 }
             }
@@ -1708,29 +1843,12 @@ impl Endpoint {
             if let Some(stream) = self.streams.get_mut(&call_id) {
                 match ctl {
                     PlaybackControl::Pause => {
-                        stream.paused = true;
+                        stream.apply_control(PlaybackControl::Pause);
                         stream.deadline = Instant::now() + PLAY_WINDOW;
                     }
                     PlaybackControl::Play { speed, seek_secs } => {
-                        stream.paused = false;
-                        if let Some(s) = speed
-                            && s.is_finite()
-                            && s > 0.0
-                        {
-                            stream.speed = s.clamp(MIN_SPEED, MAX_SPEED);
-                        }
-                        if let Some(sec) = seek_secs {
-                            let target_ms = (sec * 1000.0).max(0.0);
-                            stream.elapsed_media_ms = match stream.total_duration_ms {
-                                Some(total) => target_ms.min((total - 1.0).max(0.0)),
-                                None => target_ms,
-                            };
-                            // Restart on GOP boundary so downstream decoders recover immediately.
-                            stream.index = 0;
-                        }
-                        let now = Instant::now();
-                        stream.next_frame_at = now;
-                        stream.deadline = now + PLAY_WINDOW;
+                        stream.apply_control(PlaybackControl::Play { speed, seek_secs });
+                        stream.deadline = Instant::now() + PLAY_WINDOW;
                     }
                     PlaybackControl::Teardown => {
                         remove = true;
@@ -1914,7 +2032,7 @@ impl Endpoint {
                 let segments = build_simulated_records(
                     query.start_time.as_deref(),
                     query.end_time.as_deref(),
-                    self.profile.effective_bitrate_kbps(),
+                    self.router.default_main().effective_bitrate_kbps(),
                 );
                 let count = segments.len();
                 let mut items = String::new();
@@ -2076,27 +2194,53 @@ impl Endpoint {
             return;
         }
 
-        let (media_sink, port, media_proto, mut extra_sdp) = if offer.is_tcp {
-            let Ok(Ok(tcp)) = timeout(CONNECT_WINDOW, TcpStream::connect(offer.destination)).await
-            else {
-                let _ = self
-                    .send(&reply(message, "500 Server Internal Error"))
-                    .await;
-                return;
-            };
-            let _ = tcp.set_nodelay(true);
-            let Ok(local_addr) = tcp.local_addr() else {
-                return;
-            };
-            (
-                MediaSink::Tcp(tcp),
-                local_addr.port(),
-                "TCP/RTP/AVP",
-                "a=setup:active\r\na=connection:new\r\n".to_owned(),
-            )
+        let channel_num = self
+            .channels
+            .iter()
+            .position(|id| id == target_id)
+            .map(|i| (i + 1) as u16)
+            .unwrap_or(1);
+
+        let (pending_sink, port, media_proto, mut extra_sdp) = if offer.is_tcp {
+            if offer.tcp_passive {
+                let Ok(listener) = self.operator.port_pool.bind_tcp(*self.local.ip()) else {
+                    let _ = self
+                        .send(&reply(message, "500 Server Internal Error"))
+                        .await;
+                    return;
+                };
+                let Ok(local_addr) = listener.local_addr() else {
+                    return;
+                };
+                (
+                    PendingMediaSink::TcpListener(listener),
+                    local_addr.port(),
+                    "TCP/RTP/AVP",
+                    "a=setup:passive\r\na=connection:new\r\n".to_owned(),
+                )
+            } else {
+                let Ok(Ok(tcp)) =
+                    timeout(CONNECT_WINDOW, TcpStream::connect(offer.destination)).await
+                else {
+                    let _ = self
+                        .send(&reply(message, "500 Server Internal Error"))
+                        .await;
+                    return;
+                };
+                let _ = tcp.set_nodelay(true);
+                let Ok(local_addr) = tcp.local_addr() else {
+                    return;
+                };
+                (
+                    PendingMediaSink::Tcp(tcp),
+                    local_addr.port(),
+                    "TCP/RTP/AVP",
+                    "a=setup:active\r\na=connection:new\r\n".to_owned(),
+                )
+            }
         } else {
             let media = async {
-                let media = UdpSocket::bind(SocketAddrV4::new(*self.local.ip(), 0)).await?;
+                let media = self.operator.port_pool.bind_udp(*self.local.ip()).await?;
                 media.connect(offer.destination).await?;
                 Ok::<_, io::Error>(media)
             }
@@ -2111,7 +2255,7 @@ impl Endpoint {
                 return;
             };
             (
-                MediaSink::Udp(socket),
+                PendingMediaSink::Udp(socket),
                 media_addr.port(),
                 "RTP/AVP",
                 String::new(),
@@ -2124,7 +2268,10 @@ impl Endpoint {
 
         let ip = self.local.ip();
         let tag = rand::random::<u32>();
-        let bitrate = self.profile.effective_bitrate_kbps();
+        let bitrate = self
+            .router
+            .profile_for(channel_num, false)
+            .effective_bitrate_kbps();
         let (t_start, t_end) = match (offer.start_secs, offer.end_secs) {
             (Some(s), Some(e)) => (s, e),
             _ => (0, 0),
@@ -2153,6 +2300,18 @@ impl Endpoint {
         let end_time = offer.end_secs.map(format_unix_gb_time);
         if self.send(&response).await.is_ok() {
             let now = Instant::now();
+            let runtime = Arc::new(GbStreamRuntime {
+                paused: AtomicBool::new(false),
+                speed_bits: AtomicU64::new(offer.initial_speed.to_bits()),
+                frames_sent: AtomicU64::new(0),
+                bytes_sent: AtomicU64::new(0),
+            });
+            let (ctl_tx, ctl_rx) = watch::channel(GbPlaybackState {
+                paused: false,
+                speed: offer.initial_speed,
+                seek_seq: 0,
+                seek_target_ms: 0.0,
+            });
             self.streams.insert(
                 call_id,
                 Stream {
@@ -2162,27 +2321,24 @@ impl Endpoint {
                     to_tag: tag.to_string(),
                     response,
                     channel_id: target_id.to_owned(),
+                    channel_num,
                     mode: offer.mode,
                     destination: offer.destination,
                     local_port: port,
                     is_tcp: offer.is_tcp,
+                    tcp_passive: offer.tcp_passive,
                     ssrc,
-                    sink: media_sink,
-                    packetizer: RtpPacketizer::new(rand::random(), ssrc),
+                    pending_sink: Some(pending_sink),
                     acked: false,
-                    paused: false,
-                    speed: offer.initial_speed,
                     deadline: now + ACK_WINDOW,
-                    next_frame_at: now,
-                    index: 0,
-                    timestamp: 0,
-                    elapsed_media_ms: 0.0,
                     total_duration_ms,
                     start_time,
                     end_time,
-                    frames_sent: 0,
-                    bytes_sent: 0,
                     started_at_ms: now_unix_ms(),
+                    runtime,
+                    ctl_tx,
+                    ctl_rx: Some(ctl_rx),
+                    worker: None,
                 },
             );
         }
@@ -2214,6 +2370,7 @@ struct MediaOffer {
     destination: SocketAddrV4,
     ssrc: u32,
     is_tcp: bool,
+    tcp_passive: bool,
     mode: StreamMode,
     start_secs: Option<u64>,
     end_secs: Option<u64>,
@@ -2228,6 +2385,12 @@ enum PlaybackControl {
         seek_secs: Option<f64>,
     },
     Teardown,
+}
+
+enum PendingMediaSink {
+    Udp(UdpSocket),
+    Tcp(TcpStream),
+    TcpListener(TcpListener),
 }
 
 enum MediaSink {
@@ -2249,6 +2412,21 @@ impl MediaSink {
     }
 }
 
+#[derive(Clone, Debug)]
+struct GbPlaybackState {
+    paused: bool,
+    speed: f64,
+    seek_seq: u64,
+    seek_target_ms: f64,
+}
+
+struct GbStreamRuntime {
+    paused: AtomicBool,
+    speed_bits: AtomicU64,
+    frames_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+}
+
 struct Stream {
     invite: Transaction,
     invite_cseq: u32,
@@ -2256,27 +2434,32 @@ struct Stream {
     to_tag: String,
     response: SipMessage,
     channel_id: String,
+    channel_num: u16,
     mode: StreamMode,
     destination: SocketAddrV4,
     local_port: u16,
     is_tcp: bool,
+    tcp_passive: bool,
     ssrc: u32,
-    sink: MediaSink,
-    packetizer: RtpPacketizer,
+    pending_sink: Option<PendingMediaSink>,
     acked: bool,
-    paused: bool,
-    speed: f64,
     deadline: Instant,
-    next_frame_at: Instant,
-    index: usize,
-    timestamp: u64,
-    elapsed_media_ms: f64,
     total_duration_ms: Option<f64>,
     start_time: Option<String>,
     end_time: Option<String>,
-    frames_sent: u64,
-    bytes_sent: u64,
     started_at_ms: u64,
+    runtime: Arc<GbStreamRuntime>,
+    ctl_tx: watch::Sender<GbPlaybackState>,
+    ctl_rx: Option<watch::Receiver<GbPlaybackState>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl Stream {
@@ -2288,76 +2471,322 @@ impl Stream {
                 == Some(self.to_tag.as_str())
     }
 
-    fn is_completed(&self) -> bool {
-        self.total_duration_ms
-            .is_some_and(|total| self.elapsed_media_ms >= total)
+    fn apply_control(&self, ctl: PlaybackControl) {
+        let mut next = self.ctl_tx.borrow().clone();
+        match ctl {
+            PlaybackControl::Pause => {
+                next.paused = true;
+                self.runtime.paused.store(true, Ordering::Relaxed);
+            }
+            PlaybackControl::Play { speed, seek_secs } => {
+                next.paused = false;
+                self.runtime.paused.store(false, Ordering::Relaxed);
+                if let Some(s) = speed
+                    && s.is_finite()
+                    && s > 0.0
+                {
+                    let clamped = s.clamp(MIN_SPEED, MAX_SPEED);
+                    next.speed = clamped;
+                    self.runtime
+                        .speed_bits
+                        .store(clamped.to_bits(), Ordering::Relaxed);
+                }
+                if let Some(sec) = seek_secs {
+                    let target_ms = (sec * 1000.0).max(0.0);
+                    next.seek_target_ms = match self.total_duration_ms {
+                        Some(total) => target_ms.min((total - 1.0).max(0.0)),
+                        None => target_ms,
+                    };
+                    next.seek_seq = next.seek_seq.wrapping_add(1);
+                }
+            }
+            PlaybackControl::Teardown => {}
+        }
+        let _ = self.ctl_tx.send(next);
     }
 
-    fn snapshot(&self, profile: &StreamProfile) -> StreamSnapshot {
+    fn snapshot(&self, profile: &StreamProfile, fault_active: bool) -> StreamSnapshot {
         StreamSnapshot {
             call_id: self.invite.call_id.clone(),
             channel_id: self.channel_id.clone(),
             stream_type: self.mode.as_str(),
-            protocol: if self.is_tcp { "TCP" } else { "UDP" },
+            protocol: if self.is_tcp {
+                if self.tcp_passive {
+                    "TCP-Passive"
+                } else {
+                    "TCP"
+                }
+            } else {
+                "UDP"
+            },
             destination: self.destination.to_string(),
             local_port: self.local_port,
             ssrc: format!("{:010}", self.ssrc),
-            codec: "H264/PS",
+            codec: profile.ps_codec_label(),
             media_file: profile.clip.id.clone(),
             fps: profile.fps,
             bitrate_kbps: profile.effective_bitrate_kbps(),
-            speed: self.speed,
-            paused: self.paused,
+            speed: f64::from_bits(self.runtime.speed_bits.load(Ordering::Relaxed)),
+            paused: self.runtime.paused.load(Ordering::Relaxed),
             start_time: self.start_time.clone(),
             end_time: self.end_time.clone(),
-            frames_sent: self.frames_sent,
-            bytes_sent: self.bytes_sent,
+            frames_sent: self.runtime.frames_sent.load(Ordering::Relaxed),
+            bytes_sent: self.runtime.bytes_sent.load(Ordering::Relaxed),
             started_at_ms: self.started_at_ms,
+            has_audio: profile.effective_audio().is_some(),
+            fault_active,
         }
     }
 
-    async fn frame(
+    fn spawn_worker(
         &mut self,
-        profile: &StreamProfile,
-        traffic: &TrafficMeter,
-        now: Instant,
-    ) -> io::Result<()> {
-        let effective_fps = f64::from(profile.fps) * self.speed;
-        let stride = if effective_fps > 120.0 {
-            (effective_fps / 60.0).ceil() as usize
-        } else {
-            1
+        router: ChannelMediaRouter,
+        fault: SharedFaultProfile,
+        traffic: Arc<TrafficMeter>,
+        event_tx: mpsc::UnboundedSender<MediaEvent>,
+    ) {
+        let Some(pending) = self.pending_sink.take() else {
+            return;
         };
+        let Some(ctl_rx) = self.ctl_rx.take() else {
+            return;
+        };
+        let call_id = self.invite.call_id.clone();
+        let channel_id = self.channel_id.clone();
+        let channel_num = self.channel_num;
+        let ssrc = self.ssrc;
+        let total_duration_ms = self.total_duration_ms;
+        let runtime = Arc::clone(&self.runtime);
 
-        let unit_count = profile.clip.units.len();
-        let (nalus, is_key_frame) = profile.frame_nalus(self.index);
-        let slices: Vec<&[u8]> = nalus.iter().map(Vec::as_slice).collect();
-        let ps = mux_h264_to_ps(&slices, is_key_frame, self.timestamp, self.timestamp);
-        let packets = self.packetizer.program_stream(&ps, self.timestamp as u32);
-        let sent_bytes = timeout(SEND_WINDOW, async {
-            let mut total = 0usize;
-            for packet in packets {
-                total += self.sink.send_packet(&packet).await?;
+        let handle = tokio::spawn(async move {
+            let completed = gb_media_worker(
+                pending,
+                router,
+                channel_num,
+                ssrc,
+                total_duration_ms,
+                fault,
+                traffic,
+                runtime,
+                ctl_rx,
+            )
+            .await;
+            let _ = event_tx.send(MediaEvent::Ended {
+                call_id,
+                channel_id,
+                completed,
+            });
+        });
+        self.worker = Some(handle);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gb_media_worker(
+    pending: PendingMediaSink,
+    router: ChannelMediaRouter,
+    channel_num: u16,
+    ssrc: u32,
+    total_duration_ms: Option<f64>,
+    fault_handle: SharedFaultProfile,
+    traffic: Arc<TrafficMeter>,
+    runtime: Arc<GbStreamRuntime>,
+    mut ctl_rx: watch::Receiver<GbPlaybackState>,
+) -> bool {
+    let mut sink = match pending {
+        PendingMediaSink::Udp(sock) => MediaSink::Udp(sock),
+        PendingMediaSink::Tcp(stream) => MediaSink::Tcp(stream),
+        PendingMediaSink::TcpListener(listener) => {
+            match timeout(CONNECT_WINDOW, listener.accept()).await {
+                Ok(Ok((stream, _))) => {
+                    let _ = stream.set_nodelay(true);
+                    MediaSink::Tcp(stream)
+                }
+                _ => return false,
             }
-            Ok::<_, io::Error>(total)
-        })
-        .await??;
+        }
+    };
 
-        self.frames_sent = self.frames_sent.saturating_add(1);
-        self.bytes_sent = self.bytes_sent.saturating_add(sent_bytes as u64);
-        traffic.record(1, sent_bytes as u64);
-        self.index = (self.index + stride) % unit_count;
-        self.timestamp += u64::from(profile.rtp_ticks_per_frame()) * (stride as u64);
-        self.elapsed_media_ms += (1000.0 / f64::from(profile.fps)) * (stride as f64);
+    let mut packetizer = RtpPacketizer::new(rand::random(), ssrc);
+    let mut injector = FaultInjector::new(rand::random());
+    let mut ps_buf = Vec::with_capacity(64 * 1024);
+    let mut index: usize = 0;
+    let mut audio_index: usize = 0;
+    let mut timestamp: u64 = 0;
+    let mut audio_timestamp_90k: u64 = 0;
+    let mut elapsed_media_ms: f64 = 0.0;
+    let mut last_seek_seq: u64 = 0;
+    let mut next_video_at = Instant::now();
+    let mut next_audio_at = Instant::now();
 
-        let period_secs = (stride as f64) / effective_fps.max(0.1);
-        let interval = Duration::from_secs_f64(period_secs.clamp(0.002, 5.0));
-        self.next_frame_at = if self.next_frame_at + interval < now {
-            now + interval
+    loop {
+        let state = ctl_rx.borrow().clone();
+        if state.seek_seq != last_seek_seq {
+            last_seek_seq = state.seek_seq;
+            elapsed_media_ms = state.seek_target_ms;
+            index = 0;
+            audio_index = 0;
+            next_video_at = Instant::now();
+            next_audio_at = Instant::now();
+        }
+        if total_duration_ms.is_some_and(|total| elapsed_media_ms >= total) {
+            return true;
+        }
+        if state.paused {
+            if ctl_rx.changed().await.is_err() {
+                return false;
+            }
+            next_video_at = Instant::now();
+            next_audio_at = Instant::now();
+            continue;
+        }
+
+        let profile = router.profile_for(channel_num, false);
+        let has_audio = profile.effective_audio().is_some();
+        let next_tick = if has_audio {
+            next_video_at.min(next_audio_at)
         } else {
-            self.next_frame_at + interval
+            next_video_at
         };
-        Ok(())
+
+        tokio::select! {
+            changed = ctl_rx.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(next_tick) => {}
+        }
+
+        let now = Instant::now();
+        let fault = fault_handle.get();
+
+        // Audio frame tick (when enabled)
+        if has_audio
+            && now >= next_audio_at
+            && let Some(audio) = profile.effective_audio()
+            && !audio.frames.is_empty()
+        {
+            let frame = &audio.frames[audio_index % audio.frames.len()];
+            if !injector.is_frozen(&fault) {
+                mux_audio_to_ps(
+                    audio.codec,
+                    &frame.data,
+                    audio.sample_rate,
+                    audio.channels,
+                    audio_timestamp_90k,
+                    &mut ps_buf,
+                );
+                let packets = packetizer.program_stream(&ps_buf, audio_timestamp_90k as u32);
+                let send_res = timeout(SEND_WINDOW, async {
+                    let mut total = 0usize;
+                    for mut packet in packets {
+                        if injector.should_drop_packet(&fault) {
+                            continue;
+                        }
+                        injector.maybe_corrupt(&fault, &mut packet, RTP_HEADER_LEN);
+                        total += sink.send_packet(&packet).await?;
+                    }
+                    Ok::<_, io::Error>(total)
+                })
+                .await;
+                match send_res {
+                    Ok(Ok(bytes)) => {
+                        if bytes > 0 {
+                            runtime
+                                .bytes_sent
+                                .fetch_add(bytes as u64, Ordering::Relaxed);
+                            traffic.record(0, bytes as u64);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let delta_90k =
+                (u64::from(frame.duration_ticks) * 90_000) / u64::from(audio.sample_rate.max(1));
+            audio_timestamp_90k = audio_timestamp_90k.wrapping_add(delta_90k.max(1));
+            let base_dur = audio.frame_duration(audio_index);
+            audio_index = audio_index.wrapping_add(1);
+            let scaled_ns = (base_dur.as_nanos() as f64 / state.speed.max(0.25))
+                .clamp(2_000_000.0, 2_000_000_000.0);
+            let step = Duration::from_nanos(scaled_ns as u64);
+            next_audio_at = if next_audio_at + step < now {
+                now + step
+            } else {
+                next_audio_at + step
+            };
+        }
+
+        // Video frame tick
+        if now >= next_video_at {
+            if let Some(delay) = injector.extra_delay(&fault) {
+                tokio::select! {
+                    changed = ctl_rx.changed() => {
+                        if changed.is_err() {
+                            return false;
+                        }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            let effective_fps = f64::from(profile.fps) * state.speed;
+            let stride = if effective_fps > 120.0 {
+                (effective_fps / 60.0).ceil() as usize
+            } else {
+                1
+            };
+            let unit_count = profile.clip.units.len().max(1);
+            let (nalus, is_key_frame) = profile.frame_nalus(index);
+
+            if !injector.is_frozen(&fault) && !injector.should_drop_frame(&fault, is_key_frame) {
+                let audio_codec = profile.effective_audio().map(|a| a.codec);
+                mux_video_to_ps(
+                    profile.clip.video_codec,
+                    audio_codec,
+                    &nalus,
+                    is_key_frame,
+                    timestamp,
+                    &mut ps_buf,
+                );
+                let packets = packetizer.program_stream(&ps_buf, timestamp as u32);
+                let send_res = timeout(SEND_WINDOW, async {
+                    let mut total = 0usize;
+                    for mut packet in packets {
+                        if injector.should_drop_packet(&fault) {
+                            continue;
+                        }
+                        injector.maybe_corrupt(&fault, &mut packet, RTP_HEADER_LEN);
+                        total += sink.send_packet(&packet).await?;
+                    }
+                    Ok::<_, io::Error>(total)
+                })
+                .await;
+                match send_res {
+                    Ok(Ok(bytes)) => {
+                        runtime.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        runtime
+                            .bytes_sent
+                            .fetch_add(bytes as u64, Ordering::Relaxed);
+                        traffic.record(1, bytes as u64);
+                    }
+                    _ => return false,
+                }
+            }
+
+            index = (index + stride) % unit_count;
+            timestamp =
+                timestamp.wrapping_add(u64::from(profile.rtp_ticks_per_frame()) * (stride as u64));
+            elapsed_media_ms += (1000.0 / f64::from(profile.fps)) * (stride as f64);
+
+            let period_secs = (stride as f64) / effective_fps.max(0.1);
+            let step = Duration::from_secs_f64(period_secs.clamp(0.002, 5.0));
+            next_video_at = if next_video_at + step < now {
+                now + step
+            } else {
+                next_video_at + step
+            };
+        }
     }
 }
 
@@ -2525,10 +2954,20 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<MediaOffe
     let media = &offer.media[0];
     let is_tcp = media.proto.eq_ignore_ascii_case("TCP/RTP/AVP")
         || media.proto.eq_ignore_ascii_case("RTP/AVP/TCP");
+    // In RFC 4145 / GB28181: if the platform sends `a=setup:active`, the device listens passively.
+    let tcp_passive = is_tcp
+        && media.attributes.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("setup") && v.trim().eq_ignore_ascii_case("active")
+        });
+    let port_ok = if tcp_passive {
+        media.port >= 1
+    } else {
+        media.port >= 1024
+    };
     if media.media_type != "video"
         || (!media.proto.eq_ignore_ascii_case("RTP/AVP") && !is_tcp)
         || !media.payload_types.contains(&96)
-        || media.port < 1024
+        || !port_ok
         || media.attributes.iter().any(|(k, v)| {
             matches!(k.as_str(), "sendonly" | "inactive")
                 || (k == "rtpmap"
@@ -2554,6 +2993,7 @@ fn media_offer(message: &SipMessage, upstream: SocketAddrV4) -> Option<MediaOffe
         destination: SocketAddrV4::new(*upstream.ip(), media.port),
         ssrc: offer.ssrc?,
         is_tcp,
+        tcp_passive,
         mode,
         start_secs: offer.start_secs,
         end_secs: offer.end_secs,

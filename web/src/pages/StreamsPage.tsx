@@ -19,7 +19,8 @@ function driverRank(id: string): number {
   if (id === 'gb28181') return 0
   if (id === 'onvif') return 1
   if (id === 'rtsp') return 2
-  if (id === 'itc_nettv') return 3
+  if (id === 'rtmp') return 3
+  if (id === 'itc_nettv') return 4
   return 10
 }
 
@@ -330,6 +331,9 @@ export function StreamsPage({
                             {formatStreamType(item.stream_type)}
                           </span>
                           <span className="sub-tag mono">{item.protocol}</span>
+                          {item.fault_active && (
+                            <span className="sub-tag" style={{ color: 'var(--warning, #d97706)' }}>弱网注入</span>
+                          )}
                           {(item.paused || Math.abs(item.speed - 1) >= 0.01) && (
                             <span className="sub-tag mono">{formatStreamSpeed(item.speed, item.paused)}</span>
                           )}
