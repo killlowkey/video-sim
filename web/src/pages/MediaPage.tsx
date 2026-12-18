@@ -13,6 +13,7 @@ export function MediaPage({
   onNotify: (text: string, tone?: 'success' | 'error') => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const tableScrollRef = useRef<HTMLDivElement>(null)
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [deletingId, setDeletingId] = useState('')
@@ -27,6 +28,11 @@ export function MediaPage({
   useEffect(() => {
     if (page > totalPages) setPage(totalPages)
   }, [page, totalPages])
+
+  useEffect(() => {
+    setConfirmId('')
+    tableScrollRef.current?.scrollTo({ top: 0 })
+  }, [page, pageSize])
 
   const pagedItems = useMemo(() => {
     const start = (safePage - 1) * pageSize
@@ -85,7 +91,11 @@ export function MediaPage({
           e.preventDefault()
           setDragging(true)
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={e => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragging(false)
+          }
+        }}
         onDrop={handleDrop}
       >
         <div className="dropzone-left">
@@ -124,7 +134,7 @@ export function MediaPage({
             <span className="empty-title">暂无媒体文件</span>
           </div>
         ) : (
-          <div className="table-scroll">
+          <div ref={tableScrollRef} className="table-scroll">
             <table className="apple-table">
               <thead>
                 <tr>

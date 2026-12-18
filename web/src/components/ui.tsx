@@ -151,6 +151,54 @@ export function CopyChip({
   )
 }
 
+export function SearchInput({
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  compact = false,
+}: {
+  value: string
+  onChange: (next: string) => void
+  placeholder: string
+  ariaLabel?: string
+  compact?: boolean
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  return (
+    <label className={`search-field${compact ? ' compact' : ''}`}>
+      <Search size={compact ? 13 : 14} aria-hidden="true" />
+      <input
+        ref={inputRef}
+        type="search"
+        aria-label={ariaLabel ?? placeholder}
+        placeholder={placeholder}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === 'Escape' && value) {
+            e.preventDefault()
+            onChange('')
+          }
+        }}
+      />
+      {value && (
+        <button
+          type="button"
+          className="search-clear-btn"
+          aria-label="清空搜索"
+          onClick={() => {
+            onChange('')
+            inputRef.current?.focus()
+          }}
+        >
+          <X size={compact ? 11 : 12} />
+        </button>
+      )}
+    </label>
+  )
+}
+
 export function Notice({ children, tone = 'error' }: { children: ReactNode; tone?: 'error' | 'info' }) {
   return (
     <div className={`notice ${tone}`} role="alert">
@@ -174,6 +222,7 @@ export function Modal({
   children: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const backdropPress = useRef(false)
 
   useEffect(() => {
     const el = dialog.current
@@ -186,9 +235,15 @@ export function Modal({
     }
   }, [])
 
+  function handleBackdropMouseDown(event: MouseEvent<HTMLDialogElement>) {
+    backdropPress.current = event.target === dialog.current
+  }
+
   function handleBackdropClick(event: MouseEvent<HTMLDialogElement>) {
+    const shouldClose = backdropPress.current && event.target === dialog.current
+    backdropPress.current = false
     if (busy) return
-    if (event.target === dialog.current) onClose()
+    if (shouldClose) onClose()
   }
 
   return (
@@ -196,6 +251,7 @@ export function Modal({
       ref={dialog}
       className={`modal modal-${size}`}
       aria-label={title}
+      onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
       onCancel={e => {
         e.preventDefault()
@@ -353,6 +409,8 @@ export function CommandPalette({
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const overlayPress = useRef(false)
 
   useEffect(() => {
     if (open) {
@@ -376,6 +434,12 @@ export function CommandPalette({
     setActiveIndex(0)
   }, [query])
 
+  useEffect(() => {
+    if (!open) return
+    const activeEl = listRef.current?.children[activeIndex] as HTMLElement | undefined
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIndex, filtered.length])
+
   if (!open) return null
 
   return (
@@ -384,8 +448,13 @@ export function CommandPalette({
       role="dialog"
       aria-modal="true"
       aria-label="快速跳转"
+      onMouseDown={e => {
+        overlayPress.current = e.target === e.currentTarget
+      }}
       onClick={e => {
-        if (e.target === e.currentTarget) onClose()
+        const shouldClose = overlayPress.current && e.target === e.currentTarget
+        overlayPress.current = false
+        if (shouldClose) onClose()
       }}
     >
       <div className="spotlight-panel">
@@ -419,7 +488,7 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div className="spotlight-list">
+        <div ref={listRef} className="spotlight-list">
           {filtered.length === 0 ? (
             <div className="empty-box" style={{ padding: '28px 16px' }}>
               <span className="cell-muted">无匹配项</span>

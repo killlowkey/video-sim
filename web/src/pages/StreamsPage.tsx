@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ChevronRight, CircleStop, Layers, LoaderCircle, Radio, Search, Video } from 'lucide-react'
+import { Activity, ChevronRight, CircleStop, Layers, LoaderCircle, Radio, Video } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import {
   api,
@@ -12,7 +12,7 @@ import {
   type Readout,
   type StreamsPayload,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SearchInput, SegmentedControl, StatusBadge } from '../components/ui'
 import { formatMediaName, formatStreamSpeed, formatStreamType, protocolMeta } from '../schema'
 
 function driverRank(id: string): number {
@@ -43,6 +43,7 @@ export function StreamsPage({
   const [busyById, setBusyById] = useState<Record<string, boolean>>({})
   const [stoppingStreams, setStoppingStreams] = useState<Record<string, boolean>>({})
   const ctrl = useRef<AbortController | null>(null)
+  const tableScrollRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(() => {
     ctrl.current?.abort()
@@ -74,18 +75,23 @@ export function StreamsPage({
   const data = readout?.data
 
   const protocolOptions = useMemo(() => {
+    const sourceList = view === 'active' ? (data?.active ?? []) : (data?.channels ?? [])
+    const counts: Record<string, number> = {}
+    for (const item of sourceList) {
+      counts[item.driver] = (counts[item.driver] ?? 0) + 1
+    }
     const ids = [...drivers]
       .sort((a, b) => driverRank(a.id) - driverRank(b.id) || a.id.localeCompare(b.id))
       .map(d => d.id)
     return [
-      { value: '', label: '全部' },
+      { value: '', label: '全部', count: sourceList.length },
       ...ids.map(id => ({
         value: id,
         label: protocolMeta(id, driverMap.get(id)).label,
-        count: data?.summary.by_driver[id] ?? 0,
+        count: counts[id] ?? 0,
       })),
     ]
-  }, [drivers, driverMap, data])
+  }, [drivers, driverMap, data, view])
 
   const filteredActive = useMemo(() => {
     const list = data?.active ?? []
@@ -126,6 +132,10 @@ export function StreamsPage({
   useEffect(() => {
     if (page > totalPages) setPage(totalPages)
   }, [page, totalPages])
+
+  useEffect(() => {
+    tableScrollRef.current?.scrollTo({ top: 0 })
+  }, [page, pageSize, view, driverFilter, query])
 
   const pagedActive = useMemo(() => {
     const start = (safePage - 1) * pageSize
@@ -262,19 +272,15 @@ export function StreamsPage({
           />
         </div>
 
-        <label className="search-field">
-          <Search size={14} aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="搜索推流"
-            placeholder="搜索设备、目标、通道或 SSRC"
-            value={query}
-            onChange={e => {
-              setQuery(e.target.value)
-              setPage(1)
-            }}
-          />
-        </label>
+        <SearchInput
+          ariaLabel="搜索推流"
+          placeholder="搜索设备、目标、通道或 SSRC"
+          value={query}
+          onChange={val => {
+            setQuery(val)
+            setPage(1)
+          }}
+        />
       </div>
 
       <section className="card paginated-card" aria-label={view === 'active' ? '实时推流列表' : '所有推流通道'}>
@@ -282,8 +288,22 @@ export function StreamsPage({
           filteredActive.length === 0 ? (
             <div className="empty-box">
               <span className="empty-icon"><Radio size={22} /></span>
-              <span className="empty-title">暂无活跃推流</span>
-              {data.summary.total_channels > 0 && (
+              <span className="empty-title">
+                {driverFilter || query.trim() ? '无匹配推流' : '暂无活跃推流'}
+              </span>
+              {driverFilter || query.trim() ? (
+                <button
+                  type="button"
+                  className="btn secondary sm"
+                  onClick={() => {
+                    setDriverFilter('')
+                    setQuery('')
+                    setPage(1)
+                  }}
+                >
+                  清空筛选
+                </button>
+              ) : data.summary.total_channels > 0 && (
                 <button
                   type="button"
                   className="btn secondary sm"
@@ -297,7 +317,7 @@ export function StreamsPage({
               )}
             </div>
           ) : (
-            <div className="table-scroll">
+            <div ref={tableScrollRef} className="table-scroll">
               <table className="apple-table">
                 <thead>
                   <tr>
@@ -332,7 +352,7 @@ export function StreamsPage({
                           </span>
                           <span className="sub-tag mono">{item.protocol}</span>
                           {item.fault_active && (
-                            <span className="sub-tag" style={{ color: 'var(--warning, #d97706)' }}>弱网注入</span>
+                            <span className="sub-tag" style={{ color: 'var(--orange-ink)', background: 'var(--orange-soft)' }}>弱网注入</span>
                           )}
                           {(item.paused || Math.abs(item.speed - 1) >= 0.01) && (
                             <span className="sub-tag mono">{formatStreamSpeed(item.speed, item.paused)}</span>
@@ -382,10 +402,25 @@ export function StreamsPage({
         ) : filteredChannels.length === 0 ? (
           <div className="empty-box">
             <span className="empty-icon"><Layers size={22} /></span>
-            <span className="empty-title">暂无推流通道</span>
+            <span className="empty-title">
+              {driverFilter || query.trim() ? '无匹配通道' : '暂无推流通道'}
+            </span>
+            {(driverFilter || query.trim()) && (
+              <button
+                type="button"
+                className="btn secondary sm"
+                onClick={() => {
+                  setDriverFilter('')
+                  setQuery('')
+                  setPage(1)
+                }}
+              >
+                清空筛选
+              </button>
+            )}
           </div>
         ) : (
-          <div className="table-scroll">
+          <div ref={tableScrollRef} className="table-scroll">
             <table className="apple-table">
               <thead>
                 <tr>

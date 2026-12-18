@@ -92,6 +92,7 @@ export function DeviceDetailPage({
   const [editErrors, setEditErrors] = useState<FormErrors>({})
   const [saveError, setSaveError] = useState('')
   const ctrl = useRef<AbortController | null>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
 
   const loadDevice = useCallback((silent = false) => {
     if (!id || (silent && ctrl.current?.signal.aborted)) return
@@ -120,6 +121,10 @@ export function DeviceDetailPage({
   useEffect(() => {
     if (refreshToken > 0) loadDevice(true)
   }, [refreshToken, loadDevice])
+
+  useEffect(() => {
+    panelRef.current?.scrollTo({ top: 0 })
+  }, [activeTab])
 
   const device = readout?.data
   const driver = useMemo(
@@ -482,7 +487,11 @@ export function DeviceDetailPage({
         })}
       </nav>
 
-      {activeTab === 'overview' && (
+      <div
+        ref={panelRef}
+        className={`detail-panel${activeTab === 'overview' || activeTab === 'control' || activeTab === 'events' ? ' scrollable' : ''}`}
+      >
+        {activeTab === 'overview' && (
         <div className="detail-grid">
           <div className="detail-col">
             {(xaddr || sdkUrl || streamUrl) && (
@@ -583,7 +592,7 @@ export function DeviceDetailPage({
 
       {(canControlChannels || channelCount > 0) && (
         <section
-          className="card detail-single-card"
+          className="card detail-single-card fill-card"
           id="detail-channels-panel"
           role="tabpanel"
           aria-labelledby="detail-channels-tab"
@@ -595,52 +604,50 @@ export function DeviceDetailPage({
               <span className="sub-tag mono" aria-live="polite">{onlineCount} / {channelCount} 在线</span>
             )}
           </div>
-          <div className="card-body">
-            {canControlChannels && (
-              <p className="empty-inline">
-                {isRunningOrStarting
-                  ? '通道离线时会断开该路实时视频，其他通道不受影响。'
-                  : '设备启动后可切换通道状态，离线状态会在重启后保留。'}
-              </p>
-            )}
-            <ul className="detail-channel-list">
-              {channels.map(channel => {
-                const pending = busy === `channel-${channel.number}`
-                return (
-                  <li key={channel.number} className="detail-channel-row" aria-busy={pending || undefined}>
-                    <strong className="mono">{channel.label}</strong>
-                    <div className="detail-channel-endpoint">
-                      {channel.endpoint && <CopyChip value={channel.endpoint} />}
+          {canControlChannels && (
+            <div className="card-subbar">
+              {isRunningOrStarting
+                ? '通道离线时会断开该路实时视频，其他通道不受影响。'
+                : '设备启动后可切换通道状态，离线状态会在重启后保留。'}
+            </div>
+          )}
+          <ul className="detail-channel-list">
+            {channels.map(channel => {
+              const pending = busy === `channel-${channel.number}`
+              return (
+                <li key={channel.number} className="detail-channel-row" aria-busy={pending || undefined}>
+                  <strong className="mono">{channel.label}</strong>
+                  <div className="detail-channel-endpoint">
+                    {channel.endpoint && <CopyChip value={channel.endpoint} />}
+                  </div>
+                  {canControlChannels && (
+                    <div className="detail-channel-control">
+                      <StatusBadge
+                        tone={channel.online ? 'good' : 'muted'}
+                        label={channel.online === undefined
+                          ? isRunningOrStarting ? '等待状态' : '未启动'
+                          : channel.online ? '在线' : '离线'}
+                      />
+                      <AppleSwitch
+                        checked={channel.online === true}
+                        pending={pending}
+                        disabled={Boolean(busy) || channel.online === undefined}
+                        label={`${channel.label} 在线`}
+                        onChange={online => void handleChannelStatus(channel.number, online)}
+                      />
                     </div>
-                    {canControlChannels && (
-                      <div className="detail-channel-control">
-                        <StatusBadge
-                          tone={channel.online ? 'good' : 'muted'}
-                          label={channel.online === undefined
-                            ? isRunningOrStarting ? '等待状态' : '未启动'
-                            : channel.online ? '在线' : '离线'}
-                        />
-                        <AppleSwitch
-                          checked={channel.online === true}
-                          pending={pending}
-                          disabled={Boolean(busy) || channel.online === undefined}
-                          label={`${channel.label} 在线`}
-                          onChange={online => void handleChannelStatus(channel.number, online)}
-                        />
-                      </div>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
         </section>
       )}
 
       {activeTab === 'streams' && (
-        <div className="detail-grid">
+        <div className="detail-grid fill-grid">
           <div className="detail-col">
-            <section className="card">
+            <section className="card fill-card">
               <div className="card-head">
                 <h2 className="card-title">
                   <Radio size={15} style={{ color: 'var(--accent)' }} />
@@ -727,7 +734,7 @@ export function DeviceDetailPage({
           </div>
 
           <div className="detail-col">
-            <section className="card">
+            <section className="card fill-card">
               <div className="card-head">
                 <h2 className="card-title">
                   <Server size={15} style={{ color: 'var(--accent)' }} />
@@ -849,7 +856,7 @@ export function DeviceDetailPage({
       )}
 
       {activeTab === 'config' && (
-        <section className="card detail-single-card">
+        <section className="card detail-single-card fill-card">
           <div className="card-head">
             <h2 className="card-title">
               <SlidersHorizontal size={15} style={{ color: 'var(--accent)' }} />
@@ -862,73 +869,79 @@ export function DeviceDetailPage({
               </button>
             )}
           </div>
-          <div className="card-body">
-            {editing ? (
-              <form className="form-section" onSubmit={e => void handleSave(e)} noValidate>
-                <div className="field">
-                  <label htmlFor="detail-edit-name">设备名称</label>
-                  <input
-                    id="detail-edit-name"
-                    type="text"
-                    maxLength={80}
-                    disabled={busy === 'save'}
-                    value={editName}
-                    onChange={e => setEditName(e.target.value)}
-                  />
-                </div>
-                <SchemaForm
-                  fields={configFields}
-                  values={editValues}
-                  errors={editErrors}
-                  disabled={busy === 'save'}
-                  mediaFiles={mediaFiles}
-                  gbGlobal={gbGlobal}
-                  onMediaUploaded={onMediaUploaded}
-                  onChange={next => {
-                    setEditValues(next)
-                    if (Object.keys(editErrors).length) setEditErrors({})
-                  }}
-                />
-                {saveError && <Notice>{saveError}</Notice>}
-                <div className="row-actions" style={{ justifyContent: 'flex-end', marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="btn secondary sm"
-                    disabled={busy === 'save'}
-                    onClick={() => setEditing(false)}
-                  >
-                    取消
-                  </button>
-                  <button type="submit" className="btn primary sm" disabled={busy === 'save'}>
-                    <Save size={13} />
-                    <span>{busy === 'save' ? '保存中' : isRunningOrStarting ? '保存并重启' : '保存'}</span>
-                  </button>
-                </div>
-              </form>
-            ) : configEntries.length > 0 ? (
-              <dl className="kv-list">
-                {configEntries.map(entry => (
-                  <div key={entry.key} className="kv-row">
-                    <dt>{entry.label}</dt>
-                    <dd>
-                      {entry.copyable ? (
-                        <CopyChip value={entry.value} />
-                      ) : (
-                        <span className={entry.mono ? 'mono' : undefined}>{entry.value}</span>
-                      )}
-                    </dd>
+          {editing ? (
+            <form className="card-form" onSubmit={e => void handleSave(e)} noValidate>
+              <div className="card-body">
+                <div className="form-section">
+                  <div className="field">
+                    <label htmlFor="detail-edit-name">设备名称</label>
+                    <input
+                      id="detail-edit-name"
+                      type="text"
+                      maxLength={80}
+                      disabled={busy === 'save'}
+                      value={editName}
+                      onChange={e => setEditName(e.target.value)}
+                    />
                   </div>
-                ))}
-              </dl>
-            ) : (
-              <p className="empty-inline">默认配置</p>
-            )}
-          </div>
+                  <SchemaForm
+                    fields={configFields}
+                    values={editValues}
+                    errors={editErrors}
+                    disabled={busy === 'save'}
+                    mediaFiles={mediaFiles}
+                    gbGlobal={gbGlobal}
+                    onMediaUploaded={onMediaUploaded}
+                    onChange={next => {
+                      setEditValues(next)
+                      if (Object.keys(editErrors).length) setEditErrors({})
+                    }}
+                  />
+                  {saveError && <Notice>{saveError}</Notice>}
+                </div>
+              </div>
+              <div className="card-foot">
+                <button
+                  type="button"
+                  className="btn secondary sm"
+                  disabled={busy === 'save'}
+                  onClick={() => setEditing(false)}
+                >
+                  取消
+                </button>
+                <button type="submit" className="btn primary sm" disabled={busy === 'save'}>
+                  <Save size={13} />
+                  <span>{busy === 'save' ? '保存中' : isRunningOrStarting ? '保存并重启' : '保存'}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="card-body">
+              {configEntries.length > 0 ? (
+                <dl className="kv-list">
+                  {configEntries.map(entry => (
+                    <div key={entry.key} className="kv-row">
+                      <dt>{entry.label}</dt>
+                      <dd>
+                        {entry.copyable ? (
+                          <CopyChip value={entry.value} />
+                        ) : (
+                          <span className={entry.mono ? 'mono' : undefined}>{entry.value}</span>
+                        )}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : (
+                <p className="empty-inline">默认配置</p>
+              )}
+            </div>
+          )}
         </section>
       )}
 
       {activeTab === 'raw' && (
-        <section className="card">
+        <section className="card fill-card">
           <div className="card-head">
             <h2 className="card-title">
               <Code2 size={15} style={{ color: 'var(--accent)' }} />
@@ -936,13 +949,12 @@ export function DeviceDetailPage({
             </h2>
             <CopyChip value={jsonText({ config: device.config, state: device.state })} display="复制 JSON" />
           </div>
-          <div className="card-body">
-            <pre className="raw-json" style={{ padding: 0, maxHeight: 560 }}>
-              <code>{jsonText({ config: device.config, state: device.state })}</code>
-            </pre>
-          </div>
+          <pre className="raw-json fill">
+            <code>{jsonText({ config: device.config, state: device.state })}</code>
+          </pre>
         </section>
       )}
+      </div>
     </>
   )
 }

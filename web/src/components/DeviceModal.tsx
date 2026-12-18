@@ -1,4 +1,4 @@
-import { type FormEvent, useMemo, useState } from 'react'
+import { type FormEvent, useMemo, useRef, useState } from 'react'
 import { Plus } from 'lucide-react'
 import {
   api,
@@ -74,6 +74,7 @@ export function DeviceModal({
   const [autoStart, setAutoStart] = useState(true)
   const [busy, setBusy] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const bodyRef = useRef<HTMLDivElement>(null)
 
   const placeholderName = useMemo(
     () => suggestDeviceName(driverId, existingCountByDriver[driverId] ?? 0, driver),
@@ -88,6 +89,7 @@ export function DeviceModal({
     setValues(initialFormValues(nextFields, existingGbIds, gbGlobal))
     setErrors({})
     setSubmitError('')
+    bodyRef.current?.scrollTo({ top: 0 })
   }
 
   async function handleSubmit(event: FormEvent) {
@@ -130,7 +132,7 @@ export function DeviceModal({
   return (
     <Modal title="新建设备" onClose={onClose} busy={busy} size="lg">
       <form className="modal-form" onSubmit={handleSubmit} noValidate>
-        <div className="modal-body">
+        <div ref={bodyRef} className="modal-body">
           <div className="field">
             <label>协议</label>
             <div className="proto-picker" role="radiogroup" aria-label="协议">

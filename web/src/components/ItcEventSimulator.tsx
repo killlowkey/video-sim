@@ -9,7 +9,6 @@ import {
   LoaderCircle,
   Repeat,
   RotateCcw,
-  Search,
   Send,
   Sparkles,
   X,
@@ -28,7 +27,7 @@ import {
   type ItcSdkEventDef,
   jsonText,
 } from '../api'
-import { AppleSwitch, Notice, StatusBadge } from './ui'
+import { AppleSwitch, Notice, SearchInput, StatusBadge } from './ui'
 
 interface UploadedImage {
   name: string
@@ -613,15 +612,13 @@ export function ItcEventSimulator({
                     </button>
                   ))}
                 </div>
-                <label className="search-field compact">
-                  <Search size={13} aria-hidden="true" />
-                  <input
-                    type="search"
-                    placeholder="搜名称、0x 命令码或结构体"
-                    value={search}
-                    onChange={e => setSearch(e.target.value)}
-                  />
-                </label>
+                <SearchInput
+                  compact
+                  ariaLabel="搜索 SDK 事件"
+                  placeholder="搜名称、0x 命令码或结构体"
+                  value={search}
+                  onChange={setSearch}
+                />
               </div>
 
               {!catalog ? (
@@ -690,7 +687,7 @@ export function ItcEventSimulator({
 
           {/* 2b. Full-Field Event Editor & Local Photo Upload */}
           {selectedEvent && selectedSchema && (
-            <section className="card">
+            <section className="card sticky-head-card">
               <div className="card-head">
                 <h2 className="card-title">
                   <span>{selectedEvent.label}</span>
@@ -951,7 +948,7 @@ export function ItcEventSimulator({
         </div>
 
         {/* Right column: Push history */}
-        <section className="card">
+        <section className="card event-history-card">
           <div className="card-head">
             <h2 className="card-title">
               推送历史

@@ -69,6 +69,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-family: var(--font-sans);
@@ -80,7 +81,36 @@ html, body {
 }
 
 #root {
-  min-height: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Subtle native scrollbars for internal scroll containers */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.18) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.16);
+  border-radius: 99px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.28);
 }
 
 button, input, select, textarea {
@@ -156,7 +186,9 @@ a {
 
 .shell {
   display: flex;
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   background: var(--bg-canvas);
 }
 
@@ -208,6 +240,9 @@ a {
   flex-direction: column;
   gap: 3px;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .sidebar-divider {
@@ -352,12 +387,13 @@ a {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
 }
 
 .workspace-header {
-  position: sticky;
-  top: 0;
+  flex-shrink: 0;
   z-index: 30;
   height: var(--header-h);
   background: var(--bg-header);
@@ -404,10 +440,28 @@ a {
 .workspace-body {
   width: 100%;
   flex: 1;
-  padding: 22px 28px 28px;
+  min-height: 0;
+  padding: 18px 28px 22px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
+  overflow: hidden;
+}
+
+.page-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: -18px -28px -22px;
+  padding: 18px 28px 28px;
+}
+
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 /* ==========================================================================
@@ -683,6 +737,7 @@ a {
    ========================================================================== */
 
 .card {
+  position: relative;
   background: var(--bg-elevated);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
@@ -691,15 +746,98 @@ a {
 
 .card.paginated-card {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: clip;
-  min-height: 360px;
+  overflow: hidden;
 }
 
 .card.paginated-card > .table-scroll,
 .card.paginated-card > .empty-box {
   flex: 1;
+  min-height: 0;
+}
+
+.card.fill-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.card.fill-card > .card-head,
+.card.fill-card > .card-subbar,
+.card.fill-card > .card-foot {
+  flex-shrink: 0;
+}
+
+.card.fill-card > .card-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.card.fill-card > .card-body.flush-flex {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.card.fill-card > .card-body.flush-scroll {
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.card-form {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.card-form > .card-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.card-subbar {
+  padding: 10px 20px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  background: rgba(245, 245, 247, 0.55);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px;
+  background: rgba(245, 245, 247, 0.72);
+  border-top: 1px solid var(--line-soft);
+  flex-shrink: 0;
+}
+
+.card.sticky-head-card {
+  overflow: visible;
+}
+
+.card.sticky-head-card > .card-head {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: saturate(180%) blur(14px);
+  -webkit-backdrop-filter: saturate(180%) blur(14px);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
 
 .card-head {
@@ -830,6 +968,7 @@ a {
 }
 
 .copy-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -913,6 +1052,7 @@ a {
   grid-template-columns: repeat(5, minmax(0, 1fr)) 1.5fr;
   align-items: stretch;
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .telemetry-cell {
@@ -1010,17 +1150,24 @@ a {
 }
 
 .dashboard-bento {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  gap: 16px;
+  align-items: stretch;
 }
 
 .bento-col {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
   min-width: 0;
+  min-height: 0;
+}
+
+.bento-col > .card.bento-static {
+  flex-shrink: 0;
 }
 
 .proto-bar-track {
@@ -1171,6 +1318,7 @@ a {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .toolbar-group {
@@ -1187,7 +1335,7 @@ a {
   width: 240px;
 }
 
-.search-field svg {
+.search-field > svg {
   position: absolute;
   left: 10px;
   color: var(--ink-tertiary);
@@ -1197,13 +1345,19 @@ a {
 .search-field input {
   width: 100%;
   height: 34px;
-  padding: 0 12px 0 32px;
+  padding: 0 30px 0 32px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: rgba(118, 118, 128, 0.11);
   font-size: 13px;
   color: var(--ink-primary);
   transition: background-color 0.15s var(--ease-apple), border-color 0.15s var(--ease-apple), box-shadow 0.15s var(--ease-apple);
+}
+
+.search-field input::-webkit-search-cancel-button,
+.search-field input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .search-field input::placeholder {
@@ -1214,6 +1368,27 @@ a {
   background: var(--bg-elevated);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(118, 118, 128, 0.22);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s var(--ease-apple), color 0.14s var(--ease-apple);
+}
+
+.search-clear-btn:hover {
+  background: rgba(118, 118, 128, 0.34);
+  color: var(--ink-primary);
 }
 
 .batch-pill {
@@ -1229,24 +1404,32 @@ a {
 }
 
 .table-scroll {
+  position: relative;
   width: 100%;
-  overflow-x: auto;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .apple-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   text-align: left;
   font-size: 13px;
 }
 
 .apple-table th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   padding: 11px 16px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-secondary);
-  background: rgba(245, 245, 247, 0.55);
-  border-bottom: 1px solid var(--line-soft);
+  background: #F6F6F9;
+  border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
 
@@ -1258,10 +1441,6 @@ a {
 
 .apple-table tbody tr {
   transition: background-color 0.12s var(--ease-apple);
-}
-
-.apple-table tbody tr:last-child td {
-  border-bottom: none;
 }
 
 .apple-table tbody tr.clickable {
@@ -1349,7 +1528,7 @@ tr:hover .row-chevron {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 18px;
+  padding: 11px 18px;
   border-top: 1px solid var(--line-soft);
   font-size: 12.5px;
   color: var(--ink-secondary);
@@ -1358,13 +1537,9 @@ tr:hover .row-chevron {
 }
 
 .card.paginated-card > .pagination {
-  position: sticky;
-  bottom: 0;
   z-index: 10;
   margin-top: auto;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: saturate(180%) blur(14px);
-  -webkit-backdrop-filter: saturate(180%) blur(14px);
+  background: rgba(255, 255, 255, 0.96);
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
 }
 
@@ -1468,6 +1643,7 @@ tr:hover .row-chevron {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .stream-type-pill {
@@ -1506,6 +1682,7 @@ tr:hover .row-chevron {
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .detail-topbar-left {
@@ -1559,6 +1736,23 @@ tr:hover .row-chevron {
   overflow-x: auto;
   width: fit-content;
   max-width: 100%;
+  flex-shrink: 0;
+}
+
+.detail-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-panel.scrollable {
+  display: block;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0 -28px -22px;
+  padding: 0 28px 28px;
 }
 
 .detail-tab {
@@ -1610,12 +1804,17 @@ tr:hover .row-chevron {
 
 .detail-single-card {
   max-width: 860px;
+  width: 100%;
 }
 
 .detail-channel-list {
   margin: 0;
-  padding: 0;
+  padding: 0 20px;
   list-style: none;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .detail-channel-row {
@@ -1715,7 +1914,22 @@ tr:hover .row-chevron {
 
 .search-field.compact {
   width: 210px;
+}
+
+.search-field.compact input {
   height: 30px;
+  font-size: 12.5px;
+  padding: 0 28px 0 28px;
+}
+
+.search-field.compact > svg {
+  left: 9px;
+}
+
+.search-field.compact .search-clear-btn {
+  width: 18px;
+  height: 18px;
+  right: 5px;
 }
 
 .custom-json-area {
@@ -1735,11 +1949,34 @@ tr:hover .row-chevron {
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
+.event-history-card {
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 240px);
+  max-height: calc(100dvh - 240px);
+  display: flex;
+  flex-direction: column;
+}
+
+.event-history-card > .card-head {
+  flex-shrink: 0;
+}
+
+.event-history-card > .card-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .event-history-list {
   display: flex;
   flex-direction: column;
-  max-height: 620px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .event-history-item {
@@ -1787,6 +2024,18 @@ tr:hover .row-chevron {
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   gap: 20px;
   align-items: start;
+}
+
+.detail-grid.fill-grid {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  align-items: stretch;
+}
+
+.detail-grid.fill-grid > .detail-col {
+  min-height: 0;
+  height: 100%;
 }
 
 .detail-col {
@@ -2232,6 +2481,14 @@ tr:hover .row-chevron {
   color: var(--ink-secondary);
   max-height: 360px;
   overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.raw-json.fill {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  padding: 16px 20px;
 }
 
 /* ==========================================================================
@@ -2239,14 +2496,16 @@ tr:hover .row-chevron {
    ========================================================================== */
 
 .dropzone {
+  position: relative;
   border: 1.5px dashed rgba(0, 0, 0, 0.16);
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
-  padding: 28px 24px;
+  padding: 18px 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  flex-shrink: 0;
   transition: border-color 0.16s var(--ease-apple), background-color 0.16s var(--ease-apple);
 }
 
@@ -2346,6 +2605,12 @@ tr:hover .row-chevron {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.settings-row-control .copy-chip.prominent {
+  flex: 1;
+  min-width: 0;
+  width: auto;
 }
 
 .settings-foot {
@@ -2461,6 +2726,7 @@ tr:hover .row-chevron {
 }
 
 .input-with-action {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2647,6 +2913,7 @@ dialog.modal {
   background: transparent;
   width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   overflow: visible;
 }
 
@@ -2672,6 +2939,7 @@ dialog.modal::backdrop {
   display: flex;
   flex-direction: column;
   max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
   overflow: hidden;
   animation: sheet-in 0.22s var(--ease-spring);
 }
@@ -2706,6 +2974,7 @@ dialog.modal::backdrop {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2877,6 +3146,39 @@ dialog.modal::backdrop {
   .settings-grid {
     grid-template-columns: 1fr;
   }
+  .dashboard-bento {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: 0 -28px -22px;
+    padding: 0 28px 24px;
+    align-items: start;
+  }
+  .dashboard-bento .card.fill-card {
+    flex: initial;
+    max-height: 360px;
+  }
+  .detail-grid.fill-grid {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: 0 -28px -22px;
+    padding: 0 28px 24px;
+  }
+  .detail-grid.fill-grid > .detail-col {
+    height: auto;
+  }
+  .detail-grid.fill-grid .card.fill-card {
+    flex: initial;
+    max-height: 420px;
+  }
+  .event-history-card {
+    position: static;
+    max-height: 520px;
+  }
   .auto-event-bar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2908,7 +3210,30 @@ dialog.modal::backdrop {
     padding: 0 16px;
   }
   .workspace-body {
-    padding: 18px 16px 40px;
+    padding: 16px 16px 20px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .page-scroll,
+  .detail-panel.scrollable,
+  .dashboard-bento,
+  .detail-grid.fill-grid {
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+  }
+  .detail-panel {
+    overflow: visible;
+  }
+  .card.paginated-card {
+    flex: 1 0 auto;
+    min-height: 360px;
+    max-height: calc(100dvh - 140px);
+  }
+  .card.fill-card {
+    flex: 1 0 auto;
+    min-height: 280px;
+    max-height: calc(100dvh - 180px);
   }
   .metrics-bar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2930,6 +3255,32 @@ dialog.modal::backdrop {
   .settings-row-control {
     max-width: none;
     justify-content: flex-start;
+  }
+}
+
+@media (max-height: 580px) {
+  .workspace-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .page-scroll,
+  .detail-panel.scrollable {
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+  }
+  .detail-panel {
+    overflow: visible;
+  }
+  .card.paginated-card {
+    flex: 1 0 auto;
+    min-height: 300px;
+    max-height: calc(100dvh - 110px);
+  }
+  .card.fill-card {
+    flex: 1 0 auto;
+    min-height: 260px;
+    max-height: calc(100dvh - 120px);
   }
 }
 

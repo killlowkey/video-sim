@@ -285,7 +285,7 @@ export function DashboardPage({
 
       <div className="dashboard-bento">
         <div className="bento-col">
-          <section className="card" aria-label="实时推流">
+          <section className="card fill-card" aria-label="实时推流">
             <div className="card-head">
               <h2 className="card-title">
                 实时推流
@@ -296,7 +296,7 @@ export function DashboardPage({
                 <ChevronRight size={14} />
               </button>
             </div>
-            <div className="card-body flush">
+            <div className="card-body flush-flex">
               {data.active_streams.length === 0 ? (
                 <div className="empty-box" style={{ padding: '40px 20px' }}>
                   <span className="empty-icon"><Radio size={20} /></span>
@@ -350,7 +350,7 @@ export function DashboardPage({
             </div>
           </section>
 
-          <section className="card" aria-label="协议分布">
+          <section className="card bento-static" aria-label="协议分布">
             <div className="card-head">
               <h2 className="card-title">协议分布</h2>
               <span className="sub-tag mono">{totalDevices} 台</span>
@@ -392,7 +392,7 @@ export function DashboardPage({
         </div>
 
         <div className="bento-col">
-          <section className="card" aria-label="设备状态">
+          <section className="card fill-card" aria-label="设备状态">
             <div className="card-head">
               <h2 className="card-title">设备状态</h2>
               <div className="row-actions">
@@ -420,7 +420,7 @@ export function DashboardPage({
                 )}
               </div>
             </div>
-            <div className="card-body flush">
+            <div className="card-body flush-scroll">
               {data.devices_preview.length === 0 ? (
                 <div className="empty-box" style={{ padding: '36px 20px' }}>
                   <span className="empty-title">暂无设备</span>
@@ -457,7 +457,7 @@ export function DashboardPage({
             </div>
           </section>
 
-          <section className="card" aria-label="快速新建">
+          <section className="card bento-static" aria-label="快速新建">
             <div className="card-head">
               <h2 className="card-title">快速新建</h2>
               <span className="sub-tag mono">{formatMediaName('builtin')}</span>

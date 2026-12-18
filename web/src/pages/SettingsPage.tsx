@@ -223,7 +223,8 @@ export function SettingsPage({
   }
 
   return (
-    <div className="settings-grid">
+    <div className="page-scroll">
+      <div className="settings-grid">
       <div className="settings-col">
         <form className="settings-section" onSubmit={savePlatform} noValidate>
           <h2 className="settings-section-title">平台地址</h2>
@@ -555,6 +556,7 @@ export function SettingsPage({
           </div>
         </form>
       </div>
+    </div>
     </div>
   )
 }

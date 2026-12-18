@@ -98,11 +98,13 @@ export function App() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setSpotlightOpen(open => !open)
+      } else if (event.key === 'Escape' && sidebarOpen) {
+        setSidebarOpen(false)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [sidebarOpen])
 
   const syncOverviewMeta = useCallback((ov: OverviewData) => {
     setTotalDevices(ov.devices.total)

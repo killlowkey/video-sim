@@ -5,7 +5,6 @@ import {
   Plus,
   Power,
   PowerOff,
-  Search,
   Trash2,
   Video,
 } from 'lucide-react'
@@ -23,7 +22,7 @@ import {
   type PagedDevices,
   type Readout,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SegmentedControl, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SearchInput, SegmentedControl, StatusBadge } from '../components/ui'
 import { collectGbIds, parseConnectedPeers, protocolMeta } from '../schema'
 
 async function readout<T>(promise: Promise<T>): Promise<Readout<T>> {
@@ -174,6 +173,8 @@ export function DevicesPage({
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
   const [confirmRowId, setConfirmRowId] = useState<string | null>(null)
   const pageCtrl = useRef<AbortController | null>(null)
+  const tableScrollRef = useRef<HTMLDivElement>(null)
+  const selectAllRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const paramDriver = searchParams.get('driver') || ''
@@ -184,12 +185,19 @@ export function DevicesPage({
   }, [searchParams, driverFilter])
 
   useEffect(() => {
+    if (query === debouncedQuery) return
     const timer = window.setTimeout(() => {
       setDebouncedQuery(query)
       setPage(1)
     }, 180)
     return () => window.clearTimeout(timer)
-  }, [query])
+  }, [query, debouncedQuery])
+
+  useEffect(() => {
+    setConfirmRowId(null)
+    setConfirmBatchDelete(false)
+    tableScrollRef.current?.scrollTo({ top: 0 })
+  }, [page, pageSize, driverFilter, statusFilter, debouncedQuery])
 
   const loadPage = useCallback((silent = false) => {
     pageCtrl.current?.abort()
@@ -278,6 +286,13 @@ export function DevicesPage({
   }
 
   const allOnPageSelected = items.length > 0 && items.every(i => selectedIds.has(i.id))
+  const someOnPageSelected = items.some(i => selectedIds.has(i.id))
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someOnPageSelected && !allOnPageSelected
+    }
+  }, [someOnPageSelected, allOnPageSelected])
 
   function toggleSelectAll() {
     setConfirmBatchDelete(false)
@@ -383,126 +398,124 @@ export function DevicesPage({
 
   return (
     <>
-      <div className="toolbar">
-        <SegmentedControl
-          ariaLabel="协议筛选"
-          value={driverFilter}
-          onChange={changeDriverFilter}
-          options={driverOptions}
-        />
+      <div className="filter-bar">
+        <div className="toolbar">
+          <SegmentedControl
+            ariaLabel="协议筛选"
+            value={driverFilter}
+            onChange={changeDriverFilter}
+            options={driverOptions}
+          />
 
-        <div className="toolbar-group">
-          {totalAll > 0 && (
-            <div className="power-group" role="group" aria-label="批量启停">
+          <div className="toolbar-group">
+            {totalAll > 0 && (
+              <div className="power-group" role="group" aria-label="批量启停">
+                <button
+                  type="button"
+                  className="btn power-on sm"
+                  disabled={Boolean(batchBusy)}
+                  onClick={() => void runBatch('start', true)}
+                >
+                  <Power size={14} strokeWidth={2.2} />
+                  <span>{batchBusy === 'all-start' ? '启动中' : '全启'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn power-off sm"
+                  disabled={Boolean(batchBusy) || runningCount === 0}
+                  onClick={() => void runBatch('stop', true)}
+                >
+                  <PowerOff size={14} strokeWidth={2.2} />
+                  <span>{batchBusy === 'all-stop' ? '停止中' : '全停'}</span>
+                </button>
+              </div>
+            )}
+
+            <SearchInput
+              ariaLabel="搜索设备"
+              placeholder="搜索名称、编码或地址"
+              value={query}
+              onChange={setQuery}
+            />
+          </div>
+        </div>
+
+        <div className="toolbar">
+          <SegmentedControl
+            ariaLabel="状态筛选"
+            value={statusFilter}
+            onChange={val => {
+              setStatusFilter(val)
+              setPage(1)
+            }}
+            options={statusOptions}
+          />
+
+          {selectedIds.size > 0 && (
+            <div className="batch-pill" role="region" aria-label="批量操作">
+              <span>已选 {selectedIds.size}</span>
               <button
                 type="button"
-                className="btn power-on sm"
+                className="btn power-on xs"
                 disabled={Boolean(batchBusy)}
-                onClick={() => void runBatch('start', true)}
+                onClick={() => void runBatch('start', false)}
               >
-                <Power size={14} strokeWidth={2.2} />
-                <span>{batchBusy === 'all-start' ? '启动中' : '全启'}</span>
+                <Power size={12} strokeWidth={2.2} />
+                <span>启动</span>
               </button>
               <button
                 type="button"
-                className="btn power-off sm"
-                disabled={Boolean(batchBusy) || runningCount === 0}
-                onClick={() => void runBatch('stop', true)}
+                className="btn power-off xs"
+                disabled={Boolean(batchBusy)}
+                onClick={() => void runBatch('stop', false)}
               >
-                <PowerOff size={14} strokeWidth={2.2} />
-                <span>{batchBusy === 'all-stop' ? '停止中' : '全停'}</span>
+                <PowerOff size={12} strokeWidth={2.2} />
+                <span>停止</span>
+              </button>
+              {confirmBatchDelete ? (
+                <div className="confirm-inline">
+                  <button
+                    type="button"
+                    className="btn danger-solid xs"
+                    disabled={Boolean(batchBusy)}
+                    onClick={() => void runBatch('delete', false)}
+                  >
+                    确认删除 ({selectedIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost xs"
+                    disabled={Boolean(batchBusy)}
+                    onClick={() => setConfirmBatchDelete(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ghost xs danger-text"
+                  disabled={Boolean(batchBusy)}
+                  onClick={() => setConfirmBatchDelete(true)}
+                >
+                  <Trash2 size={12} />
+                  <span>删除</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn ghost xs"
+                disabled={Boolean(batchBusy)}
+                onClick={() => {
+                  setSelectedIds(new Set())
+                  setConfirmBatchDelete(false)
+                }}
+              >
+                取消
               </button>
             </div>
           )}
-
-          <label className="search-field">
-            <Search size={14} aria-hidden="true" />
-            <input
-              type="search"
-              aria-label="搜索设备"
-              placeholder="搜索名称、编码或地址"
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-            />
-          </label>
         </div>
-      </div>
-
-      <div className="toolbar">
-        <SegmentedControl
-          ariaLabel="状态筛选"
-          value={statusFilter}
-          onChange={val => {
-            setStatusFilter(val)
-            setPage(1)
-          }}
-          options={statusOptions}
-        />
-
-        {selectedIds.size > 0 && (
-          <div className="batch-pill" role="region" aria-label="批量操作">
-            <span>已选 {selectedIds.size}</span>
-            <button
-              type="button"
-              className="btn power-on xs"
-              disabled={Boolean(batchBusy)}
-              onClick={() => void runBatch('start', false)}
-            >
-              <Power size={12} strokeWidth={2.2} />
-              <span>启动</span>
-            </button>
-            <button
-              type="button"
-              className="btn power-off xs"
-              disabled={Boolean(batchBusy)}
-              onClick={() => void runBatch('stop', false)}
-            >
-              <PowerOff size={12} strokeWidth={2.2} />
-              <span>停止</span>
-            </button>
-            {confirmBatchDelete ? (
-              <div className="confirm-inline">
-                <button
-                  type="button"
-                  className="btn danger-solid xs"
-                  disabled={Boolean(batchBusy)}
-                  onClick={() => void runBatch('delete', false)}
-                >
-                  确认删除 ({selectedIds.size})
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost xs"
-                  disabled={Boolean(batchBusy)}
-                  onClick={() => setConfirmBatchDelete(false)}
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="btn ghost xs danger-text"
-                disabled={Boolean(batchBusy)}
-                onClick={() => setConfirmBatchDelete(true)}
-              >
-                <Trash2 size={12} />
-                <span>删除</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn ghost xs"
-              disabled={Boolean(batchBusy)}
-              onClick={() => {
-                setSelectedIds(new Set())
-                setConfirmBatchDelete(false)
-              }}
-            >
-              取消
-            </button>
-          </div>
-        )}
       </div>
 
       {pagedReadout?.error && <Notice>{pagedReadout.error}</Notice>}
@@ -548,12 +561,13 @@ export function DevicesPage({
             )}
           </div>
         ) : (
-          <div className="table-scroll">
+          <div ref={tableScrollRef} className="table-scroll">
             <table className="apple-table">
               <thead>
                 <tr>
                   <th scope="col" className="col-check">
                     <input
+                      ref={selectAllRef}
                       type="checkbox"
                       aria-label="全选"
                       checked={allOnPageSelected}
