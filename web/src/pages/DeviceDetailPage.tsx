@@ -39,6 +39,7 @@ import {
 import { FaultControlCard } from '../components/FaultControlCard'
 import { GbAlarmSimulator } from '../components/GbAlarmSimulator'
 import { ItcEventSimulator } from '../components/ItcEventSimulator'
+import { UniviewEventSimulator } from '../components/UniviewEventSimulator'
 import { SchemaForm } from '../components/SchemaForm'
 import { AppleSwitch, CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
 import {
@@ -58,6 +59,7 @@ import {
   parseItcAutoEvent,
   parseItcEvents,
   parseSchemaFields,
+  parseUniviewEvents,
 } from '../schema'
 
 type DetailTab = 'overview' | 'channels' | 'streams' | 'events' | 'control' | 'config' | 'raw'
@@ -363,6 +365,8 @@ export function DeviceDetailPage({
   const connectedPeers = parseConnectedPeers(details)
   const uniqueServerIps = Array.from(new Set(connectedPeers.map(p => p.ip)))
   const itcListeners = typeof detailObj?.alarm_listeners === 'number' ? detailObj.alarm_listeners : 0
+  const univiewEvents = parseUniviewEvents(details)
+  const univiewSubscribers = typeof detailObj?.event_subscriptions === 'number' ? detailObj.event_subscriptions : 0
   const itcChannels = typeof detailObj?.channels === 'number'
     ? detailObj.channels
     : typeof device.config?.channels === 'number'
@@ -375,7 +379,7 @@ export function DeviceDetailPage({
   const configEntries = formatConfigEntries(device.config)
   const controlActions = allActions.filter(a => ![CHANNEL_STATUS_ACTION, FAULT_ACTION, 'trigger_gb_alarm'].includes(a.id) && (
     device.driver !== 'itc_nettv' || !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
-  ))
+  ) && (device.driver !== 'uniview' || a.id !== 'trigger_uniview_event'))
   const hasControlTab = canControlFault || controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
 
   const tabs: Array<{ id: DetailTab; label: string; icon: ReactNode; badge?: string | number; badgeLive?: boolean }> = [
@@ -390,13 +394,17 @@ export function DeviceDetailPage({
       badge: activeStreams.length > 0 ? activeStreams.length : connectedPeers.length > 0 ? connectedPeers.length : undefined,
       badgeLive: activeStreams.length > 0,
     },
-    ...(device.driver === 'itc_nettv' || device.driver === 'gb28181'
+    ...(device.driver === 'itc_nettv' || device.driver === 'gb28181' || device.driver === 'uniview'
       ? [{
           id: 'events' as const,
           label: '事件模拟',
           icon: <BellRing size={14} />,
-          badge: itcAutoEvent?.enabled ? '自动' : itcListeners > 0 ? itcListeners : undefined,
-          badgeLive: Boolean(itcAutoEvent?.enabled || itcListeners > 0),
+          badge: itcAutoEvent?.enabled
+            ? '自动'
+            : device.driver === 'uniview'
+              ? univiewSubscribers > 0 ? univiewSubscribers : undefined
+              : itcListeners > 0 ? itcListeners : undefined,
+          badgeLive: Boolean(itcAutoEvent?.enabled || itcListeners > 0 || univiewSubscribers > 0),
         }]
       : []),
     ...(hasControlTab
@@ -864,6 +872,18 @@ export function DeviceDetailPage({
           listeners={itcListeners}
           autoEvent={itcAutoEvent}
           recentEvents={itcEvents}
+          onNotify={onNotify}
+          onTriggered={() => loadDevice(true)}
+        />
+      )}
+
+      {activeTab === 'events' && device.driver === 'uniview' && (
+        <UniviewEventSimulator
+          deviceId={device.id}
+          running={isRunningOrStarting}
+          channels={itcChannels}
+          subscribers={univiewSubscribers}
+          recentEvents={univiewEvents}
           onNotify={onNotify}
           onTriggered={() => loadDevice(true)}
         />

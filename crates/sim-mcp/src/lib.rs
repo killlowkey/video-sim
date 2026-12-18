@@ -85,16 +85,38 @@ struct SimulateGbAlarmInput {
 struct UniviewEventInput {
     /// Running Uniview device ID.
     id: String,
-    /// AlarmType for the Alarm notification; any nonempty vendor or custom event code.
+    /// LiteAPI 6.4 event key, notification path or AlarmType (call list_uniview_events to inspect all events), e.g. alarm, hat_detection, cross_line, people_count_area, heatmap.
     event_type: String,
     /// Device channel number (1-based; default 1).
+    #[serde(default)]
     channel: Option<u16>,
-    /// LAPI notification suffix (default Alarm), e.g. PeopleCount/LineRuleData.
-    notification: Option<String>,
-    /// Subscription Type bit index (0–31; default 1 for surveillance alarms).
-    category_bit: Option<u8>,
-    /// Custom JSON fields. The simulator fills Reference and, for Alarm, the basic alarm fields.
-    payload: Option<Map<String, Value>>,
+    /// Event field overrides (see get_uniview_event_schema), e.g. {"alarm_type":"ChefHatAlarm","source_name":"Kitchen"}.
+    #[serde(default)]
+    fields: Option<Map<String, Value>>,
+    /// Optional base64 JPEG snapshot attached to AlarmPicture / ImageList (up to 3 MiB decoded).
+    #[serde(default)]
+    image_base64: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListUniviewEventsInput {
+    /// Optional category filter: alarm, behavior, scene, statistics, structure, fire, heatmap.
+    #[serde(default)]
+    category: Option<String>,
+    /// Optional search keyword matching key, label, notification path or AlarmType.
+    #[serde(default)]
+    query: Option<String>,
+    /// Include full field schemas for every event (default false; use get_uniview_event_schema for one event).
+    #[serde(default)]
+    include_schemas: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetUniviewEventSchemaInput {
+    /// Event key, notification path or AlarmType (e.g. "hat_detection", "CrossLineDetection", "PeopleCount/LineRuleData").
+    event_type: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -476,7 +498,73 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Send one arbitrary Uniview LAPI event from a running uniview device to matching active subscriptions; returns per-subscriber delivery and acknowledgment results."
+        description = "List all Uniview LiteAPI V5.11 (6.4 事件) notification types, their HTTP paths, subscription Type bits and default AlarmTypes. Use get_uniview_event_schema to inspect fields of one event."
+    )]
+    fn list_uniview_events(
+        &self,
+        Parameters(input): Parameters<ListUniviewEventsInput>,
+    ) -> CallToolResult {
+        let mut catalog = sim_proto::uniview_event_catalog();
+        let cat_filter = input
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+            .map(str::to_ascii_lowercase);
+        let q_filter = input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        if let Some(obj) = catalog.as_object_mut() {
+            if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
+                events.retain(|ev| {
+                    if let Some(ref cat) = cat_filter
+                        && ev.get("category").and_then(Value::as_str) != Some(cat.as_str())
+                    {
+                        return false;
+                    }
+                    if let Some(ref q) = q_filter {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            ev.get("key").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("label").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("notification").and_then(Value::as_str).unwrap_or(""),
+                            ev.get("default_alarm_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        )
+                        .to_lowercase();
+                        return hay.contains(q);
+                    }
+                    true
+                });
+                let total = events.len();
+                obj.insert("total_events".into(), json!(total));
+            }
+            if !input.include_schemas {
+                obj.remove("schemas");
+            }
+        }
+        result("list_uniview_events", Ok(catalog))
+    }
+
+    #[tool(
+        description = "Get the field schema and defaults for one Uniview LiteAPI 6.4 event (by key, notification path or AlarmType)."
+    )]
+    fn get_uniview_event_schema(
+        &self,
+        Parameters(input): Parameters<GetUniviewEventSchemaInput>,
+    ) -> CallToolResult {
+        result(
+            "get_uniview_event_schema",
+            sim_proto::uniview_event_schema(&input.event_type).map_err(sim_engine::Error::from),
+        )
+    }
+
+    #[tool(
+        description = "Send one Uniview LiteAPI 6.4 event (alarm, hat/work clothes/sleep/off-duty/climb/fight/fall/loiter/fast-moving/telephone/smoking/reflective clothes/falling objects, cross-line, intrusion, people gathering, object left behind, people count area/line, structure, face, conflagration, temperature, heatmap) from a running uniview device to matching active subscriptions; returns per-subscriber delivery and acknowledgment results."
     )]
     async fn simulate_uniview_event(
         &self,
@@ -485,9 +573,8 @@ impl Simulator {
         let mut params = Map::from_iter([("event_type".into(), json!(input.event_type))]);
         for (key, value) in [
             ("channel", input.channel.map(|value| json!(value))),
-            ("notification", input.notification.map(Value::String)),
-            ("category_bit", input.category_bit.map(|value| json!(value))),
-            ("payload", input.payload.map(Value::Object)),
+            ("fields", input.fields.map(Value::Object)),
+            ("image_base64", input.image_base64.map(Value::String)),
         ] {
             if let Some(value) = value {
                 params.insert(key.into(), value);
@@ -557,13 +644,14 @@ fn server_info() -> ServerConfig {
     )
     .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
     .with_instructions(
-        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use simulate_uniview_event to send an arbitrary LAPI event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
+        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use list_uniview_events, get_uniview_event_schema and simulate_uniview_event to send any Uniview LiteAPI 6.4 event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
     )
 }
 
 const DEVICES_URI: &str = "videosim://devices";
 const DRIVERS_URI: &str = "videosim://drivers";
 const SDK_EVENTS_URI: &str = "videosim://sdk-events";
+const UNIVIEW_EVENTS_URI: &str = "videosim://uniview-events";
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Simulator {
@@ -580,6 +668,8 @@ impl ServerHandler for Simulator {
             Resource::new(DEVICES_URI, "Devices").with_mime_type("application/json"),
             Resource::new(DRIVERS_URI, "Drivers").with_mime_type("application/json"),
             Resource::new(SDK_EVENTS_URI, "ItcNetTVSDK Events (lib-msvc-new-1216)")
+                .with_mime_type("application/json"),
+            Resource::new(UNIVIEW_EVENTS_URI, "Uniview LiteAPI 6.4 Events (V5.11)")
                 .with_mime_type("application/json"),
         ]))
     }
@@ -598,6 +688,7 @@ impl ServerHandler for Simulator {
             ),
             DRIVERS_URI => json!(self.engine.drivers()),
             SDK_EVENTS_URI => sim_proto::itc_sdk_event_catalog(),
+            UNIVIEW_EVENTS_URI => sim_proto::uniview_event_catalog(),
             _ => return Err(ErrorData::invalid_params("Unknown resource", None)),
         };
         Ok(ReadResourceResult::new(vec![

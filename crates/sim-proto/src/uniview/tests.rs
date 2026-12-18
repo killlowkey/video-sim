@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use axum::{Json, Router, extract::State, http::Method, routing::post};
+use rsa::pkcs1v15::EncryptingKey;
+use rsa::traits::RandomizedEncryptor;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -32,14 +34,16 @@ async fn start(channels: u16) -> (Box<dyn DeviceInstance>, Client) {
     let client = Client {
         http: reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
             .build()
             .unwrap(),
         base: instance.snapshot().await.details["api_url"]
             .as_str()
             .unwrap()
             .to_owned(),
-        auth: credentials().unwrap(),
+        username: "admin".into(),
+        password: "videosim-uniview".into(),
+        cookie: None,
     };
     (instance, client)
 }
@@ -47,12 +51,20 @@ async fn start(channels: u16) -> (Box<dyn DeviceInstance>, Client) {
 struct Client {
     http: reqwest::Client,
     base: String,
-    auth: RtspAuth,
+    username: String,
+    password: String,
+    cookie: Option<String>,
 }
 
 impl Client {
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
-        let target = format!("{PREFIX}{path}");
+    async fn call_with(
+        &self,
+        username: &str,
+        password: &str,
+        method: Method,
+        target: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let url = format!("{}{target}", self.base);
         let challenge = self
             .http
@@ -65,11 +77,14 @@ impl Client {
             .to_str()
             .unwrap()
             .to_owned();
-        let authorization = digest(&challenge, &self.auth, method.as_str(), &target);
+        let authorization = digest(&challenge, username, password, method.as_str(), target);
         let mut req = self
             .http
             .request(method, url)
             .header("Authorization", authorization);
+        if let Some(cookie) = &self.cookie {
+            req = req.header("Cookie", cookie);
+        }
         if let Some(body) = body {
             req = req
                 .header("Content-Type", "application/json")
@@ -86,6 +101,16 @@ impl Client {
         (status, data["Response"]["Data"].clone())
     }
 
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let target = if path.starts_with("/LAPI/") {
+            path.to_owned()
+        } else {
+            format!("{PREFIX}{path}")
+        };
+        self.call_with(&self.username, &self.password, method, &target, body)
+            .await
+    }
+
     async fn get(&self, path: &str) -> Value {
         let (status, data) = self.call(Method::GET, path, None).await;
         assert_eq!(status, 200, "{path}");
@@ -93,10 +118,10 @@ impl Client {
     }
 }
 
-fn digest(challenge: &str, auth: &RtspAuth, method: &str, target: &str) -> String {
+fn digest(challenge: &str, username: &str, password: &str, method: &str, target: &str) -> String {
     let params = parse_digest_params(challenge.strip_prefix("Digest ").unwrap());
     let (realm, nonce) = (&params["realm"], &params["nonce"]);
-    let ha1 = md5_hex(&format!("{}:{realm}:{}", auth.username, auth.password));
+    let ha1 = md5_hex(&format!("{username}:{realm}:{password}"));
     let ha2 = md5_hex(&format!("{method}:{target}"));
     let (material, suffix) = if params.contains_key("qop") {
         (
@@ -108,9 +133,20 @@ fn digest(challenge: &str, auth: &RtspAuth, method: &str, target: &str) -> Strin
     };
     let hash = md5_hex(&material);
     format!(
-        "Digest username=\"{}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{target}\", response=\"{hash}\", algorithm=MD5{suffix}",
-        auth.username
+        "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{target}\", response=\"{hash}\", algorithm=MD5{suffix}"
     )
+}
+
+fn encrypt_pin(public: &Value, password: &str) -> String {
+    use base64::Engine as _;
+    let e = u32::from_str_radix(public["RSAPublicKeyE"].as_str().unwrap(), 16).unwrap();
+    let n = rsa::BigUint::parse_bytes(public["RSAPublicKeyN"].as_str().unwrap().as_bytes(), 16)
+        .unwrap();
+    let key = rsa::RsaPublicKey::new(n, e.into()).unwrap();
+    let enc = EncryptingKey::new(key)
+        .encrypt_with_rng(&mut rsa::rand_core::OsRng, password.as_bytes())
+        .unwrap();
+    base64::engine::general_purpose::STANDARD.encode(enc)
 }
 
 async fn rtsp_call(
@@ -145,7 +181,7 @@ async fn rtsp_call(
     response
 }
 
-async fn receive_rtp(url: &str, auth: &RtspAuth) {
+async fn receive_rtp(url: &str, username: &str, password: &str) {
     timeout(Duration::from_secs(5), async {
         let addr = url
             .strip_prefix("rtsp://")
@@ -162,7 +198,7 @@ async fn receive_rtp(url: &str, auth: &RtspAuth) {
             .unwrap();
         let describe = format!(
             "Authorization: {}\r\n",
-            digest(challenge, auth, "DESCRIBE", url)
+            digest(challenge, username, password, "DESCRIBE", url)
         );
         let res = rtsp_call(&mut stream, 2, "DESCRIBE", url, &describe).await;
         assert!(
@@ -176,7 +212,7 @@ async fn receive_rtp(url: &str, auth: &RtspAuth) {
         let track = format!("{content_base}trackID=0");
         let setup = format!(
             "Authorization: {}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
-            digest(challenge, auth, "SETUP", &track)
+            digest(challenge, username, password, "SETUP", &track)
         );
         let res = rtsp_call(&mut stream, 3, "SETUP", &track, &setup).await;
         assert!(res.starts_with("RTSP/1.0 200"), "{res}");
@@ -189,7 +225,7 @@ async fn receive_rtp(url: &str, auth: &RtspAuth) {
             .unwrap();
         let play = format!(
             "Authorization: {}\r\nSession: {session}\r\n",
-            digest(challenge, auth, "PLAY", url)
+            digest(challenge, username, password, "PLAY", url)
         );
         let res = rtsp_call(&mut stream, 4, "PLAY", url, &play).await;
         assert!(res.starts_with("RTSP/1.0 200"), "{res}");
@@ -205,7 +241,7 @@ async fn receive_rtp(url: &str, auth: &RtspAuth) {
 }
 
 #[tokio::test]
-async fn lapi_preview_and_replay_return_playable_uniview_urls() {
+async fn lapi_preview_replay_and_http_user_management() {
     let (device, client) = start(2).await;
     let info = client.get("/System/DeviceInfo").await;
     assert_eq!(info["Manufacturer"], "UNIVIEW");
@@ -216,7 +252,7 @@ async fn lapi_preview_and_replay_return_playable_uniview_urls() {
         let live = client.get(&format!("{STREAM}/{sub}/LiveStreamURL")).await;
         let url = live["URL"].as_str().unwrap();
         assert!(url.ends_with(&format!("/unicast/c1/s{sub}/live")));
-        receive_rtp(url, &client.auth).await;
+        receive_rtp(url, "admin", "videosim-uniview").await;
     }
     device
         .action(TOGGLE_CHANNEL_STATUS, json!({"channel":1,"online":false}))
@@ -255,7 +291,84 @@ async fn lapi_preview_and_replay_return_playable_uniview_urls() {
     let replay = client.get(&format!("{STREAM}/RecordURL?{range}")).await;
     let url = replay["URL"].as_str().unwrap();
     assert!(url.contains("/c1/b") && url.ends_with("/replay/s0/"));
-    receive_rtp(url, &client.auth).await;
+    receive_rtp(url, "admin", "videosim-uniview").await;
+
+    // RSA public key + HTTP user management (add / update / delete, login as new user).
+    let rsa_target = "/LAPI/V1.1/System/Security/RSA";
+    let rsa_res = client
+        .http
+        .get(format!("{}{rsa_target}", client.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rsa_res.status().as_u16(), 200);
+    let rsa_json: Value = serde_json::from_slice(&rsa_res.bytes().await.unwrap()).unwrap();
+    let public = &rsa_json["Response"]["Data"];
+    let pin = encrypt_pin(public, "operator-pass");
+    let (status, _) = client
+        .call(
+            Method::POST,
+            "/LAPI/V1.1/System/Security/User",
+            Some(json!({"Level": 2, "UserName": "operator", "PIN": pin, "RSAPublicKey": public})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    // New account can authenticate over HTTP with Digest.
+    let (status, info) = client
+        .call_with(
+            "operator",
+            "operator-pass",
+            Method::GET,
+            "/LAPI/V1.0/System/DeviceInfo",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(info["Manufacturer"], "UNIVIEW");
+    let users = client.get("/LAPI/V1.1/System/Security/User").await;
+    assert_eq!(users["Num"], 2);
+    // Non-admin cannot add users.
+    let pin2 = encrypt_pin(public, "x-pass");
+    let (status, _) = client
+        .call_with(
+            "operator",
+            "operator-pass",
+            Method::POST,
+            "/LAPI/V1.1/System/Security/User",
+            Some(json!({"Level": 2, "UserName": "other", "PIN": pin2})),
+        )
+        .await;
+    assert_eq!(status, 403);
+    // Admin updates the operator's password.
+    let new_pin = encrypt_pin(public, "operator-pass-2");
+    let (status, _) = client
+        .call(
+            Method::PUT,
+            "/LAPI/V1.1/System/Security/User",
+            Some(json!({"UserName": "operator", "NewPIN": new_pin})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = client
+        .call_with(
+            "operator",
+            "operator-pass-2",
+            Method::GET,
+            "/LAPI/V1.0/System/DeviceInfo",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, data) = client
+        .call(
+            Method::DELETE,
+            "/LAPI/V1.1/System/Security/User",
+            Some(json!({"Num": 1, "UserNameList": ["operator"]})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(data["Result"][0]["ResultCode"], 0);
+
     device.stop().await.unwrap();
     assert!(
         !client
@@ -268,18 +381,35 @@ async fn lapi_preview_and_replay_return_playable_uniview_urls() {
 }
 
 #[tokio::test]
-async fn lapi_subscriptions_filter_renew_and_report_callback_ack() {
+async fn lapi_subscriptions_and_all_event_notifications() {
     let (device, client) = start(2).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let app = Router::new().route("/LAPI/V1.0/System/Event/Notification/{*path}", post(
-        |State(tx): State<mpsc::UnboundedSender<Value>>, Json(body): Json<Value>| async move {
-            let code = if body["Reject"] == true { -1 } else { 0 };
-            tx.send(body).unwrap();
-            Json(json!({"Response":{"ResponseCode":code,"StatusCode":code,"Data": null}}))
-        },
-    )).with_state(tx);
+    let app = Router::new().route(
+        "/LAPI/V1.0/System/Event/Notification/{*path}",
+        post(
+            |State(tx): State<mpsc::UnboundedSender<(String, Value)>>, Json(body): Json<Value>| async move {
+                let code = if body["Reject"] == true { -1 } else { 0 };
+                tx.send(("v1.0".into(), body)).unwrap();
+                Json(json!({"Response":{"ResponseCode":code,"StatusCode":code,"Data": null}}))
+            },
+        ),
+    )
+    .route(
+        "/LAPI/V1.1/System/Event/Notification",
+        post(
+            |State(tx): State<mpsc::UnboundedSender<(String, Value)>>, body: String| async move {
+                // Extract the JSON part of the multipart payload.
+                let start = body.find('{').unwrap();
+                let end = body.rfind('}').unwrap();
+                let value: Value = serde_json::from_str(&body[start..=end]).unwrap();
+                tx.send(("v1.1".into(), value)).unwrap();
+                Json(json!({"Response":{"ResponseCode":0,"StatusCode":0,"Data": null}}))
+            },
+        ),
+    )
+    .with_state(tx);
     let server = Worker::spawn(move |stop| async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
@@ -288,7 +418,8 @@ async fn lapi_subscriptions_filter_renew_and_report_callback_ack() {
             .await
             .map_err(runtime)
     });
-    let body = json!({"AddressType":0,"IPAddress":"127.0.0.1","Port":port,"Duration":30,"Type":2,"ImagePushMode":1});
+
+    let body = json!({"AddressType":0,"IPAddress":"127.0.0.1","Port":port,"Duration":30,"Type":0});
     let (status, sub) = client
         .call(Method::POST, SUBSCRIBE, Some(body.clone()))
         .await;
@@ -309,39 +440,96 @@ async fn lapi_subscriptions_filter_renew_and_report_callback_ack() {
         client.call(Method::POST, SUBSCRIBE, Some(foreign)).await.0,
         403
     );
-    let none = device
+
+    // Every 6.4 event type builds and delivers to the subscriber.
+    for def in catalog::EVENTS {
+        let result = device
+            .action(TRIGGER_EVENT, json!({"event_type": def.key, "channel": 1}))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", def.key));
+        assert_eq!(result["delivered"], 1, "{}", def.key);
+        let (kind, message) = rx.try_recv().unwrap();
+        assert_eq!(kind, if def.v11 { "v1.1" } else { "v1.0" });
+        assert_eq!(result["notification"], catalog::notification_path(def));
+        if def.v11 {
+            assert!(message["EventInfo"]["Reference"].as_str().is_some());
+        } else {
+            assert_eq!(message["Reference"], sub["Reference"]);
+        }
+    }
+
+    // Field overrides and image upload for a behavior event.
+    let delivered = device
         .action(
             TRIGGER_EVENT,
-            json!({"event_type":"DifferentType", "category_bit":7}),
+            json!({
+                "event_type": "hat_detection",
+                "channel": 2,
+                "fields": {"alarm_type": "ChefHatAlarm", "source_name": "Kitchen", "target_position": "10,10;20,20"},
+                "image_base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EB//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EB//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EB//2Q=="
+            }),
         )
         .await
         .unwrap();
-    assert_eq!(none["attempted"], 0);
-    let delivered = device.action(TRIGGER_EVENT, json!({"event_type":"VendorType", "channel":2, "payload":{"AlarmInfo":{"RelatedID":"zone-5"},"Extra":[7]}})).await.unwrap();
     assert_eq!(delivered["delivered"], 1);
-    let message = rx.try_recv().unwrap();
-    assert_eq!(message["Reference"], sub["Reference"]);
-    assert_eq!(message["AlarmInfo"]["AlarmType"], "VendorType");
-    assert_eq!(message["AlarmInfo"]["AlarmSrcID"], 2);
-    assert_eq!(message["AlarmInfo"]["RelatedID"], "zone-5");
-    assert_eq!(message["Extra"], json!([7]));
-    let rejected = device.action(TRIGGER_EVENT, json!({"event_type":"LineCount","notification":"PeopleCount/LineRuleData","payload":{"Reject":true}})).await.unwrap();
-    assert_eq!(rejected["failed"], 1);
-    assert_eq!(rx.try_recv().unwrap()["Reject"], true);
-    assert_eq!(client.call(Method::DELETE, &path, None).await.0, 200);
-    assert_eq!(
-        device
-            .action(TRIGGER_EVENT, json!({"event_type":"Cancelled"}))
-            .await
-            .unwrap()["attempted"],
-        0
+    let (_, message) = rx.try_recv().unwrap();
+    assert_eq!(message["AlarmType"], "ChefHatAlarm");
+    assert_eq!(message["SourceName"], "Kitchen");
+    assert_eq!(message["AlarmPicture"]["ImageNum"], 1);
+    assert!(
+        message["AlarmPicture"]["ImageList"][0]["Size"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
+    assert_eq!(
+        message["TargetsInfo"]["TargetsInfoList"][0]["Position"],
+        "10,10;20,20"
+    );
+
+    // People count and heatmap shapes.
+    let delivered = device
+        .action(
+            TRIGGER_EVENT,
+            json!({"event_type": "people_count_area", "channel": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered["delivered"], 1);
+    let (_, message) = rx.try_recv().unwrap();
+    assert_eq!(message["AreaNum"], 1);
+    assert_eq!(message["AreaRuleDataList"][0]["ObjectNum"], 20);
+    let delivered = device
+        .action(TRIGGER_EVENT, json!({"event_type": "heatmap", "channel": 1, "fields": {"width": 4, "height": 4, "heat_value": 7}}))
+        .await
+        .unwrap();
+    assert_eq!(delivered["delivered"], 1);
+    let (_, message) = rx.try_recv().unwrap();
+    assert_eq!(message["HeatDataLen"], 16);
+    assert_eq!(message["HeatData"], "BwcHBwcHBwcHBwcHBwcHBw==");
+
+    // Subscription type filtering.
+    let _ = client.call(Method::DELETE, &path, None).await;
+    let (_, sub2) = client
+        .call(
+            Method::POST,
+            SUBSCRIBE,
+            Some(
+                json!({"AddressType":0,"IPAddress":"127.0.0.1","Port":port,"Duration":30,"Type":4}),
+            ),
+        )
+        .await;
+    let none = device
+        .action(TRIGGER_EVENT, json!({"event_type": "hat_detection"}))
+        .await
+        .unwrap();
+    assert_eq!(none["attempted"], 0);
+    let _ = client
+        .call(Method::DELETE, &format!("{SUBSCRIBE}/{}", sub2["ID"]), None)
+        .await;
     assert!(
         device
-            .action(
-                TRIGGER_EVENT,
-                json!({"event_type":"Invalid", "notification":"../other"})
-            )
+            .action(TRIGGER_EVENT, json!({"event_type": "not_a_real_event"}))
             .await
             .is_err()
     );

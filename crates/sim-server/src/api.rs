@@ -83,6 +83,7 @@ pub fn routes(state: ApiState) -> Router {
             }),
         )
         .route("/api/v1/sdk/itc/events", get(sdk_itc_events))
+        .route("/api/v1/sdk/uniview/events", get(sdk_uniview_events))
         .route("/api/v1/mcp/info", get(get_mcp_info))
         .route("/api/v1/mcp/settings", put(put_mcp_settings))
         .route("/api/v1/drivers", get(drivers))
@@ -168,6 +169,10 @@ async fn drivers(State(state): State<ApiState>) -> Json<Vec<DriverDescriptor>> {
 
 async fn sdk_itc_events() -> Json<Value> {
     Json(sim_proto::itc_sdk_event_catalog())
+}
+
+async fn sdk_uniview_events() -> Json<Value> {
+    Json(sim_proto::uniview_event_catalog())
 }
 
 async fn list(

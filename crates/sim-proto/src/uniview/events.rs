@@ -1,3 +1,6 @@
+//! Uniview LAPI event subscriptions (POST/PUT/DELETE /LAPI/V1.0/System/Event/Subscription)
+//! and callback delivery with acknowledgment parsing.
+
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
@@ -6,32 +9,24 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sim_sdk::DriverError;
 use tokio::task::JoinSet;
 
-use super::lapi::{Lapi, LapiError, now_secs};
-use crate::{config, runtime};
+use super::lapi::{LapiError, now_secs};
+use crate::runtime;
 
 const MAX_SUBSCRIPTIONS: usize = 16;
-const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_ACK_BYTES: usize = 8192;
-const NOTIFICATION_BASE: &str = "/LAPI/V1.0/System/Event/Notification";
 
 #[derive(Clone)]
-struct Subscription {
-    id: u64,
-    target: SocketAddrV4,
-    owner: IpAddr,
-    reference: String,
-    expires: u64,
-    mask: u32,
-}
-
-impl Subscription {
-    fn response(&self, now: u64) -> Value {
-        json!({"ID": self.id, "Reference": self.reference, "CurrentTime": now, "TerminationTime": self.expires})
-    }
+pub(super) struct Subscription {
+    pub(super) id: u64,
+    pub(super) target: SocketAddrV4,
+    pub(super) owner: IpAddr,
+    pub(super) expires: u64,
+    pub(super) mask: u32,
+    pub(super) reference: String,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +39,8 @@ pub(super) struct Subscribe {
     duration: u64,
     #[serde(rename = "Type", default)]
     mask: u32,
+    #[serde(default)]
+    image_push_mode: u8,
 }
 
 #[derive(Deserialize)]
@@ -92,13 +89,11 @@ impl Events {
         })
     }
 
-    pub(super) fn count(&self) -> usize {
-        self.subscribers
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|sub| sub.expires > now_secs())
-            .count()
+    pub(super) fn active(&self) -> Vec<Subscription> {
+        let now = now_secs();
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain(|_, sub| sub.expires > now);
+        subs.values().cloned().collect()
     }
 
     pub(super) fn subscribe(
@@ -112,13 +107,14 @@ impl Events {
         if input.address_type != 0 || !valid_target(target) {
             return Err(LapiError::bad("Invalid IPv4 callback address"));
         }
+        if input.image_push_mode > 2 {
+            return Err(LapiError::bad("Invalid ImagePushMode"));
+        }
+        let _ = input.image_push_mode;
         // A subscriber cannot use the simulator to reach a third-party host unless the
         // operator has allowlisted that exact socket address outside the simulator API.
         if owner != IpAddr::V4(input.ip_address) && !self.allowed.contains(&target) {
-            return Err(LapiError(
-                StatusCode::FORBIDDEN,
-                "Callback target not allowed",
-            ));
+            return Err(LapiError::forbidden("Callback target not allowed"));
         }
         let now = now_secs();
         let expires = expiration(now, input.duration)?;
@@ -139,7 +135,12 @@ impl Events {
             mask: input.mask,
             reference: format!("{host}:{port}/Subscription/Subscribers/{id}"),
         };
-        let response = sub.response(now);
+        let response = json!({
+            "ID": sub.id,
+            "Reference": sub.reference,
+            "CurrentTime": now,
+            "TerminationTime": sub.expires,
+        });
         subs.insert(id, sub);
         Ok(response)
     }
@@ -155,24 +156,37 @@ impl Events {
             return Err(LapiError::bad("Invalid subscription reference"));
         }
         sub.expires = expiration(now, input.duration)?;
-        Ok(sub.response(now))
+        Ok(json!({
+            "ID": sub.id,
+            "Reference": sub.reference,
+            "CurrentTime": now,
+            "TerminationTime": sub.expires,
+        }))
     }
 
     pub(super) fn cancel(&self, owner: IpAddr, id: u64) -> Result<Value, LapiError> {
+        let now = now_secs();
         let mut subs = self.subscribers.lock().unwrap();
-        if !subs
+        let matches_owner = subs
             .get(&id)
-            .is_some_and(|s| s.expires > now_secs() && s.owner == owner)
-        {
+            .is_some_and(|s| s.expires > now && s.owner == owner);
+        if !matches_owner {
             return Err(LapiError::not_found());
         }
         subs.remove(&id);
         Ok(json!({}))
     }
 
-    async fn deliver(&self, bit: u8, path: &str, payload: Map<String, Value>) -> Vec<Value> {
+    /// Deliver one already-built notification to matching subscribers.
+    pub(super) async fn deliver_built(
+        &self,
+        bit: u8,
+        path: &str,
+        v11: bool,
+        payload: &Value,
+    ) -> Vec<Value> {
         let now = now_secs();
-        let subscribers: Vec<_> = {
+        let subscribers: Vec<Subscription> = {
             let mut subs = self.subscribers.lock().unwrap();
             subs.retain(|_, sub| sub.expires > now);
             subs.values()
@@ -183,21 +197,26 @@ impl Events {
         let mut jobs = JoinSet::new();
         for sub in subscribers {
             let client = self.http.clone();
-            let url = format!("http://{}{NOTIFICATION_BASE}/{path}", sub.target);
-            let mut payload = payload.clone();
-            payload.insert("Reference".into(), json!(sub.reference));
+            let path = path.to_owned();
+            let mut value = payload.clone();
+            if v11 {
+                if let Some(info) = value.get_mut("EventInfo").and_then(Value::as_object_mut) {
+                    info.insert("Reference".into(), json!(sub.reference));
+                }
+            } else if let Some(obj) = value.as_object_mut() {
+                obj.entry("Reference").or_insert(json!(sub.reference));
+            }
+            let url = format!("http://{}{path}", sub.target);
+            let multipart = v11;
+            let id = sub.id;
             jobs.spawn(async move {
-                let error = match client
-                    .post(url)
-                    .header("Content-Type", "application/json")
-                    .body(Value::Object(payload).to_string())
-                    .send()
-                    .await
-                {
-                    Ok(response) => acknowledge(response).await.err(),
-                    Err(_) => Some("callback connection failed or timed out"),
+                let body = value.to_string().into_bytes();
+                let error = if multipart {
+                    send_multipart(&client, &url, body).await.err()
+                } else {
+                    send_json(&client, &url, body).await.err()
                 };
-                json!({"subscription_id": sub.id, "delivered": error.is_none(), "error": error})
+                json!({"subscription_id": id, "delivered": error.is_none(), "error": error})
             });
         }
         let mut deliveries = Vec::new();
@@ -212,6 +231,46 @@ impl Events {
         deliveries.sort_by_key(|d| d["subscription_id"].as_u64());
         deliveries
     }
+}
+
+async fn send_json(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<(), &'static str> {
+    let response = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "callback connection failed or timed out")?;
+    acknowledge(response).await
+}
+
+async fn send_multipart(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+) -> Result<(), &'static str> {
+    let boundary = "videosim-uniview-boundary";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"_eventType\"\r\nContent-Type: text/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    payload.extend_from_slice(&body);
+    payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let response = client
+        .post(url)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(payload)
+        .send()
+        .await
+        .map_err(|_| "callback connection failed or timed out")?;
+    acknowledge(response).await
 }
 
 fn valid_target(target: SocketAddrV4) -> bool {
@@ -250,101 +309,5 @@ async fn acknowledge(mut response: reqwest::Response) -> Result<(), &'static str
         Ok(())
     } else {
         Err("callback rejected the event")
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Trigger {
-    event_type: String,
-    #[serde(default = "first_channel")]
-    channel: u16,
-    #[serde(default = "alarm_path")]
-    notification: String,
-    #[serde(default = "business_bit")]
-    category_bit: u8,
-    payload: Option<Map<String, Value>>,
-    payload_json: Option<String>,
-}
-
-fn first_channel() -> u16 {
-    1
-}
-fn alarm_path() -> String {
-    "Alarm".into()
-}
-fn business_bit() -> u8 {
-    1
-}
-
-impl Lapi {
-    pub(super) async fn trigger_event(&self, params: Value) -> Result<Value, DriverError> {
-        let input: Trigger = config(&params)?;
-        let event_type = input.event_type.trim();
-        let path = input.notification.as_str();
-        if event_type.is_empty()
-            || event_type.len() > 128
-            || event_type.chars().any(char::is_control)
-            || !(1..=self.channels).contains(&input.channel)
-            || input.category_bit > 31
-            || path.len() > 128
-            || !path.split('/').all(|segment| {
-                !segment.is_empty()
-                    && segment
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            })
-        {
-            return Err(DriverError::Invalid(
-                "宇视事件类型、通道号、通知路径后缀或订阅类型位无效".into(),
-            ));
-        }
-        let mut payload = match (input.payload, input.payload_json) {
-            (Some(payload), None) => payload,
-            (None, Some(raw)) if raw.len() <= MAX_EVENT_BYTES => serde_json::from_str(&raw)
-                .map_err(|_| DriverError::Invalid("附加字段须为 JSON 对象".into()))?,
-            (None, None) => Map::new(),
-            _ => {
-                return Err(DriverError::Invalid(
-                    "请只提供一种附加字段格式，大小不得超过 1 MiB".into(),
-                ));
-            }
-        };
-        payload.remove("Reference");
-        if path == "Alarm" {
-            let alarm = payload
-                .entry("AlarmInfo")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| DriverError::Invalid("AlarmInfo 须为 JSON 对象".into()))?;
-            alarm.insert("AlarmType".into(), json!(event_type));
-            alarm.insert("AlarmSrcID".into(), json!(input.channel));
-            alarm
-                .entry("DeviceID")
-                .or_insert_with(|| json!(self.serial));
-            alarm.entry("RelatedID").or_insert_with(|| json!(""));
-            alarm.entry("AlarmSrcType").or_insert_with(|| json!(1));
-            alarm
-                .entry("TimeStamp")
-                .or_insert_with(|| json!(now_secs()));
-            payload
-                .entry("RelatedObjects")
-                .or_insert_with(|| json!({"ObjectNum": 0, "ObjectList": []}));
-        }
-        if serde_json::to_vec(&payload).map_err(runtime)?.len() > MAX_EVENT_BYTES {
-            return Err(DriverError::Invalid("宇视事件内容不得超过 1 MiB".into()));
-        }
-        let deliveries = self
-            .event_state
-            .deliver(input.category_bit, path, payload)
-            .await;
-        let delivered = deliveries.iter().filter(|d| d["delivered"] == true).count();
-        self.events_sent
-            .fetch_add(delivered as u64, Ordering::Relaxed);
-        Ok(
-            json!({"event_type": event_type, "channel": input.channel, "notification": path,
-            "attempted": deliveries.len(), "delivered": delivered,
-            "failed": deliveries.len() - delivered, "deliveries": deliveries}),
-        )
     }
 }

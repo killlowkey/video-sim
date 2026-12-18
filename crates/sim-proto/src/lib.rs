@@ -51,6 +51,7 @@ use tokio::time::timeout;
 
 pub use gb28181::{gb_settings_from_env, validate_gb_settings};
 pub use itc_events::{itc_sdk_event_catalog, itc_sdk_event_schema};
+pub use uniview::{uniview_event_catalog, uniview_event_schema};
 
 /// Built-in driver implementations with default in-memory context (used in unit tests).
 pub fn drivers() -> Vec<Arc<dyn ProtocolDriver>> {

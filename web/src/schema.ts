@@ -11,6 +11,7 @@ import {
   type ItcAutoEventStatus,
   type ItcEventRecord,
   type JsonObject,
+  type UniviewEventRecord,
 } from './api'
 
 export type FieldKind = 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'object' | 'media'
@@ -389,6 +390,9 @@ export function parseSchemaFields(
     if (driverId === 'itc_nettv' && key === 'port') {
       placeholder = '自动'
     }
+    if (driverId === 'uniview' && key === 'port') {
+      placeholder = '自动'
+    }
 
     return {
       key,
@@ -396,7 +400,9 @@ export function parseSchemaFields(
         ? 'ONVIF 端口'
         : driverId === 'itc_nettv' && key === 'port'
           ? 'SDK 端口'
-          : (meta?.label ?? title ?? key),
+          : driverId === 'uniview' && key === 'port'
+            ? 'HTTP 端口'
+            : (meta?.label ?? title ?? key),
       kind,
       required: requiredSet.has(key),
       placeholder,
@@ -787,6 +793,17 @@ export function parseItcAutoEvent(details: unknown): ItcAutoEventStatus | undefi
     max_count: typeof raw.max_count === 'number' ? raw.max_count : 0,
     sent_count: typeof raw.sent_count === 'number' ? raw.sent_count : 0,
   }
+}
+
+export function parseUniviewEvents(details: unknown): UniviewEventRecord[] {
+  if (!isObject(details) || !Array.isArray(details.recent_events)) return []
+  return details.recent_events.filter((item): item is UniviewEventRecord => (
+    isObject(item)
+    && typeof item.seq === 'number'
+    && typeof item.event_type === 'string'
+    && typeof item.label === 'string'
+    && typeof item.notification === 'string'
+  ))
 }
 
 export function parseConnectedPeers(details: unknown): ConnectedPeer[] {

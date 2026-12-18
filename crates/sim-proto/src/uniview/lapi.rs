@@ -1,28 +1,40 @@
+//! Uniview LAPI (LiteAPI V5.11) device simulator: HTTP Digest authentication with
+//! RSA-encrypted user management, embedded RTSP live/replay, recording query,
+//! event subscriptions and all 6.4 event notifications.
+
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, RwLock, atomic::AtomicU64};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
-    extract::{ConnectInfo, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use rsa::pkcs1v15::DecryptingKey;
+use rsa::traits::{Decryptor, PublicKeyParts};
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use sim_sdk::{DriverError, PlatformSettings};
 use tokio::{net::TcpListener, sync::oneshot};
 
+use super::catalog::{self, BuildCtx, Built, EventDef};
 use super::events::{Events, Renew, Subscribe};
 use crate::calendar::{days_from_civil, days_in_month};
-use crate::rtsp::{RtspAuth, RtspChannelStatus, md5_hex, parse_digest_params};
+use crate::itc_events::{base64_decode, base64_encode};
+use crate::rtsp::{RtspChannelStatus, md5_hex, parse_digest_params};
 use crate::{now_unix_ms, runtime};
 
-const LAPI: &str = "/LAPI/V1.0/";
+const LAPI: &str = "/LAPI/";
 const REALM: &str = "Uniview";
 const SECS_PER_DAY: u64 = 86400;
 const RECORD_TYPE: u32 = 128;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const NONCE_TTL: Duration = Duration::from_secs(3600);
 
 pub(super) struct Lapi {
     pub(super) name: String,
@@ -34,10 +46,34 @@ pub(super) struct Lapi {
     pub(super) channels: u16,
     pub(super) online: RtspChannelStatus,
     pub(super) platform: Arc<RwLock<PlatformSettings>>,
-    pub(super) auth: RtspAuth,
-    pub(super) nonce_key: uuid::Uuid,
+    pub(super) users: Mutex<BTreeMap<String, UserAccount>>,
+    pub(super) nonces: Mutex<BTreeMap<String, Instant>>,
+    pub(super) rsa: RsaPrivateKey,
     pub(super) event_state: Events,
     pub(super) events_sent: AtomicU64,
+    pub(super) event_seq: AtomicU64,
+    pub(super) recent_events: Mutex<Vec<RecentEvent>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct UserAccount {
+    pub(super) level: u8,
+    pub(super) password: String,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct RecentEvent {
+    pub(super) seq: u64,
+    pub(super) event_type: String,
+    pub(super) label: String,
+    pub(super) notification: String,
+    pub(super) alarm_type: String,
+    pub(super) channel: u16,
+    pub(super) delivered: usize,
+    pub(super) failed: usize,
+    pub(super) timestamp_ms: u64,
+    pub(super) has_image: bool,
+    pub(super) payload_preview: Value,
 }
 
 pub(super) struct LapiError(pub(super) StatusCode, pub(super) &'static str);
@@ -49,117 +85,59 @@ impl LapiError {
     pub(super) fn not_found() -> Self {
         Self(StatusCode::NOT_FOUND, "Not found")
     }
+    pub(super) fn unauthorized() -> Self {
+        Self(StatusCode::UNAUTHORIZED, "Unauthorized")
+    }
+    pub(super) fn forbidden(message: &'static str) -> Self {
+        Self(StatusCode::FORBIDDEN, message)
+    }
+    pub(super) fn conflict(message: &'static str) -> Self {
+        Self(StatusCode::CONFLICT, message)
+    }
 }
 
 pub(super) fn now_secs() -> u64 {
     now_unix_ms() / 1000
 }
 
-pub(super) async fn serve(
-    listener: TcpListener,
-    state: Arc<Lapi>,
-    stop: oneshot::Receiver<()>,
-) -> Result<(), DriverError> {
-    let app = Router::new().fallback(handle).with_state(state);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = stop.await;
-    })
-    .await
-    .map_err(runtime)
-}
-
-async fn handle(
-    State(state): State<Arc<Lapi>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
-) -> Response {
-    let target = request
-        .uri()
-        .path_and_query()
-        .map_or(request.uri().path(), |p| p.as_str())
-        .to_owned();
-    let bucket = now_secs() / 300;
-    if !state.authorized(request.headers(), request.method(), &target, bucket) {
-        let mut response = envelope(
-            &target,
-            Err(LapiError(StatusCode::UNAUTHORIZED, "Unauthorized")),
-        );
-        let challenge = format!(
-            "Digest realm=\"{REALM}\", nonce=\"{}\", algorithm=MD5, qop=\"auth\"",
-            state.nonce(bucket)
-        );
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_str(&challenge).expect("static digest header with hex nonce"),
-        );
-        return response;
-    }
-    let host = state.host(Some(request.headers()));
-    envelope(&target, state.dispatch(peer, &host, request).await)
-}
-
-fn envelope(target: &str, result: Result<Value, LapiError>) -> Response {
-    let (status, code, message, data) = match result {
-        Ok(data) => (StatusCode::OK, 0, "Succeed", data),
-        Err(LapiError(status, message)) => (status, -1, message, json!({})),
-    };
-    (
-        status,
-        Json(
-            json!({"Response": {"ResponseURL": target, "ResponseCode": code,
-        "ResponseString": message, "StatusCode": code, "Data": data}}),
-        ),
-    )
-        .into_response()
-}
-
 impl Lapi {
-    fn nonce(&self, bucket: u64) -> String {
-        md5_hex(&format!("{}:{bucket}", self.nonce_key))
-    }
-
-    fn authorized(&self, headers: &HeaderMap, method: &Method, target: &str, bucket: u64) -> bool {
-        let Some(raw) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Digest "))
-        else {
-            return false;
-        };
-        let params = parse_digest_params(raw);
-        let field = |key| params.get(key).map(String::as_str).unwrap_or_default();
-        let nonce = field("nonce");
-        let nc = field("nc");
-        let cnonce = field("cnonce");
-        if field("username") != self.auth.username
-            || field("realm") != REALM
-            || field("uri") != target
-            || (nonce != self.nonce(bucket) && nonce != self.nonce(bucket.saturating_sub(1)))
-            || field("qop") != "auth"
-            || nc.len() != 8
-            || u32::from_str_radix(nc, 16).unwrap_or(0) == 0
-            || cnonce.is_empty()
-            || !matches!(field("algorithm"), "" | "MD5")
-        {
-            return false;
-        }
-        let ha1 = md5_hex(&format!(
-            "{}:{REALM}:{}",
-            self.auth.username, self.auth.password
-        ));
-        let ha2 = md5_hex(&format!("{method}:{target}"));
-        let expected = md5_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"));
-        let actual = field("response");
-        actual.len() == expected.len()
-            && actual
-                .bytes()
-                .zip(expected.bytes())
-                .fold(0u8, |diff, (a, b)| diff | (a.to_ascii_lowercase() ^ b))
-                == 0
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        name: String,
+        serial: String,
+        port: u16,
+        rtsp_port: u16,
+        bind_ip: Ipv4Addr,
+        record_days: u32,
+        channels: u16,
+        online: RtspChannelStatus,
+        platform: Arc<RwLock<PlatformSettings>>,
+        event_state: Events,
+        username: String,
+        password: String,
+    ) -> Result<Self, DriverError> {
+        let rsa = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
+            .map_err(|e| DriverError::Runtime(format!("生成 RSA 密钥失败: {e}")))?;
+        let mut users = BTreeMap::new();
+        users.insert(username, UserAccount { level: 0, password });
+        Ok(Self {
+            name,
+            serial,
+            port,
+            rtsp_port,
+            bind_ip,
+            record_days,
+            channels,
+            online,
+            platform,
+            users: Mutex::new(users),
+            nonces: Mutex::new(BTreeMap::new()),
+            rsa,
+            event_state,
+            events_sent: AtomicU64::new(0),
+            event_seq: AtomicU64::new(1),
+            recent_events: Mutex::new(Vec::new()),
+        })
     }
 
     pub(super) fn host(&self, headers: Option<&HeaderMap>) -> String {
@@ -199,118 +177,91 @@ impl Lapi {
         )
     }
 
-    async fn dispatch(
-        &self,
-        peer: SocketAddr,
-        host: &str,
-        request: Request,
-    ) -> Result<Value, LapiError> {
-        let uri = request.uri();
-        let path = uri
-            .path()
-            .strip_prefix(LAPI)
-            .ok_or_else(LapiError::not_found)?;
-        let parts: Vec<_> = path.split('/').collect();
-        match (request.method(), parts.as_slice()) {
-            (&Method::GET, ["System", "DeviceInfo"]) => Ok(json!({
-                "ID": 0, "DeviceType": 1, "DeviceCode": 0, "DeviceName": self.name,
-                "DeviceModel": "VideoSim-NVR", "SerialNumber": self.serial, "Manufacturer": "UNIVIEW",
-                "FirmwareVersion": env!("CARGO_PKG_VERSION"), "HardwareID": "", "UbootVersion": "",
-                "BuildDate": {"Year": 2026, "Month": 1, "Day": 1, "Hour": "00", "Minute": "00"}
-            })),
-            (&Method::GET, ["Channels", "System", "ChannelDetailInfos"]) => {
-                let channels: Vec<_> = self.online.snapshot().into_iter().enumerate().map(|(index, online)| {
-                    let id = index + 1;
-                    json!({"ID": id, "Name": format!("CH{id}"), "Status": u8::from(online), "StreamNums": 3,
-                        "IsPoEPort": 0, "AllowDistribution": 1, "RemoteIndex": 0, "Manufacturer": "UNIVIEW", "DeviceModel": "VideoSim-IPC"})
-                }).collect();
-                Ok(json!({"Nums": channels.len(), "DetailInfos": channels}))
-            }
-            (
-                &Method::GET,
-                [
-                    "Channels",
-                    channel,
-                    "Media",
-                    "Video",
-                    "Streams",
-                    stream,
-                    "LiveStreamURL",
-                ],
-            ) => {
-                let (channel, stream) = (self.channel(channel)?, stream_index(stream)?);
-                if !self.online.is_online(channel) {
-                    return Err(LapiError(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Channel offline",
-                    ));
-                }
-                Ok(json!({"URL": self.live_url(host, channel, stream)}))
-            }
-            (
-                &Method::GET,
-                [
-                    "Channels",
-                    channel,
-                    "Media",
-                    "Video",
-                    "Streams",
-                    stream,
-                    "Records",
-                ],
-            ) => self.records(
-                uri,
-                self.channel(channel)?,
-                stream_index(stream)?,
-                now_secs(),
-            ),
-            (
-                &Method::GET,
-                [
-                    "Channels",
-                    channel,
-                    "Media",
-                    "Video",
-                    "Streams",
-                    stream,
-                    "Records",
-                    "DailyDistribution",
-                ],
-            ) => {
-                self.channel(channel)?;
-                stream_index(stream)?;
-                self.daily(uri, now_secs())
-            }
-            (
-                &Method::GET,
-                [
-                    "Channels",
-                    channel,
-                    "Media",
-                    "Video",
-                    "Streams",
-                    "RecordURL",
-                ],
-            ) => self.record_url(uri, self.channel(channel)?, host, now_secs()),
-            (&Method::POST, ["System", "Event", "Subscription"]) => self.event_state.subscribe(
-                peer.ip(),
-                host,
-                self.port,
-                decode::<Subscribe>(request.into_body()).await?,
-            ),
-            (&Method::PUT, ["System", "Event", "Subscription", id]) => {
-                let id = id.parse().map_err(|_| LapiError::not_found())?;
-                self.event_state
-                    .renew(peer.ip(), id, decode::<Renew>(request.into_body()).await?)
-            }
-            (&Method::DELETE, ["System", "Event", "Subscription", id]) => self
-                .event_state
-                .cancel(peer.ip(), id.parse().map_err(|_| LapiError::not_found())?),
-            _ => Err(LapiError::not_found()),
-        }
+    pub(super) fn rsa_public(&self) -> RsaPublicKey {
+        RsaPublicKey::from(&self.rsa)
     }
 
-    fn channel(&self, raw: &str) -> Result<u16, LapiError> {
+    pub(super) fn issue_nonce(&self) -> String {
+        let nonce = format!("{:032x}", rand::random::<u128>());
+        let now = Instant::now();
+        let mut nonces = self.nonces.lock().unwrap();
+        nonces.retain(|_, ts| now.saturating_duration_since(*ts) < NONCE_TTL);
+        nonces.insert(nonce.clone(), now);
+        nonce
+    }
+
+    fn digest_user(&self, headers: &HeaderMap, method: &Method, target: &str) -> Option<String> {
+        let raw = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Digest "))?;
+        let params = parse_digest_params(raw);
+        let field = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
+        let username = field("username");
+        let nonce = field("nonce");
+        let nc = field("nc");
+        let cnonce = field("cnonce");
+        if field("realm") != REALM
+            || field("uri") != target
+            || !matches!(field("algorithm"), "" | "MD5")
+        {
+            return None;
+        }
+        let qop = field("qop");
+        if !qop.is_empty() && qop != "auth" {
+            return None;
+        }
+        if !qop.is_empty() && (nc.len() != 8 || cnonce.is_empty()) {
+            return None;
+        }
+        {
+            let now = Instant::now();
+            let nonces = self.nonces.lock().unwrap();
+            if !nonces
+                .get(nonce)
+                .is_some_and(|ts| now.saturating_duration_since(*ts) < NONCE_TTL)
+            {
+                return None;
+            }
+        }
+        let users = self.users.lock().unwrap();
+        let account = users.get(username)?;
+        let ha1 = md5_hex(&format!("{}:{REALM}:{}", username, account.password));
+        let ha2 = md5_hex(&format!("{method}:{target}"));
+        let expected = if qop.is_empty() {
+            md5_hex(&format!("{ha1}:{nonce}:{ha2}"))
+        } else {
+            md5_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"))
+        };
+        expected
+            .eq_ignore_ascii_case(field("response"))
+            .then(|| username.to_owned())
+    }
+
+    fn authenticated_user(
+        &self,
+        headers: &HeaderMap,
+        method: &Method,
+        target: &str,
+    ) -> Option<String> {
+        self.digest_user(headers, method, target)
+    }
+
+    pub(super) fn decrypt_pin(&self, pin: &str) -> Option<String> {
+        let bytes = base64_decode(pin).ok()?;
+        if bytes.is_empty() || bytes.len() > self.rsa.size() {
+            return None;
+        }
+        let key = DecryptingKey::new(self.rsa.clone());
+        let plain = key.decrypt(&bytes).ok()?;
+        String::from_utf8(plain).ok()
+    }
+
+    fn user_level(&self, username: &str) -> Option<u8> {
+        self.users.lock().unwrap().get(username).map(|u| u.level)
+    }
+
+    pub(super) fn channel(&self, raw: &str) -> Result<u16, LapiError> {
         raw.parse::<u16>()
             .ok()
             .filter(|index| *index < self.channels)
@@ -326,8 +277,310 @@ impl Lapi {
         }
     }
 
-    fn records(&self, uri: &Uri, channel: u16, stream: u8, now: u64) -> Result<Value, LapiError> {
-        let q: RecordQuery = query(uri)?;
+    async fn dispatch(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        host: &str,
+        method: Method,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<Value, LapiError> {
+        let path = uri.path().to_owned();
+        let route: Vec<&str> = match path.strip_prefix(LAPI) {
+            Some(rest) => rest.split('/').collect(),
+            None => return Err(LapiError::not_found()),
+        };
+        let query = uri.query().unwrap_or_default().to_owned();
+        let kind = match (method.clone(), route.as_slice()) {
+            (Method::GET, ["V1.0", "System", "DeviceInfo"]) => "device_info",
+            (Method::GET, ["V1.0", "Channels", "System", "ChannelDetailInfos"]) => "channels",
+            (Method::GET, ["V1.0", "Channels", "System", "DeviceInfos"]) => "channel_devices",
+            (
+                Method::GET,
+                [
+                    "V1.0",
+                    "Channels",
+                    _,
+                    "Media",
+                    "Video",
+                    "Streams",
+                    _,
+                    "LiveStreamURL",
+                ],
+            ) => "live_url",
+            (
+                Method::GET,
+                [
+                    "V1.0",
+                    "Channels",
+                    _,
+                    "Media",
+                    "Video",
+                    "Streams",
+                    _,
+                    "Records",
+                ],
+            ) => "records",
+            (
+                Method::GET,
+                [
+                    "V1.0",
+                    "Channels",
+                    _,
+                    "Media",
+                    "Video",
+                    "Streams",
+                    _,
+                    "Records",
+                    "DailyDistribution",
+                ],
+            ) => "daily",
+            (
+                Method::GET,
+                [
+                    "V1.0",
+                    "Channels",
+                    _,
+                    "Media",
+                    "Video",
+                    "Streams",
+                    "RecordURL",
+                ],
+            ) => "record_url",
+            (Method::POST, ["V1.0", "System", "Event", "Subscription"]) => "subscribe",
+            (Method::PUT, ["V1.0", "System", "Event", "Subscription", _]) => "renew",
+            (Method::DELETE, ["V1.0", "System", "Event", "Subscription", _]) => "cancel",
+            (Method::GET, ["V1.1", "System", "Security", "RSA"]) => "rsa",
+            (Method::GET, ["V1.1", "System", "Security", "User"]) => "list_users",
+            (Method::POST, ["V1.1", "System", "Security", "User"]) => "add_user",
+            (Method::PUT, ["V1.1", "System", "Security", "User"]) => "update_user",
+            (Method::DELETE, ["V1.1", "System", "Security", "User"]) => "delete_user",
+            _ => return Err(LapiError::not_found()),
+        };
+
+        let user = if kind == "rsa" {
+            None
+        } else {
+            Some(
+                self.authenticated_user(&headers, &method, &uri.to_string())
+                    .ok_or_else(LapiError::unauthorized)?,
+            )
+        };
+
+        match kind {
+            "device_info" => Ok(json!({
+                "ID": 0, "DeviceType": 1, "DeviceCode": 0, "DeviceName": self.name,
+                "DeviceModel": "VideoSim-NVR", "SerialNumber": self.serial, "Manufacturer": "UNIVIEW",
+                "FirmwareVersion": env!("CARGO_PKG_VERSION"), "HardwareID": "", "UbootVersion": "",
+                "BuildDate": {"Year": 2026, "Month": 1, "Day": 1, "Hour": "00", "Minute": "00"}
+            })),
+            "channels" => {
+                let channels: Vec<_> = self
+                    .online
+                    .snapshot()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, online)| {
+                        let id = index + 1;
+                        json!({"ID": id, "Name": format!("CH{id}"), "Status": u8::from(online), "StreamNums": 3,
+                            "IsPoEPort": 0, "AllowDistribution": 1, "RemoteIndex": 0,
+                            "Manufacturer": "UNIVIEW", "DeviceModel": "VideoSim-IPC"})
+                    })
+                    .collect();
+                Ok(json!({"Nums": channels.len(), "DetailInfos": channels}))
+            }
+            "channel_devices" => {
+                let list: Vec<_> = (1..=self.channels)
+                    .map(|id| {
+                        json!({"ID": id, "DeviceName": format!("CH{id}"), "DeviceType": 0,
+                            "DeviceCode": 0, "DeviceModel": "VideoSim-IPC",
+                            "FirmwareVersion": env!("CARGO_PKG_VERSION"), "SerialNumber": self.serial,
+                            "HardwareID": "", "UbootVersion": ""})
+                    })
+                    .collect();
+                Ok(json!({"Nums": list.len(), "DeviceInfos": list}))
+            }
+            "live_url" => {
+                let channel = self.channel(route[2])?;
+                let stream = stream_index(route[6])?;
+                if !self.online.is_online(channel) {
+                    return Err(LapiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Channel offline",
+                    ));
+                }
+                Ok(json!({"URL": self.live_url(host, channel, stream)}))
+            }
+            "records" => {
+                let channel = self.channel(route[2])?;
+                let stream = stream_index(route[6])?;
+                self.records(&query, channel, stream, now_secs())
+            }
+            "daily" => {
+                self.channel(route[2])?;
+                stream_index(route[6])?;
+                self.daily(&query, now_secs())
+            }
+            "record_url" => {
+                let channel = self.channel(route[2])?;
+                self.record_url(&query, channel, host, now_secs())
+            }
+            "subscribe" => {
+                let input: Subscribe = decode_body(&body)?;
+                self.event_state
+                    .subscribe(peer.ip(), host, self.port, input)
+            }
+            "renew" => {
+                let id = route[4].parse().map_err(|_| LapiError::not_found())?;
+                let input: Renew = decode_body(&body)?;
+                self.event_state.renew(peer.ip(), id, input)
+            }
+            "cancel" => {
+                let id = route[4].parse().map_err(|_| LapiError::not_found())?;
+                self.event_state.cancel(peer.ip(), id)
+            }
+            "rsa" => {
+                let key = self.rsa_public();
+                Ok(json!({
+                    "RSAPublicKeyE": format!("{:x}", key.e()),
+                    "RSAPublicKeyN": format!("{:X}", key.n()),
+                }))
+            }
+            "list_users" => {
+                let users = self.users.lock().unwrap();
+                let list: Vec<_> = users
+                    .iter()
+                    .map(|(name, u)| json!({"Level": u.level, "UserName": name}))
+                    .collect();
+                Ok(json!({"Num": list.len(), "UserInfoList": list}))
+            }
+            "add_user" => self.add_user(user.as_deref().unwrap_or(""), &body),
+            "update_user" => self.update_user(user.as_deref().unwrap_or(""), &body),
+            "delete_user" => self.delete_user(user.as_deref().unwrap_or(""), &body),
+            _ => Err(LapiError::not_found()),
+        }
+    }
+
+    fn add_user(&self, actor: &str, body: &[u8]) -> Result<Value, LapiError> {
+        let req: UserMutation = decode_body(body)?;
+        if self.user_level(actor) != Some(0) {
+            return Err(LapiError::forbidden("Only administrator may manage users"));
+        }
+        let name = req.user_name.trim().to_owned();
+        if !(1..=64).contains(&name.len()) || name.chars().any(char::is_control) {
+            return Err(LapiError::bad("Invalid UserName"));
+        }
+        let password = self
+            .decrypt_pin(req.pin.as_deref().unwrap_or_default())
+            .ok_or_else(|| LapiError::bad("Invalid RSA encrypted PIN"))?;
+        let level = req.level.unwrap_or(2);
+        if !(1..=4).contains(&level) {
+            return Err(LapiError::bad("Invalid user Level"));
+        }
+        let mut users = self.users.lock().unwrap();
+        if users.contains_key(&name) {
+            return Err(LapiError::conflict("User already exists"));
+        }
+        users.insert(
+            name,
+            UserAccount {
+                level: level as u8,
+                password,
+            },
+        );
+        Ok(json!({}))
+    }
+
+    fn update_user(&self, actor: &str, body: &[u8]) -> Result<Value, LapiError> {
+        let req: UserMutation = decode_body(body)?;
+        let actor_level = self.user_level(actor).ok_or_else(LapiError::unauthorized)?;
+        let name = req.user_name.trim().to_owned();
+        if !(1..=64).contains(&name.len()) || name.chars().any(char::is_control) {
+            return Err(LapiError::bad("Invalid UserName"));
+        }
+        let new_pin = req
+            .new_pin
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|pin| {
+                self.decrypt_pin(pin)
+                    .ok_or_else(|| LapiError::bad("Invalid RSA encrypted NewPIN"))
+            })
+            .transpose()?;
+        let old_pin = req
+            .old_pin
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|pin| {
+                self.decrypt_pin(pin)
+                    .ok_or_else(|| LapiError::bad("Invalid RSA encrypted OldPIN"))
+            })
+            .transpose()?;
+        let mut users = self.users.lock().unwrap();
+        let is_admin = actor_level == 0;
+        if !is_admin && actor != name {
+            return Err(LapiError::forbidden(
+                "Non-administrator may only update self",
+            ));
+        }
+        if is_admin && actor == name && new_pin.is_some() && old_pin.is_none() {
+            return Err(LapiError::bad("OldPIN is required"));
+        }
+        let account = users.get_mut(&name).ok_or_else(LapiError::not_found)?;
+        if let Some(level) = req.level
+            && level != i64::from(account.level)
+        {
+            if !is_admin {
+                return Err(LapiError::forbidden("Only administrator may change Level"));
+            }
+            if !(0..=4).contains(&level) || account.level == 0 || account.level == 3 {
+                return Err(LapiError::bad("Level is not configurable"));
+            }
+            account.level = level as u8;
+        }
+        if let Some(new_password) = new_pin {
+            if !is_admin || actor == name {
+                let Some(old) = old_pin.as_deref() else {
+                    return Err(LapiError::bad("OldPIN is required"));
+                };
+                if old != account.password {
+                    return Err(LapiError::forbidden("OldPIN mismatch"));
+                }
+            }
+            account.password = new_password;
+        }
+        Ok(json!({}))
+    }
+
+    fn delete_user(&self, actor: &str, body: &[u8]) -> Result<Value, LapiError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct DeleteUsers {
+            #[serde(default)]
+            num: usize,
+            #[serde(default)]
+            user_name_list: Vec<String>,
+        }
+        if self.user_level(actor) != Some(0) {
+            return Err(LapiError::forbidden("Only administrator may manage users"));
+        }
+        let req: DeleteUsers = decode_body(body)?;
+        let mut users = self.users.lock().unwrap();
+        let mut result = Vec::new();
+        for name in req.user_name_list.iter().take(req.num.min(64)) {
+            if name == actor || !users.contains_key(name) {
+                result.push(json!({"ID": name, "ResultCode": 1}));
+                continue;
+            }
+            users.remove(name);
+            result.push(json!({"ID": name, "ResultCode": 0}));
+        }
+        Ok(json!({"Num": result.len(), "Result": result}))
+    }
+
+    fn records(&self, query: &str, channel: u16, stream: u8, now: u64) -> Result<Value, LapiError> {
+        let q: RecordQuery = parse_query(query)?;
         let (Some(begin), Some(end)) = (q.begin, q.end) else {
             return Err(LapiError::bad("Begin and End are required"));
         };
@@ -347,21 +600,25 @@ impl Lapi {
             };
             for day in (first_day..=last_day).skip(q.offset).take(max) {
                 let start = day * SECS_PER_DAY;
-                records.push(json!({"FileName": format!("c{channel}_s{stream}_{start}.mp4"),
-                    "RecordType": RECORD_TYPE, "Begin": start.max(lower), "End": (start + SECS_PER_DAY).min(upper)}));
+                records.push(json!({
+                    "FileName": format!("c{channel}_s{stream}_{start}.mp4"),
+                    "RecordType": RECORD_TYPE,
+                    "Begin": start.max(lower),
+                    "End": (start + SECS_PER_DAY).min(upper),
+                }));
             }
         }
         Ok(json!({"Nums": records.len(), "RecordInfos": records}))
     }
 
-    fn daily(&self, uri: &Uri, now: u64) -> Result<Value, LapiError> {
+    fn daily(&self, query: &str, now: u64) -> Result<Value, LapiError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Month {
             year: i32,
             month: u32,
         }
-        let q: Month = query(uri)?;
+        let q: Month = parse_query(query)?;
         if !(1970..=9999).contains(&q.year) || !(1..=12).contains(&q.month) {
             return Err(LapiError::bad("Invalid year or month"));
         }
@@ -386,12 +643,12 @@ impl Lapi {
 
     fn record_url(
         &self,
-        uri: &Uri,
+        query: &str,
         channel: u16,
         host: &str,
         now: u64,
     ) -> Result<Value, LapiError> {
-        let q: RecordQuery = query(uri)?;
+        let q: RecordQuery = parse_query(query)?;
         let (begin, end) = match (q.begin, q.end) {
             (None, None) => (now.saturating_sub(60), now),
             (Some(begin), Some(end)) if begin < end => (begin, end),
@@ -405,10 +662,206 @@ impl Lapi {
         if !q.matches_type()? || begin >= end {
             return Err(LapiError::not_found());
         }
-        Ok(
-            json!({"URL": format!("rtsp://{host}:{}/c{channel}/b{begin}/e{end}/replay/s0/", self.rtsp_port)}),
-        )
+        Ok(json!({
+            "URL": format!("rtsp://{host}:{}/c{channel}/b{begin}/e{end}/replay/s0/", self.rtsp_port)
+        }))
     }
+
+    pub(super) fn recent_events(&self) -> Vec<RecentEvent> {
+        self.recent_events.lock().unwrap().clone()
+    }
+
+    pub(super) fn trigger_event(&self, params: &Value) -> Result<Built, DriverError> {
+        let input: TriggerInput = crate::config(params)?;
+        let raw = input.event_type.trim();
+        let def: &'static EventDef = catalog::resolve(raw).ok_or_else(|| {
+            DriverError::Invalid(format!(
+                "未知的宇视事件类型: {raw}（用 list_uniview_events 查看支持的事件）"
+            ))
+        })?;
+        let channel = input.channel.unwrap_or(1);
+        if !(1..=self.channels).contains(&channel) {
+            return Err(DriverError::Invalid(format!(
+                "通道号须在 1–{} 之间",
+                self.channels
+            )));
+        }
+        let overrides = match (input.fields, input.payload) {
+            (Some(fields), None) => fields,
+            (None, Some(payload)) => payload,
+            (None, None) => Map::new(),
+            _ => {
+                return Err(DriverError::Invalid(
+                    "请只提供一种字段格式（fields 或 payload）".into(),
+                ));
+            }
+        };
+        let image = match input
+            .image_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let decoded = base64_decode(raw)
+                    .map_err(|_| DriverError::Invalid("抓拍图 Base64 数据格式无效".into()))?;
+                if decoded.len() > catalog::MAX_IMAGE_BYTES {
+                    return Err(DriverError::Invalid(format!(
+                        "抓拍图超过上限 ({} 字节)",
+                        catalog::MAX_IMAGE_BYTES
+                    )));
+                }
+                Some((base64_encode(&decoded), decoded.len()))
+            }
+            None => None,
+        };
+        let now = now_secs();
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+        let related_id = format!(
+            "{:015X}",
+            (seq.wrapping_mul(1_000_003) ^ (u64::from(channel) << 40) ^ now)
+                & 0x00FF_FFFF_FFFF_FFFF
+        );
+        let ctx = BuildCtx {
+            channel,
+            device_id: &self.serial,
+            now,
+            seq,
+            related_id,
+            image: image.as_ref().map(|(b64, len)| (b64.as_str(), *len)),
+        };
+        Ok(catalog::build(def, &ctx, &overrides))
+    }
+
+    pub(super) async fn send_built(
+        &self,
+        built: &Built,
+        channel: u16,
+    ) -> Result<Value, DriverError> {
+        let payload = Value::Object(built.payload.clone());
+        let path = catalog::notification_path_by_key(built.key);
+        let deliveries = self
+            .event_state
+            .deliver_built(built.bit, &path, built.v11, &payload)
+            .await;
+        let delivered = deliveries.iter().filter(|d| d["delivered"] == true).count();
+        let failed = deliveries.len() - delivered;
+        self.events_sent
+            .fetch_add(delivered as u64, Ordering::Relaxed);
+        let has_image = payload_has_image(&payload);
+        let record = RecentEvent {
+            seq: built.seq,
+            event_type: built.key.to_owned(),
+            label: built.label.to_owned(),
+            notification: path.clone(),
+            alarm_type: built.alarm_type.clone(),
+            channel,
+            delivered,
+            failed,
+            timestamp_ms: now_unix_ms(),
+            has_image,
+            payload_preview: preview_payload(&payload),
+        };
+        {
+            let mut recent = self.recent_events.lock().unwrap();
+            recent.insert(0, record);
+            recent.truncate(50);
+        }
+        Ok(json!({
+            "event_type": built.key,
+            "label": built.label,
+            "notification": path,
+            "alarm_type": built.alarm_type,
+            "channel": channel,
+            "attempted": deliveries.len(),
+            "delivered": delivered,
+            "failed": failed,
+            "deliveries": deliveries,
+            "payload": payload,
+        }))
+    }
+}
+
+fn payload_has_image(payload: &Value) -> bool {
+    fn find(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                if map
+                    .get("ImageNum")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                    || map
+                        .get("ImageList")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                {
+                    return true;
+                }
+                map.values().any(find)
+            }
+            Value::Array(list) => list.iter().any(find),
+            _ => false,
+        }
+    }
+    find(payload)
+}
+
+fn preview_payload(payload: &Value) -> Value {
+    fn scrub(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        if k == "Data" && v.as_str().is_some_and(|s| s.len() > 256) {
+                            (
+                                k.clone(),
+                                json!(format!("<base64 {} chars>", v.as_str().unwrap().len())),
+                            )
+                        } else {
+                            (k.clone(), scrub(v))
+                        }
+                    })
+                    .collect(),
+            ),
+            Value::Array(list) => Value::Array(list.iter().map(scrub).collect()),
+            other => other.clone(),
+        }
+    }
+    scrub(payload)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriggerInput {
+    event_type: String,
+    #[serde(default)]
+    channel: Option<u16>,
+    #[serde(default)]
+    fields: Option<Map<String, Value>>,
+    #[serde(default)]
+    payload: Option<Map<String, Value>>,
+    #[serde(default)]
+    image_base64: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserMutation {
+    #[serde(default)]
+    level: Option<i64>,
+    user_name: String,
+    #[serde(default, rename = "PIN")]
+    pin: Option<String>,
+    #[serde(default, rename = "NewPIN")]
+    new_pin: Option<String>,
+    #[serde(default, rename = "OldPIN")]
+    old_pin: Option<String>,
+    #[serde(default, rename = "RSAPublicKey")]
+    _rsa_public_key: Option<Value>,
+}
+
+fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, LapiError> {
+    serde_json::from_slice(body).map_err(|_| LapiError::bad("Invalid JSON body"))
 }
 
 #[derive(Deserialize)]
@@ -445,16 +898,131 @@ fn stream_index(raw: &str) -> Result<u8, LapiError> {
         .ok_or_else(LapiError::not_found)
 }
 
-fn query<T: DeserializeOwned>(uri: &Uri) -> Result<T, LapiError> {
-    Query::<T>::try_from_uri(uri)
-        .map(|q| q.0)
+fn parse_query<T: serde::de::DeserializeOwned>(query: &str) -> Result<T, LapiError> {
+    let mut map = Map::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(k);
+        let v = percent_decode(v);
+        let parsed = if let Ok(n) = v.parse::<u64>() {
+            json!(n)
+        } else if let Ok(n) = v.parse::<i64>() {
+            json!(n)
+        } else {
+            json!(v)
+        };
+        map.insert(k, parsed);
+    }
+    serde_json::from_value(Value::Object(map))
         .map_err(|_| LapiError::bad("Invalid query parameters"))
 }
 
-async fn decode<T: DeserializeOwned>(body: Body) -> Result<T, LapiError> {
-    let bytes = tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 16 * 1024))
-        .await
-        .map_err(|_| LapiError(StatusCode::REQUEST_TIMEOUT, "Request timeout"))?
-        .map_err(|_| LapiError::bad("Invalid or oversized request body"))?;
-    serde_json::from_slice(&bytes).map_err(|_| LapiError::bad("Invalid JSON body"))
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) async fn serve(
+    listener: TcpListener,
+    state: Arc<Lapi>,
+    stop: oneshot::Receiver<()>,
+) -> Result<(), DriverError> {
+    let app = Router::new().fallback(handle).with_state(state);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = stop.await;
+    })
+    .await
+    .map_err(runtime)
+}
+
+async fn handle(
+    State(state): State<Arc<Lapi>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or(request.uri().path(), |p| p.as_str())
+        .to_owned();
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let headers = request.headers().clone();
+    let host = state.host(Some(&headers));
+    let is_rsa = uri.path() == "/LAPI/V1.1/System/Security/RSA";
+    let body = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => {
+            return envelope(
+                &target,
+                Err(LapiError::bad("Invalid or oversized request body")),
+            );
+        }
+    };
+    let result = if !is_rsa
+        && state
+            .authenticated_user(&headers, &method, &target)
+            .is_none()
+    {
+        Err(LapiError::unauthorized())
+    } else {
+        state
+            .dispatch(peer, &host, method, uri, headers, body)
+            .await
+    };
+    let mut response = envelope(&target, result);
+    if response.status() == StatusCode::UNAUTHORIZED {
+        let nonce = state.issue_nonce();
+        let challenge =
+            format!("Digest realm=\"{REALM}\", nonce=\"{nonce}\", algorithm=MD5, qop=\"auth\"");
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_str(&challenge).expect("static digest header with hex nonce"),
+        );
+    }
+    response
+}
+
+fn envelope(target: &str, result: Result<Value, LapiError>) -> Response {
+    let (status, code, message, data) = match result {
+        Ok(data) => (StatusCode::OK, 0, "Succeed", data),
+        Err(LapiError(status, message)) => (status, -1, message, json!({})),
+    };
+    (
+        status,
+        Json(
+            json!({"Response": {"ResponseURL": target, "ResponseCode": code,
+        "ResponseString": message, "StatusCode": code, "Data": data}}),
+        ),
+    )
+        .into_response()
 }

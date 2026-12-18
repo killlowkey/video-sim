@@ -266,6 +266,60 @@ export interface ItcSdkEventCatalog {
   alarmer_fields: ItcEventFieldSpec[]
 }
 
+export interface UniviewEventFieldSpec {
+  name: string
+  label: string
+  type: 'integer' | 'number' | 'string' | 'boolean' | 'json' | string
+  default: unknown
+  description: string
+}
+
+export interface UniviewEventDef {
+  key: string
+  label: string
+  category: string
+  path: string
+  notification: string
+  category_bit: number
+  default_alarm_type: string
+  supports_image: boolean
+}
+
+export interface UniviewPayloadSchema {
+  event_type: string
+  label: string
+  category: string
+  path: string
+  notification: string
+  category_bit: number
+  default_alarm_type: string
+  fields: UniviewEventFieldSpec[]
+  supports_image: boolean
+}
+
+export interface UniviewEventCatalog {
+  catalog_version: string
+  total_events: number
+  categories: Array<{ id: string; label: string }>
+  events: UniviewEventDef[]
+  schemas: Record<string, UniviewPayloadSchema>
+  alarm_types: string[]
+}
+
+export interface UniviewEventRecord {
+  seq: number
+  event_type: string
+  label: string
+  notification: string
+  alarm_type: string
+  channel: number
+  delivered: number
+  failed: number
+  timestamp_ms: number
+  has_image: boolean
+  payload_preview?: unknown
+}
+
 export interface ItcEventRecord {
   seq: number
   command: number
@@ -441,6 +495,8 @@ export const api = {
   drivers: (signal?: AbortSignal) => request<Driver[] | null>('/drivers', 'GET', undefined, signal),
   itcSdkEvents: (signal?: AbortSignal) =>
     request<ItcSdkEventCatalog>('/sdk/itc/events', 'GET', undefined, signal),
+  univiewEvents: (signal?: AbortSignal) =>
+    request<UniviewEventCatalog>('/sdk/uniview/events', 'GET', undefined, signal),
   devicesPaged: (
     params: { page: number; pageSize: number; driver?: string; status?: string; q?: string },
     signal?: AbortSignal,
