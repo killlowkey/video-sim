@@ -217,9 +217,9 @@ impl Lapi {
         {
             let now = Instant::now();
             let nonces = self.nonces.lock().unwrap();
-            if !nonces
+            if nonces
                 .get(nonce)
-                .is_some_and(|ts| now.saturating_duration_since(*ts) < NONCE_TTL)
+                .is_none_or(|ts| now.saturating_duration_since(*ts) >= NONCE_TTL)
             {
                 return None;
             }
