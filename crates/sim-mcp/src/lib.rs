@@ -74,6 +74,23 @@ struct DeviceAction {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct UniviewEventInput {
+    /// Running Uniview device ID.
+    id: String,
+    /// AlarmType for the Alarm notification; any nonempty vendor or custom event code.
+    event_type: String,
+    /// Device channel number (1-based; default 1).
+    channel: Option<u16>,
+    /// LAPI notification suffix (default Alarm), e.g. PeopleCount/LineRuleData.
+    notification: Option<String>,
+    /// Subscription Type bit index (0–31; default 1 for surveillance alarms).
+    category_bit: Option<u8>,
+    /// Custom JSON fields. The simulator fills Reference and, for Alarm, the basic alarm fields.
+    payload: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ListSdkEventsInput {
     /// Optional category filter (e.g. basic, rule, ai_safety, ai_city, ai_retail, ai_warehouse, face_traffic, capture_stats, classroom, device).
     #[serde(default)]
@@ -235,7 +252,7 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv, rtmp)."
+        description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv, uniview, rtmp)."
     )]
     async fn create_device(&self, Parameters(input): Parameters<CreateDevice>) -> CallToolResult {
         result("create_device", self.engine.create(input).await)
@@ -436,6 +453,32 @@ impl Simulator {
     }
 
     #[tool(
+        description = "Send one arbitrary Uniview LAPI event from a running uniview device to matching active subscriptions; returns per-subscriber delivery and acknowledgment results."
+    )]
+    async fn simulate_uniview_event(
+        &self,
+        Parameters(input): Parameters<UniviewEventInput>,
+    ) -> CallToolResult {
+        let mut params = Map::from_iter([("event_type".into(), json!(input.event_type))]);
+        for (key, value) in [
+            ("channel", input.channel.map(|value| json!(value))),
+            ("notification", input.notification.map(Value::String)),
+            ("category_bit", input.category_bit.map(|value| json!(value))),
+            ("payload", input.payload.map(Value::Object)),
+        ] {
+            if let Some(value) = value {
+                params.insert(key.into(), value);
+            }
+        }
+        result(
+            "simulate_uniview_event",
+            self.engine
+                .action(&input.id, "trigger_uniview_event", Value::Object(params))
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Start scheduled automatic event simulation on a running itc_nettv device."
     )]
     async fn start_auto_events(
@@ -491,7 +534,7 @@ fn server_info() -> ServerConfig {
     )
     .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
     .with_instructions(
-        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger events.",
+        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use simulate_uniview_event to send an arbitrary LAPI event from a Uniview device to its active subscribers.",
     )
 }
 

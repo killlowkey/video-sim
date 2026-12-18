@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, tcp::OwnedReadHalf, tcp::OwnedWriteHalf};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::channel_media::{
     ChannelMediaOverride, ChannelMediaRouter, SET_FAULT_PROFILE, SWITCH_MEDIA, apply_fault_action,
@@ -105,6 +105,7 @@ pub(crate) struct RtspOptions {
     pub(crate) port_pool: PortPool,
     pub(crate) fault: SharedFaultProfile,
     pub(crate) initial_channel_online: Option<Vec<bool>>,
+    pub(crate) uniview_paths: bool,
 }
 
 impl Default for RtspOptions {
@@ -115,6 +116,7 @@ impl Default for RtspOptions {
             port_pool: PortPool::new(0, 0).unwrap(),
             fault: SharedFaultProfile::default(),
             initial_channel_online: None,
+            uniview_paths: false,
         }
     }
 }
@@ -248,20 +250,53 @@ pub(crate) struct RtspStreamSnapshot {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StreamIndex {
+    Main,
+    Sub,
+    Third,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ReplayBounds {
+    begin: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StreamSource {
-    Live { channel: u16, sub: bool },
-    Replay(u16),
+    Live {
+        channel: u16,
+        stream: StreamIndex,
+    },
+    Replay {
+        channel: u16,
+        stream: StreamIndex,
+        bounds: Option<ReplayBounds>,
+    },
 }
 
 impl StreamSource {
     fn channel(self) -> u16 {
         match self {
-            Self::Live { channel, .. } | Self::Replay(channel) => channel,
+            Self::Live { channel, .. } | Self::Replay { channel, .. } => channel,
         }
     }
 
     fn is_sub(self) -> bool {
-        matches!(self, Self::Live { sub: true, .. })
+        let stream = match self {
+            Self::Live { stream, .. } | Self::Replay { stream, .. } => stream,
+        };
+        stream != StreamIndex::Main
+    }
+
+    fn replay_duration(self) -> Option<Duration> {
+        match self {
+            Self::Replay {
+                bounds: Some(bounds),
+                ..
+            } => Some(Duration::from_secs(bounds.end - bounds.begin)),
+            _ => None,
+        }
     }
 }
 
@@ -515,9 +550,12 @@ impl RtspPeers {
                 call_id: s.call_id.clone(),
                 channel_id: s.channel_id.clone(),
                 stream_type: match s.source {
-                    StreamSource::Live { sub: false, .. } => "Play",
-                    StreamSource::Live { sub: true, .. } => "SubStream",
-                    StreamSource::Replay(_) => "Playback",
+                    StreamSource::Live {
+                        stream: StreamIndex::Main,
+                        ..
+                    } => "Play",
+                    StreamSource::Live { .. } => "SubStream",
+                    StreamSource::Replay { .. } => "Playback",
                 },
                 protocol: s.protocol.clone(),
                 destination: s.destination.clone(),
@@ -804,6 +842,7 @@ impl ProtocolDriver for RtspDriver {
                 .map_err(DriverError::Invalid)?,
             fault: resolve_fault_profile(settings.fault)?,
             initial_channel_online: channel_online.map(ToOwned::to_owned),
+            uniview_paths: false,
         };
         let server = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,
@@ -1070,6 +1109,16 @@ fn path(target: &str) -> &str {
     }
 }
 
+fn content_base_for(target: &str, base: &str) -> String {
+    let no_query = target.split('?').next().unwrap_or(target);
+    let prefix = if no_query.starts_with("rtsp://") {
+        ""
+    } else {
+        base
+    };
+    format!("{prefix}{}/", no_query.trim_end_matches('/'))
+}
+
 fn strip_track_suffix(input: &str) -> (&str, Option<TrackKind>) {
     if let Some(base) = input.strip_suffix("/trackID=0") {
         (base, Some(TrackKind::Video))
@@ -1127,9 +1176,84 @@ fn match_stream_path(target: &str, channels: u16) -> Option<(StreamSource, Optio
     };
 
     let source = match prefix {
-        "live" => StreamSource::Live { channel, sub },
-        "replay" if !sub => StreamSource::Replay(channel),
+        "live" => StreamSource::Live {
+            channel,
+            stream: if sub {
+                StreamIndex::Sub
+            } else {
+                StreamIndex::Main
+            },
+        },
+        "replay" if !sub => StreamSource::Replay {
+            channel,
+            stream: StreamIndex::Main,
+            bounds: None,
+        },
         _ => return None,
+    };
+    Some((source, track))
+}
+
+fn match_uniview_stream_path(
+    target: &str,
+    channels: u16,
+) -> Option<(StreamSource, Option<TrackKind>)> {
+    fn channel(part: &str, channels: u16) -> Option<u16> {
+        let number = u16::try_from(epoch(part, 'c')?).ok()?;
+        (1..=channels).contains(&number).then_some(number)
+    }
+
+    fn stream_index(part: &str) -> Option<StreamIndex> {
+        match part {
+            "s0" => Some(StreamIndex::Main),
+            "s1" => Some(StreamIndex::Sub),
+            "s2" => Some(StreamIndex::Third),
+            _ => None,
+        }
+    }
+
+    fn epoch(part: &str, prefix: char) -> Option<u64> {
+        let digits = part.strip_prefix(prefix)?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+
+    let (base, track) = strip_track_suffix(target);
+    if let Some(live) = base.strip_prefix("/unicast/") {
+        let (channel_part, rest) = live.split_once('/')?;
+        let (stream_part, "live") = rest.split_once('/')? else {
+            return None;
+        };
+        let source = StreamSource::Live {
+            channel: channel(channel_part, channels)?,
+            stream: stream_index(stream_part)?,
+        };
+        return Some((source, track));
+    }
+
+    // For SETUP the slash before trackID doubles as the replay path's trailing slash.
+    let replay = if track.is_some() {
+        base
+    } else {
+        base.strip_suffix('/')?
+    };
+    let mut parts = replay.strip_prefix('/')?.split('/');
+    let channel = channel(parts.next()?, channels)?;
+    let begin = epoch(parts.next()?, 'b')?;
+    let end = epoch(parts.next()?, 'e')?;
+    if end <= begin || parts.next()? != "replay" {
+        return None;
+    }
+    let stream = stream_index(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let source = StreamSource::Replay {
+        channel,
+        stream,
+        bounds: Some(ReplayBounds { begin, end }),
     };
     Some((source, track))
 }
@@ -1254,7 +1378,7 @@ fn verify_auth(auth: &RtspAuth, nonce: &str, request: &Request) -> bool {
     }
 }
 
-fn parse_digest_params(raw: &str) -> HashMap<String, String> {
+pub(crate) fn parse_digest_params(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for part in raw.split(',') {
         let Some((k, v)) = part.trim().split_once('=') else {
@@ -1267,7 +1391,7 @@ fn parse_digest_params(raw: &str) -> HashMap<String, String> {
     map
 }
 
-fn md5_hex(input: &str) -> String {
+pub(crate) fn md5_hex(input: &str) -> String {
     format!("{:x}", Md5::digest(input.as_bytes()))
 }
 
@@ -1363,7 +1487,8 @@ struct Stream {
     profile: StreamProfile,
     video: Option<TrackState>,
     audio: Option<TrackState>,
-    playing: bool,
+    playing_since: Option<Instant>,
+    replay_position: Duration,
     speed: f64,
 }
 
@@ -1375,9 +1500,34 @@ impl Stream {
             profile,
             video: None,
             audio: None,
-            playing: false,
+            playing_since: None,
+            replay_position: Duration::ZERO,
             speed: 1.0,
         }
+    }
+
+    fn replay_position_at(&self, now: Instant) -> Duration {
+        let elapsed = self
+            .playing_since
+            .map_or(Duration::ZERO, |since| (now - since).mul_f64(self.speed));
+        self.replay_position.saturating_add(elapsed)
+    }
+
+    fn replay_deadline(&self, now: Instant) -> Option<Instant> {
+        self.playing_since?;
+        let remaining = self
+            .source
+            .replay_duration()?
+            .saturating_sub(self.replay_position_at(now));
+        let wall_time = Duration::try_from_secs_f64(remaining.as_secs_f64() / self.speed).ok()?;
+        now.checked_add(wall_time)
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if let Some(duration) = self.source.replay_duration() {
+            self.replay_position = self.replay_position_at(now).min(duration);
+        }
+        self.playing_since = None;
     }
 
     fn matches(&self, request: &Request) -> bool {
@@ -1578,15 +1728,31 @@ async fn client(
             let request = timeout(CLIENT_TIMEOUT, read_request(&mut reader));
             tokio::pin!(request);
             loop {
+                let now = Instant::now();
+                let replay_deadline = active_stream.as_ref().and_then(|s| s.replay_deadline(now));
+                if replay_deadline == Some(now) {
+                    let s = active_stream.as_mut().unwrap();
+                    s.playing_since = None;
+                    s.replay_position = s.source.replay_duration().unwrap();
+                    cancel = None;
+                    peers.stop_stream(peer_id);
+                    live_stats = None;
+                    peers.update(peer_id, Some("回放结束"), None);
+                    continue;
+                }
                 let video_playing = active_stream
                     .as_ref()
-                    .is_some_and(|s| s.playing && s.video.is_some());
+                    .is_some_and(|s| s.playing_since.is_some() && s.video.is_some());
                 let audio_playing = active_stream.as_ref().is_some_and(|s| {
-                    s.playing && s.audio.is_some() && s.profile.effective_audio().is_some()
+                    s.playing_since.is_some()
+                        && s.audio.is_some()
+                        && s.profile.effective_audio().is_some()
                 });
+                let end = replay_deadline.unwrap_or(now);
                 tokio::select! {
                     _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
                     result = &mut request => break result??,
+                    _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => {},
                     got_rtcp = drain_udp_rtcp(active_stream.as_ref(), &mut rtcp_buf_v, &mut rtcp_buf_a) => {
                         if got_rtcp {
                             peers.update(peer_id, None, None);
@@ -1598,8 +1764,12 @@ async fn client(
                             tokio::select! {
                                 biased;
                                 _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => continue,
                                 _ = tokio::time::sleep(delay) => {}
                             }
+                        }
+                        if replay_deadline.is_some() && Instant::now() >= end {
+                            continue;
                         }
                         let s = active_stream.as_mut().unwrap();
                         // Hot-swap media profile seamlessly when switch_media updates the channel.
@@ -1645,6 +1815,9 @@ async fn client(
                         }
                     }
                     _ = audio_ticker.tick(), if audio_playing => {
+                        if replay_deadline.is_some() && Instant::now() >= end {
+                            continue;
+                        }
                         let fault = options.fault.get();
                         let s = active_stream.as_mut().unwrap();
                         out.clear();
@@ -1685,7 +1858,11 @@ async fn client(
             continue;
         }
 
-        let stream_path = match_stream_path(target, channel_count);
+        let uniview_path = options
+            .uniview_paths
+            .then(|| match_uniview_stream_path(target, channel_count))
+            .flatten();
+        let stream_path = uniview_path.or_else(|| match_stream_path(target, channel_count));
         let session_matches = active_stream.as_ref().is_some_and(|s| s.matches(&request));
 
         match (request.method.as_str(), stream_path) {
@@ -1712,13 +1889,17 @@ async fn client(
             ("DESCRIBE", Some((source, None))) => {
                 peers.update(peer_id, Some("协商拉流"), Some(target.to_owned()));
                 let profile = router.profile_for(source.channel(), source.is_sub());
-                let no_query = request.target.split('?').next().unwrap_or(&request.target);
-                let prefix = if no_query.starts_with("rtsp://") {
-                    ""
-                } else {
-                    base
-                };
-                content_base = format!("{prefix}{}/", no_query.trim_end_matches('/'));
+                content_base = content_base_for(&request.target, base);
+                let control =
+                    if uniview_path.is_some() && matches!(source, StreamSource::Live { .. }) {
+                        // Track IDs resolve against Content-Base, but the live aggregate has no final slash.
+                        content_base.trim_end_matches('/')
+                    } else {
+                        "*"
+                    };
+                let range = source
+                    .replay_duration()
+                    .map_or_else(|| "0-".to_owned(), |d| format!("0-{}", d.as_secs()));
                 let bitrate = profile.effective_bitrate_kbps();
                 let video_rtpmap = profile.clip.video_codec.rtpmap_encoding();
                 let audio_sdp = profile
@@ -1726,7 +1907,7 @@ async fn client(
                     .map(|a| a.sdp_lines(1))
                     .unwrap_or_default();
                 let sdp = format!(
-                    "v=0\r\no=- 0 0 IN IP4 {sdp_host}\r\ns=Video-Sim\r\nc=IN IP4 {sdp_host}\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:*\r\na=range:npt=0-\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} {video_rtpmap}\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n{audio_sdp}",
+                    "v=0\r\no=- 0 0 IN IP4 {sdp_host}\r\ns=Video-Sim\r\nc=IN IP4 {sdp_host}\r\nb=AS:{bitrate}\r\nt=0 0\r\na=control:{control}\r\na=range:npt={range}\r\nm=video 0 RTP/AVP {RTP_PAYLOAD_TYPE}\r\na=rtpmap:{RTP_PAYLOAD_TYPE} {video_rtpmap}\r\na=fmtp:{RTP_PAYLOAD_TYPE} {}\r\na=framerate:{}\r\na=control:trackID=0\r\n{audio_sdp}",
                     profile.clip.fmtp, profile.fps
                 );
                 respond(
@@ -1871,6 +2052,13 @@ async fn client(
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 };
+                let replay_range = source
+                    .replay_duration()
+                    .map(|duration| (session.replay_position_at(Instant::now()), duration));
+                if replay_range.is_some_and(|(position, duration)| position >= duration) {
+                    respond(&mut writer, cseq, "457 Invalid Range", "", "").await?;
+                    continue;
+                }
                 if live_stats.is_none() {
                     let clean_target = target.split('?').next().unwrap_or(target);
                     let has_audio =
@@ -1914,6 +2102,10 @@ async fn client(
                     .map(|s| format!("Scale: {s:.2}\r\n"))
                     .unwrap_or_default();
 
+                if uniview_path.is_some() {
+                    let (aggregate, _) = strip_track_suffix(&request.target);
+                    content_base = content_base_for(aggregate, base);
+                }
                 let mut rtp_info_parts = Vec::new();
                 if let Some(ref v) = session.video {
                     rtp_info_parts.push(format!(
@@ -1930,8 +2122,19 @@ async fn client(
                     ));
                 }
                 let rtp_info = rtp_info_parts.join(",");
+                let range = replay_range.map_or_else(
+                    || "0.000-".to_owned(),
+                    |(position, duration)| {
+                        format!(
+                            "{}.{:03}-{}",
+                            position.as_secs(),
+                            position.subsec_millis(),
+                            duration.as_secs(),
+                        )
+                    },
+                );
                 let info = format!(
-                    "Session: {}\r\nRange: npt=0.000-\r\n{scale_hdr}RTP-Info: {rtp_info}\r\n",
+                    "Session: {}\r\nRange: npt={range}\r\n{scale_hdr}RTP-Info: {rtp_info}\r\n",
                     session.session,
                 );
                 respond(&mut writer, cseq, "200 OK", &info, "").await?;
@@ -1941,11 +2144,14 @@ async fn client(
                         stats.speed_bits.store(spd.to_bits(), Ordering::Relaxed);
                     }
                 }
-                if !session.playing {
+                if session.playing_since.is_none() {
                     video_ticker.reset_immediately();
                     audio_ticker.reset_immediately();
                 }
-                session.playing = true;
+                if let Some((position, _)) = replay_range {
+                    session.replay_position = position;
+                }
+                session.playing_since = Some(Instant::now());
                 peers.update(peer_id, Some("拉流播放"), Some(target.to_owned()));
             }
             ("PAUSE", _) => {
@@ -1953,7 +2159,7 @@ async fn client(
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                     continue;
                 };
-                session.playing = false;
+                session.pause(Instant::now());
                 if let Some(ref stats) = live_stats {
                     stats.paused.store(true, Ordering::Relaxed);
                 }
@@ -1995,5 +2201,107 @@ async fn client(
                 .await?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniview_paths_match_main_sub_and_third_tracks() {
+        for (index, stream) in [StreamIndex::Main, StreamIndex::Sub, StreamIndex::Third]
+            .into_iter()
+            .enumerate()
+        {
+            let live = format!("/unicast/c2/s{index}/live");
+            let live_source = StreamSource::Live { channel: 2, stream };
+            assert_eq!(
+                match_uniview_stream_path(&live, 2),
+                Some((live_source, None))
+            );
+            assert_eq!(live_source.is_sub(), index != 0);
+            assert_eq!(match_stream_path(&live, 2), None);
+
+            let replay = format!("/c2/b0/e18446744073709551615/replay/s{index}/");
+            let replay_source = StreamSource::Replay {
+                channel: 2,
+                stream,
+                bounds: Some(ReplayBounds {
+                    begin: 0,
+                    end: u64::MAX,
+                }),
+            };
+            assert_eq!(
+                match_uniview_stream_path(&replay, 2),
+                Some((replay_source, None))
+            );
+            assert_eq!(replay_source.is_sub(), index != 0);
+            assert_eq!(match_stream_path(&replay, 2), None);
+
+            for (track_id, kind) in [(0, TrackKind::Video), (1, TrackKind::Audio)] {
+                let live_track = format!("{live}/trackID={track_id}");
+                let replay_track = format!("{replay}trackID={track_id}");
+                assert_eq!(
+                    match_uniview_stream_path(&live_track, 2),
+                    Some((live_source, Some(kind)))
+                );
+                assert_eq!(
+                    match_uniview_stream_path(&replay_track, 2),
+                    Some((replay_source, Some(kind)))
+                );
+            }
+        }
+        assert!(!RtspOptions::default().uniview_paths);
+    }
+
+    #[test]
+    fn uniview_paths_reject_invalid_channels_times_or_segments() {
+        for path in [
+            "/unicast/c0/s0/live",
+            "/unicast/c3/s0/live",
+            "/unicast/c+1/s0/live",
+            "/unicast/c1/s3/live",
+            "/unicast/c1/s0/live/",
+            "/unicast/c1/s0/live/trackID=3",
+            "/unicast/c1/s0/live?other",
+            "/c1/b1/e1/replay/s0/",
+            "/c1/b2/e1/replay/s0/",
+            "/c1/b-1/e1/replay/s0/",
+            "/c1/b+0/e1/replay/s0/",
+            "/c1/b0/e18446744073709551616/replay/s0/",
+            "/c1/b0/e1/replay/s0",
+            "/c1/b0/e1/replay/s0//trackID=0",
+            "/c1/b0/e1/replay/s0/trackID=1/",
+        ] {
+            assert_eq!(match_uniview_stream_path(path, 2), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn uniview_replay_deadline_tracks_position_pause_and_scale() {
+        let (source, _) =
+            match_uniview_stream_path("/c1/b1700000000/e1700000010/replay/s0/", 1).unwrap();
+        let profile = StreamProfile::new(sim_media::builtin_clip(), None, None);
+        let mut session = Stream::new(source, profile);
+        let started = Instant::now();
+        session.playing_since = Some(started);
+        session.speed = 2.0;
+        assert_eq!(
+            session.replay_deadline(started),
+            Some(started + Duration::from_secs(5))
+        );
+
+        session.pause(started + Duration::from_secs(2));
+        let resumed = started + Duration::from_secs(20);
+        assert_eq!(session.replay_position_at(resumed), Duration::from_secs(4));
+        assert_eq!(session.replay_deadline(resumed), None);
+
+        session.playing_since = Some(resumed);
+        session.speed = 0.5;
+        let end = resumed + Duration::from_secs(12);
+        assert_eq!(session.replay_deadline(resumed), Some(end));
+        assert_eq!(session.replay_position_at(end), Duration::from_secs(10));
+        assert_eq!(session.replay_deadline(end), Some(end));
     }
 }

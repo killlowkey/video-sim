@@ -259,6 +259,7 @@ const FIELD_META: Record<string, FieldMeta> = {
   device_type: { label: '设备类型', section: 'primary' },
   serial_number: { label: '序列号', placeholder: '自动', mono: true, section: 'primary' },
   sdk_url: { label: 'ItcNetTVSDK 地址', mono: true },
+  api_url: { label: '宇视 API 地址', mono: true },
   mac_address: { label: 'MAC 地址', mono: true },
   active_sessions: { label: '在线会话数', mono: true },
   alarm_listeners: { label: '告警监听连接', mono: true },
@@ -306,6 +307,9 @@ export function protocolMeta(driverId: string, driver?: Driver): ProtocolVisual 
   }
   if (id === 'rtmp' || id.includes('rtmp')) {
     return { label: 'RTMP', tone: 'rtsp', defaultNamePrefix: 'RTMP 推流源' }
+  }
+  if (id === 'uniview') {
+    return { label: '宇视 Uniview', tone: 'sdk', defaultNamePrefix: '宇视设备' }
   }
   if (id === 'itc_nettv') {
     return { label: 'ItcNetTVSDK', tone: 'sdk', defaultNamePrefix: 'ITC SDK 设备' }
