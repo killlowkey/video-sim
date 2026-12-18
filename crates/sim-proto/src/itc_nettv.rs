@@ -83,7 +83,7 @@ fn default_username() -> String {
 }
 
 fn default_password() -> String {
-    "admin123".into()
+    "admin".into()
 }
 
 fn default_channels() -> u16 {
@@ -1641,7 +1641,7 @@ impl ProtocolDriver for ItcNetTvDriver {
                     "rtsp_port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
                     "device_type": { "type": "string", "enum": ["ipc", "nvr", "lb"], "default": "ipc" },
                     "username": { "type": "string", "default": "admin", "maxLength": 64 },
-                    "password": { "type": "string", "default": "admin123", "maxLength": 128 },
+                    "password": { "type": "string", "default": "admin", "maxLength": 128 },
                     "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
                     "model": { "type": "string", "default": "VideoSim-ITC-IPC", "maxLength": 64 },
                     "serial_number": { "type": "string", "maxLength": 64 },
@@ -3601,7 +3601,7 @@ mod tests {
         let snap = inst.snapshot().await;
         assert_eq!(snap.details["channel_online"], json!([true, true]));
         let port = snap.details["sdk_port"].as_u64().unwrap() as u16;
-        let session_id = digest_login(port, "admin", "admin123").await;
+        let session_id = digest_login(port, "admin", "admin").await;
         let query = format!("/TVAPI/V1.0/Device/GetDevConfig?command=300&session_id={session_id}");
 
         let event = inst

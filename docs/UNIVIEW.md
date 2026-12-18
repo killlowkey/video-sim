@@ -5,7 +5,7 @@
 ## 连接方式与账号密码
 
 - 设备不绑定特定地址，HTTP 端口（`port`）和 RTSP 端口（`rtsp_port`）均监听全部网卡，设为 `0` 自动分配；端口和 RTSP 地址在设备配置里，不需要也不接受 `bind_ip`。
-- 账号密码写在设备配置的 `username` / `password`（默认 `admin` / `videosim-uniview`），修改配置并重启设备即可生效，不再通过环境变量设置。
+- 账号密码写在设备配置的 `username` / `password`（默认 `admin` / `admin`），修改配置并重启设备即可生效，不再通过环境变量设置。
 - HTTP 接口 `/LAPI/*` 全部使用 Digest 鉴权（realm `Uniview`，`qop=auth`）。`GET /LAPI/V1.1/System/Security/RSA` 无需鉴权，返回当前进程生成的 RSA 公钥；`/LAPI/V1.1/System/Security/User` 支持 GET/POST/PUT/DELETE，添加和修改用户时 `PIN`/`NewPIN`/`OldPIN` 须用该公钥 RSA（PKCS#1 v1.5）加密后 Base64 下发。管理员可以新增、改密、改级别、删除用户，新账号随后即可用 HTTP Digest 登录；非管理员只能修改自己的密码。
 - RTSP 预览/回放同样使用 Digest，账号密码与 HTTP 一致。
 

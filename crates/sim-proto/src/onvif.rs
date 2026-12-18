@@ -52,7 +52,7 @@ fn default_username() -> String {
 }
 
 fn default_password() -> String {
-    "admin123".into()
+    "admin".into()
 }
 
 fn default_channels() -> u16 {
@@ -273,7 +273,7 @@ impl ProtocolDriver for OnvifDriver {
                     "port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
                     "rtsp_port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
                     "username": { "type": "string", "default": "admin", "maxLength": 64 },
-                    "password": { "type": "string", "default": "admin123", "maxLength": 128 },
+                    "password": { "type": "string", "default": "admin", "maxLength": 128 },
                     "channels": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS, "default": 1 },
                     "manufacturer": { "type": "string", "default": "VideoSim", "maxLength": 64 },
                     "model": { "type": "string", "default": "IPC-ONVIF-S", "maxLength": 64 },

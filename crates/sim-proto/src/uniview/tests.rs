@@ -42,7 +42,7 @@ async fn start(channels: u16) -> (Box<dyn DeviceInstance>, Client) {
             .unwrap()
             .to_owned(),
         username: "admin".into(),
-        password: "videosim-uniview".into(),
+        password: "admin".into(),
         cookie: None,
     };
     (instance, client)
@@ -252,7 +252,7 @@ async fn lapi_preview_replay_and_http_user_management() {
         let live = client.get(&format!("{STREAM}/{sub}/LiveStreamURL")).await;
         let url = live["URL"].as_str().unwrap();
         assert!(url.ends_with(&format!("/unicast/c1/s{sub}/live")));
-        receive_rtp(url, "admin", "videosim-uniview").await;
+        receive_rtp(url, "admin", "admin").await;
     }
     device
         .action(TOGGLE_CHANNEL_STATUS, json!({"channel":1,"online":false}))
@@ -291,7 +291,7 @@ async fn lapi_preview_replay_and_http_user_management() {
     let replay = client.get(&format!("{STREAM}/RecordURL?{range}")).await;
     let url = replay["URL"].as_str().unwrap();
     assert!(url.contains("/c1/b") && url.ends_with("/replay/s0/"));
-    receive_rtp(url, "admin", "videosim-uniview").await;
+    receive_rtp(url, "admin", "admin").await;
 
     // RSA public key + HTTP user management (add / update / delete, login as new user).
     let rsa_target = "/LAPI/V1.1/System/Security/RSA";

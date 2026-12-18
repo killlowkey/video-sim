@@ -71,7 +71,7 @@ impl Default for Config {
             rtsp_port: 0,
             channels: 1,
             username: "admin".into(),
-            password: "videosim-uniview".into(),
+            password: "admin".into(),
             media_file: None,
             fps: None,
             record_days: 7,
@@ -125,7 +125,7 @@ impl ProtocolDriver for UniviewDriver {
                     "rtsp_port": {"type":"integer", "title":"RTSP 端口", "minimum":0, "maximum":65535, "default":0},
                     "channels": {"type":"integer", "minimum":1, "maximum":MAX_CHANNELS, "default":1},
                     "username": {"type":"string", "title":"登录用户名", "default":"admin", "maxLength":64},
-                    "password": {"type":"string", "title":"登录密码", "default":"videosim-uniview", "maxLength":128},
+                    "password": {"type":"string", "title":"登录密码", "default":"admin", "maxLength":128},
                     "media_file": {"type":"string"},
                     "fps": {"type":"integer", "minimum":1, "maximum":60},
                     "record_days": {"type":"integer", "minimum":0, "maximum":30, "default":7}
