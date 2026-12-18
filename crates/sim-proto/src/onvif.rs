@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::rtsp::{RtspServer, spawn_rtsp};
+use crate::rtsp::{RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, now_unix_ms, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
@@ -269,6 +269,7 @@ impl ProtocolDriver for OnvifDriver {
                         }
                     }),
                 },
+                channel_status_action(MAX_CHANNELS),
             ],
         }
     }
@@ -352,6 +353,7 @@ impl DeviceInstance for OnvifInstance {
                 "rtsp_port": self.ctx.rtsp_port,
                 "rtsp_url": rtsp_url,
                 "stream_urls": stream_urls,
+                "channel_online": self.rtsp.channel_status().snapshot(),
                 "username": self.ctx.cfg.username,
                 "channels": self.ctx.cfg.channels,
                 "manufacturer": self.ctx.cfg.manufacturer,
@@ -419,6 +421,7 @@ impl DeviceInstance for OnvifInstance {
                 ptz.zoom = zoom;
                 Ok(json!({ "preset": input.preset, "pan": pan, "tilt": tilt, "zoom": zoom }))
             }
+            TOGGLE_CHANNEL_STATUS => self.rtsp.toggle_channel_status(&params),
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }
@@ -1106,6 +1109,13 @@ mod tests {
         assert!(dt.contains("200 OK"));
         assert!(dt.contains("GetSystemDateAndTimeResponse"));
 
+        instance
+            .action(
+                TOGGLE_CHANNEL_STATUS,
+                json!({"channel": 2, "online": false}),
+            )
+            .await
+            .unwrap();
         let profiles = post_soap(
             addr,
             "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetProfiles/></s:Body></s:Envelope>",

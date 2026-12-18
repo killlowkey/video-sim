@@ -1612,6 +1612,57 @@ tr:hover .row-chevron {
   max-width: 860px;
 }
 
+.detail-channel-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.detail-channel-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "label endpoint control";
+  align-items: center;
+  gap: 8px 16px;
+  min-height: 48px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.detail-channel-row:last-child {
+  border-bottom: none;
+}
+
+.detail-channel-row > strong {
+  grid-area: label;
+}
+
+.detail-channel-endpoint {
+  grid-area: endpoint;
+  min-width: 0;
+}
+
+.detail-channel-endpoint:empty {
+  display: none;
+}
+
+.detail-channel-control {
+  grid-area: control;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .detail-channel-row {
+    grid-template-areas: "label . control";
+  }
+
+  .detail-channel-endpoint {
+    grid-area: auto / 1 / auto / -1;
+  }
+}
+
 .event-studio {
   display: flex;
   flex-direction: column;

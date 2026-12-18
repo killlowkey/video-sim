@@ -86,11 +86,20 @@ try {
   assert.ok(asset, 'Embedded index references a bundled JS entry')
   await call(url, asset[1])
   assert.deepEqual(await (await call(url, '/api/v1/health')).json(), { status: 'ok' })
-  const device = await (await call(url, '/api/v1/devices', 'POST', { name: 'Smoke', driver: 'onvif' })).json()
+  const device = await (await call(url, '/api/v1/devices', 'POST', { name: 'Smoke', driver: 'onvif', config: { channels: 2 } })).json()
   const path = `/api/v1/devices/${device.id}`
-  await call(url, path + '/start', 'POST')
+  const startDevice = async () => (await (await call(url, path + '/start', 'POST')).json()).details
+  const readDevice = async () => (await (await call(url, path)).json()).state.details
+  assert.deepEqual((await startDevice()).channel_online, [true, true])
+  await call(url, path + '/actions/toggle_channel_status', 'POST', { channel: 2, online: false })
+  assert.deepEqual((await readDevice()).channel_online, [true, false])
+  await call(url, path + '/actions/toggle_channel_status', 'POST', { channel: 2, online: true })
+  assert.deepEqual((await readDevice()).channel_online, [true, true])
   await testStdio(url, device.id)
-  assert.match((await (await call(url, path + '/state')).json()).details.ptz, /P 0\.50/)
+  assert.match((await readDevice()).ptz, /P 0\.50/)
+  await call(url, path + '/actions/toggle_channel_status', 'POST', { channel: 1, online: false })
+  await call(url, path + '/stop', 'POST')
+  assert.deepEqual((await startDevice()).channel_online, [true, true])
   await call(url, path + '/stop', 'POST')
   await stop(server)
   const restarted = await start()

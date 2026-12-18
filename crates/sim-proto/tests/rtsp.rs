@@ -1,27 +1,44 @@
 use std::io;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sim_proto::drivers;
-use sim_sdk::{DeviceInstance, DeviceSpec};
+use sim_sdk::{DeviceInstance, DeviceSpec, DriverError};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-async fn start() -> (Box<dyn DeviceInstance>, String) {
+const TOGGLE_CHANNEL_STATUS: &str = "toggle_channel_status";
+const TCP_TRANSPORT: &str = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
+
+async fn start_driver(driver_id: &str, config: Value) -> Box<dyn DeviceInstance> {
     let driver = drivers()
         .into_iter()
-        .find(|d| d.descriptor().id == "rtsp")
+        .find(|d| d.descriptor().id == driver_id)
         .unwrap();
-    let instance = driver
+    let desc = driver.descriptor();
+    let toggle = desc
+        .actions
+        .iter()
+        .find(|action| action.id == TOGGLE_CHANNEL_STATUS)
+        .unwrap();
+    assert_eq!(
+        toggle.input_schema["required"],
+        json!(["channel", "online"])
+    );
+    driver
         .start(DeviceSpec {
-            id: "test-rtsp".into(),
+            id: format!("test-{driver_id}"),
             name: "Loopback camera".into(),
-            driver: "rtsp".into(),
-            config: json!({"port": 0}),
+            driver: driver_id.into(),
+            config,
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn start() -> (Box<dyn DeviceInstance>, String) {
+    let instance = start_driver("rtsp", json!({"port": 0})).await;
     let snapshot = instance.snapshot().await;
     assert_eq!(snapshot.status, "running");
     let url = snapshot.details["url"].as_str().unwrap().to_owned();
@@ -186,6 +203,182 @@ async fn rtsp_negotiates_video_and_tears_down_on_loopback() {
     instance.stop().await.unwrap();
     assert_eq!(instance.snapshot().await.status, "stopped");
     assert!(TcpStream::connect(addr).await.is_err());
+}
+
+#[tokio::test]
+async fn rtsp_channel_status_validates_and_resets_on_restart() {
+    let (instance, url) = start().await;
+    let details = instance.snapshot().await.details;
+    assert_eq!(details["stream_urls"], json!([url]));
+    assert_eq!(details["channel_online"], json!([true]));
+    for params in [
+        json!({"online": false}),
+        json!({"channel": 1}),
+        json!({"channel": 0, "online": false}),
+        json!({"channel": 2, "online": false}),
+        json!({"channel": "1", "online": false}),
+        json!({"channel": 1, "online": "false"}),
+        json!({"channel": 1, "online": false, "extra": true}),
+    ] {
+        assert!(matches!(
+            instance.action(TOGGLE_CHANNEL_STATUS, params).await,
+            Err(DriverError::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        instance.snapshot().await.details["channel_online"],
+        json!([true])
+    );
+    let params = json!({"channel": 1, "online": false});
+    assert_eq!(
+        instance
+            .action(TOGGLE_CHANNEL_STATUS, params.clone())
+            .await
+            .unwrap(),
+        params
+    );
+    assert_eq!(
+        instance.snapshot().await.details["channel_online"],
+        json!([false])
+    );
+    let addr = url
+        .strip_prefix("rtsp://")
+        .unwrap()
+        .strip_suffix("/live")
+        .unwrap();
+    let mut stream = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    for target in [&*url, "/live/ch1/?alias=1"] {
+        send(&mut stream, "DESCRIBE", target, 1, "").await;
+        assert!(text(&mut stream).await.0.starts_with("RTSP/1.0 503"));
+    }
+    instance.stop().await.unwrap();
+
+    let (restarted, _) = start().await;
+    assert_eq!(
+        restarted.snapshot().await.details["channel_online"],
+        json!([true])
+    );
+    restarted.stop().await.unwrap();
+}
+
+async fn setup(addr: &str, track: &str) -> (BufReader<TcpStream>, String) {
+    let mut stream = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    send(&mut stream, "SETUP", track, 1, TCP_TRANSPORT).await;
+    let (headers, _) = text(&mut stream).await;
+    assert!(headers.starts_with("RTSP/1.0 200 OK"), "{headers}");
+    let session = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Session: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    (stream, format!("Session: {session}\r\n"))
+}
+
+async fn expect_rtp(stream: &mut BufReader<TcpStream>) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match read_reply(stream).await.unwrap() {
+                Reply::Binary(0, _) => break,
+                Reply::Binary(1, _) => (),
+                _ => panic!("expected interleaved RTP"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn play(stream: &mut BufReader<TcpStream>, target: &str, session: &str) {
+    send(stream, "PLAY", target, 2, session).await;
+    let (headers, _) = text(stream).await;
+    assert!(headers.starts_with("RTSP/1.0 200 OK"), "{headers}");
+    expect_rtp(stream).await;
+}
+
+#[tokio::test]
+async fn onvif_channel_offline_disconnects_only_targeted_live_streams() {
+    let instance = start_driver("onvif", json!({"channels": 2})).await;
+    let details = instance.snapshot().await.details;
+    assert_eq!(details["channel_online"], json!([true, true]));
+    let ch2_url = details["stream_urls"][1].as_str().unwrap();
+    let addr = ch2_url
+        .strip_prefix("rtsp://")
+        .unwrap()
+        .strip_suffix("/live/ch2")
+        .unwrap();
+    assert_eq!(
+        details["stream_urls"],
+        json!([format!("rtsp://{addr}/live/ch1"), ch2_url])
+    );
+
+    let (mut ch1, ch1_session) = setup(addr, "/live/trackID=0").await;
+    play(&mut ch1, "/live/ch1", &ch1_session).await;
+    let ch2_track = format!("{ch2_url}/trackID=0");
+    let (mut ch2, ch2_session) = setup(addr, &ch2_track).await;
+    play(&mut ch2, ch2_url, &ch2_session).await;
+    let (mut pending_ch2, pending_session) = setup(addr, &ch2_track).await;
+    let replay_track = "/replay/ch2?from=0/trackID=0";
+    let (mut replay, replay_session) = setup(addr, replay_track).await;
+    play(&mut replay, "/replay/ch2?from=0", &replay_session).await;
+
+    instance
+        .action(
+            TOGGLE_CHANNEL_STATUS,
+            json!({"channel": 2, "online": false}),
+        )
+        .await
+        .unwrap();
+    let offline = instance.snapshot().await.details;
+    assert_eq!(offline["channel_online"], json!([true, false]));
+    assert_eq!(offline["stream_urls"], details["stream_urls"]);
+    assert_eq!(offline["active_streams"], 2);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match read_reply(&mut ch2).await {
+                Ok(Reply::Binary(..)) => (),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                _ => panic!("expected channel 2 to disconnect"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    send(&mut pending_ch2, "PLAY", ch2_url, 2, &pending_session).await;
+    assert!(text(&mut pending_ch2).await.0.starts_with("RTSP/1.0 503"));
+    let mut newcomer = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    send(&mut newcomer, "SETUP", &ch2_track, 1, TCP_TRANSPORT).await;
+    assert!(text(&mut newcomer).await.0.starts_with("RTSP/1.0 503"));
+
+    send(&mut ch1, "GET_PARAMETER", "/live", 3, &ch1_session).await;
+    assert!(text(&mut ch1).await.0.starts_with("RTSP/1.0 200 OK"));
+    expect_rtp(&mut ch1).await;
+    send(
+        &mut replay,
+        "GET_PARAMETER",
+        "/replay/ch2",
+        3,
+        &replay_session,
+    )
+    .await;
+    assert!(text(&mut replay).await.0.starts_with("RTSP/1.0 200 OK"));
+    expect_rtp(&mut replay).await;
+    let (mut new_replay, new_replay_session) = setup(addr, replay_track).await;
+    play(&mut new_replay, "/replay/ch2?from=0", &new_replay_session).await;
+
+    instance
+        .action(TOGGLE_CHANNEL_STATUS, json!({"channel": 2, "online": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        instance.snapshot().await.details["channel_online"],
+        json!([true, true])
+    );
+    let (mut ch2_again, session) = setup(addr, &ch2_track).await;
+    play(&mut ch2_again, ch2_url, &session).await;
+    instance.stop().await.unwrap();
 }
 
 #[tokio::test]

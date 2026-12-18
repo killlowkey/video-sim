@@ -630,13 +630,23 @@ struct Status {
     active_streams: usize,
     registration: &'static str,
     streams: Vec<StreamSnapshot>,
+    channel_online: Vec<bool>,
+}
+
+enum EndpointCommand {
+    StopStream(String, oneshot::Sender<bool>),
+    SetChannelOnline {
+        index: usize,
+        online: bool,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 struct GbInstance {
     worker: Worker,
     status: Arc<Mutex<Status>>,
     presets: Arc<Mutex<PresetStore>>,
-    stop_stream_tx: mpsc::UnboundedSender<(String, oneshot::Sender<bool>)>,
+    command_tx: mpsc::UnboundedSender<EndpointCommand>,
     device_id: String,
     channels: Vec<String>,
     upstream: SocketAddrV4,
@@ -714,6 +724,19 @@ impl ProtocolDriver for GbDriver {
                         "properties": {
                             "preset_id": { "type": "integer", "minimum": 1, "maximum": 255, "default": 1 },
                             "channel_id": { "type": "string", "pattern": "^[0-9]{20}$" }
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: "toggle_channel_status".into(),
+                    description: "设置指定通道的在线状态。离线时停止实时推流，不影响录像回放。".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["channel", "online"],
+                        "properties": {
+                            "channel": { "type": "integer", "minimum": 1, "maximum": MAX_CHANNELS },
+                            "online": { "type": "boolean" }
                         }
                     }),
                 },
@@ -887,19 +910,20 @@ async fn start(
     traffic: Arc<TrafficMeter>,
 ) -> Result<GbInstance, DriverError> {
     let (link, local) = SipLink::connect(&operator, cfg.local_port).await?;
+    let device_id = cfg.device_id.clone();
+    let channels = cfg.channel_ids();
     let status = Arc::new(Mutex::new(Status {
         registered: false,
         active_streams: 0,
         registration: "registering",
         streams: Vec::new(),
+        channel_online: vec![true; channels.len()],
     }));
-    let device_id = cfg.device_id.clone();
-    let channels = cfg.channel_ids();
     let presets = Arc::new(Mutex::new(PresetStore::new(&channels)));
     let upstream = operator.upstream;
     let platform_id = operator.platform_id.clone();
     let transport = operator.transport;
-    let (stop_stream_tx, stop_stream_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
     let endpoint = Endpoint {
         link,
         local,
@@ -921,7 +945,7 @@ async fn start(
         heartbeat: None,
         missed_heartbeats: 0,
         streams: HashMap::new(),
-        stop_stream_rx,
+        command_rx,
         traffic,
     };
     let worker = Worker::spawn(move |stop| endpoint.run(stop));
@@ -929,7 +953,7 @@ async fn start(
         worker,
         status,
         presets,
-        stop_stream_tx,
+        command_tx,
         device_id,
         channels,
         upstream,
@@ -1001,6 +1025,7 @@ impl DeviceInstance for GbInstance {
                 "device_id": self.device_id,
                 "channels": self.channels.len(),
                 "channel_ids": self.channels,
+                "channel_online": state.channel_online,
                 "upstream_host": self.upstream.ip().to_string(),
                 "upstream_port": self.upstream.port(),
                 "upstream": self.upstream.to_string(),
@@ -1043,6 +1068,32 @@ impl DeviceInstance for GbInstance {
         }
 
         match action {
+            "toggle_channel_status" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ToggleInput {
+                    channel: usize,
+                    online: bool,
+                }
+
+                let input = config::<ToggleInput>(&params)?;
+                if !(1..=self.channels.len()).contains(&input.channel) {
+                    return Err(DriverError::Invalid(format!(
+                        "通道编号须在 1–{} 之间",
+                        self.channels.len()
+                    )));
+                }
+                let (reply, done) = oneshot::channel();
+                self.command_tx
+                    .send(EndpointCommand::SetChannelOnline {
+                        index: input.channel - 1,
+                        online: input.online,
+                        reply,
+                    })
+                    .map_err(|_| runtime("国标设备已停止"))?;
+                done.await.map_err(|_| runtime("国标设备已停止"))?;
+                Ok(json!({ "channel": input.channel, "online": input.online }))
+            }
             "set_preset" => {
                 let p = config::<SetPresetParams>(&params)?;
                 if p.preset_id == 0 {
@@ -1092,7 +1143,11 @@ impl DeviceInstance for GbInstance {
 
     async fn stop_stream(&self, call_id: &str) -> Result<bool, DriverError> {
         let (tx, rx) = oneshot::channel();
-        if self.stop_stream_tx.send((call_id.to_owned(), tx)).is_err() {
+        if self
+            .command_tx
+            .send(EndpointCommand::StopStream(call_id.to_owned(), tx))
+            .is_err()
+        {
             return Ok(false);
         }
         Ok(timeout(Duration::from_secs(2), rx)
@@ -1161,7 +1216,7 @@ struct Endpoint {
     heartbeat: Option<Transaction>,
     missed_heartbeats: u8,
     streams: HashMap<String, Stream>,
-    stop_stream_rx: mpsc::UnboundedReceiver<(String, oneshot::Sender<bool>)>,
+    command_rx: mpsc::UnboundedReceiver<EndpointCommand>,
     traffic: Arc<TrafficMeter>,
 }
 
@@ -1171,10 +1226,16 @@ impl Endpoint {
             let wakeup = self.next_wakeup();
             tokio::select! {
                 _ = &mut stop => break,
-                Some((call_id, reply)) = self.stop_stream_rx.recv() => {
-                    let stopped = self.stop_stream_by_call_id(&call_id).await;
-                    let _ = reply.send(stopped);
-                }
+                Some(command) = self.command_rx.recv() => match command {
+                    EndpointCommand::StopStream(call_id, reply) => {
+                        let stopped = self.stop_stream_by_call_id(&call_id).await;
+                        let _ = reply.send(stopped);
+                    }
+                    EndpointCommand::SetChannelOnline { index, online, reply } => {
+                        self.set_channel_online(index, online);
+                        let _ = reply.send(());
+                    }
+                },
                 result = self.link.recv_message() => {
                     match result {
                         Ok(Some(message)) => self.handle(message).await,
@@ -1284,6 +1345,36 @@ impl Endpoint {
         let _ = self.send(&bye).await;
         self.update_stream_status();
         true
+    }
+
+    fn set_channel_online(&mut self, index: usize, online: bool) {
+        if online {
+            self.status.lock().unwrap().channel_online[index] = true;
+            return;
+        }
+
+        // The device URI also accepts live requests; treat it as an alias for channel 1.
+        let channel_id = &self.channels[index];
+        let device_id = &self.cfg.device_id;
+        self.streams.retain(|_, stream| {
+            let matches_channel =
+                &stream.channel_id == channel_id || (index == 0 && &stream.channel_id == device_id);
+            !matches_channel || stream.mode != StreamMode::Play
+        });
+        let snapshots = self.build_stream_snapshots();
+        let mut status = self.status.lock().unwrap();
+        status.channel_online[index] = false;
+        status.active_streams = snapshots.len();
+        status.streams = snapshots;
+    }
+
+    fn is_channel_online(&self, target_id: &str) -> bool {
+        let index = self
+            .channels
+            .iter()
+            .position(|id| id == target_id)
+            .unwrap_or(0);
+        self.status.lock().unwrap().channel_online[index]
     }
 
     fn set_status(&self, registration: &'static str) {
@@ -1768,14 +1859,20 @@ impl Endpoint {
             "Catalog" => {
                 response_device_id = id.as_str();
                 let mut items = String::new();
+                let status = self.status.lock().unwrap();
                 for (idx, ch_id) in self.channels.iter().enumerate() {
                     let ch_name = if channel_count == 1 {
                         name.clone()
                     } else {
                         format!("{name}-CH{:02}", idx + 1)
                     };
+                    let online = if status.channel_online[idx] {
+                        "ON"
+                    } else {
+                        "OFF"
+                    };
                     items.push_str(&format!(
-                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><IPAddress>{local_ip}</IPAddress><Port>{local_port}</Port><Status>ON</Status><Longitude>0.0</Longitude><Latitude>0.0</Latitude><Info><PTZType>1</PTZType></Info></Item>",
+                        "<Item><DeviceID>{ch_id}</DeviceID><Name>{ch_name}</Name><Manufacturer>VideoSim</Manufacturer><Model>EmbeddedH264</Model><Owner>VideoSim</Owner><CivilCode>{}</CivilCode><Address>Lab</Address><Parental>0</Parental><ParentID>{id}</ParentID><SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy><IPAddress>{local_ip}</IPAddress><Port>{local_port}</Port><Status>{online}</Status><Longitude>0.0</Longitude><Latitude>0.0</Latitude><Info><PTZType>1</PTZType></Info></Item>",
                         &ch_id[..6]
                     ));
                 }
@@ -1972,6 +2069,12 @@ impl Endpoint {
         let Some(invite) = transaction(message) else {
             return;
         };
+        if offer.mode == StreamMode::Play && !self.is_channel_online(target_id) {
+            let _ = self
+                .send(&reply(message, "480 Temporarily Unavailable"))
+                .await;
+            return;
+        }
 
         let (media_sink, port, media_proto, mut extra_sdp) = if offer.is_tcp {
             let Ok(Ok(tcp)) = timeout(CONNECT_WINDOW, TcpStream::connect(offer.destination)).await

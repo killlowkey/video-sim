@@ -28,7 +28,7 @@ use crate::itc_events::{
     MAX_UPLOAD_IMAGE_BYTES, apply_alarm_overrides, build_classroom_head, resolve_custom_image,
     resolve_event, scenario_events,
 };
-use crate::rtsp::{RtspServer, spawn_rtsp};
+use crate::rtsp::{RtspChannelStatus, RtspServer, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, runtime};
 
 const MAX_HTTP_HEADER: usize = 16 * 1024;
@@ -259,7 +259,7 @@ struct ItcContext {
     traffic: Arc<TrafficMeter>,
     sessions: Mutex<HashMap<String, Session>>,
     nonces: Mutex<HashMap<String, Instant>>,
-    channel_online: Mutex<BTreeMap<u32, bool>>,
+    channel_status: RtspChannelStatus,
     event_tx: broadcast::Sender<String>,
     logout_tx: broadcast::Sender<String>,
     alarm_listeners: AtomicUsize,
@@ -484,21 +484,14 @@ impl ItcContext {
         channel: u32,
         online_override: Option<bool>,
     ) -> Value {
-        let online = online_override.unwrap_or_else(|| {
-            *self
-                .channel_online
-                .lock()
-                .unwrap()
-                .get(&channel)
-                .unwrap_or(&true)
-        });
+        let ch_u16 = u16::try_from(channel).unwrap_or(1);
+        let online = online_override.unwrap_or_else(|| self.channel_status.is_online(ch_u16));
         let rec_status = *self
             .record_status
             .lock()
             .unwrap()
             .get(&channel)
             .unwrap_or(&1);
-        let ch_u16 = u16::try_from(channel).unwrap_or(1);
         let url = self.channel_stream_url_for(host, ch_u16);
         json!({
             "Channel": channel,
@@ -636,7 +629,8 @@ impl ItcContext {
                         .map(|n| n != 0)
                 })
                 .unwrap_or(true);
-            self.channel_online.lock().unwrap().insert(channel, online);
+            // The channel range was validated above (at most MAX_CHANNELS).
+            self.channel_status.set_online(channel as u16, online)?;
             detail_summary = Some(if online {
                 "上线".into()
             } else {
@@ -1780,12 +1774,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             "02:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
             mac_hash[0], mac_hash[1], mac_hash[2], mac_hash[3], mac_hash[4]
         );
-        let mut channel_online = BTreeMap::new();
-        let mut record_status = BTreeMap::new();
-        for ch in 1..=u32::from(cfg.channels) {
-            channel_online.insert(ch, true);
-            record_status.insert(ch, 1);
-        }
+        let record_status = (1..=u32::from(cfg.channels)).map(|ch| (ch, 1)).collect();
 
         let (event_tx, _) = broadcast::channel(256);
         let (logout_tx, _) = broadcast::channel(32);
@@ -1801,7 +1790,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             traffic: Arc::clone(&self.traffic),
             sessions: Mutex::new(HashMap::new()),
             nonces: Mutex::new(HashMap::new()),
-            channel_online: Mutex::new(channel_online),
+            channel_status: rtsp.channel_status(),
             event_tx,
             logout_tx,
             alarm_listeners: AtomicUsize::new(0),
@@ -1860,6 +1849,7 @@ impl DeviceInstance for ItcInstance {
                 "rtsp_port": self.ctx.rtsp_port,
                 "rtsp_url": self.rtsp.url(),
                 "stream_urls": stream_urls,
+                "channel_online": self.ctx.channel_status.snapshot(),
                 "device_type": self.ctx.cfg.device_type.to_uppercase(),
                 "model": self.ctx.cfg.model,
                 "serial_number": self.ctx.serial_number,
@@ -3578,6 +3568,67 @@ mod tests {
         let body_json: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body_json["Code"], 0);
         body_json["Data"]["SessionId"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn itc_channel_status_is_shared_by_actions_and_sdk_queries() {
+        let driver = ItcNetTvDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let inst = driver
+            .start(DeviceSpec {
+                id: "itc-channel-test".into(),
+                name: "SimITC".into(),
+                driver: "itc_nettv".into(),
+                config: json!({ "device_type": "nvr", "channels": 2 }),
+            })
+            .await
+            .unwrap();
+        let snap = inst.snapshot().await;
+        assert_eq!(snap.details["channel_online"], json!([true, true]));
+        let port = snap.details["sdk_port"].as_u64().unwrap() as u16;
+        let session_id = digest_login(port, "admin", "admin123").await;
+        let query = format!("/TVAPI/V1.0/Device/GetDevConfig?command=300&session_id={session_id}");
+
+        let event = inst
+            .action(
+                "toggle_channel_status",
+                json!({ "channel": 2, "online": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(event["command_hex"], "0x7001");
+        assert_eq!(
+            inst.snapshot().await.details["channel_online"],
+            json!([true, false])
+        );
+        let channels = http_json_call(port, "GET", &query, None).await;
+        assert_eq!(channels["Data"]["Channels"][0]["Online"], 1);
+        assert_eq!(channels["Data"]["Channels"][1]["Online"], 0);
+        assert!(
+            inst.action(
+                "toggle_channel_status",
+                json!({ "channel": 3, "online": false })
+            )
+            .await
+            .is_err()
+        );
+
+        inst.action(
+            "trigger_event",
+            json!({ "event_type": "channel_status", "channel": 2, "online": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inst.snapshot().await.details["channel_online"],
+            json!([true, true])
+        );
+        let channels = http_json_call(port, "GET", &query, None).await;
+        assert_eq!(channels["Data"]["Channels"][1]["Online"], 1);
+        inst.stop().await.unwrap();
     }
 
     #[tokio::test]

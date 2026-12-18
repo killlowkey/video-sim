@@ -124,6 +124,17 @@ fn parse_ptz_cmd_presets_and_validation() {
 }
 
 fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str) -> String {
+    request_to(DEVICE, method, call, cseq, to_tag, body)
+}
+
+fn request_to(
+    device: &str,
+    method: &str,
+    call: &str,
+    cseq: u32,
+    to_tag: Option<&str>,
+    body: &str,
+) -> String {
     let tag = to_tag.map(|t| format!(";tag={t}")).unwrap_or_default();
     let content_type = match method {
         "INVITE" => "Content-Type: application/sdp\r\n",
@@ -132,7 +143,7 @@ fn request(method: &str, call: &str, cseq: u32, to_tag: Option<&str>, body: &str
         _ => "",
     };
     format!(
-        "{method} sip:{DEVICE}@{REALM} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK{call}{cseq};rport\r\nFrom: <sip:{PLATFORM}@{REALM}>;tag=loopback\r\nTo: <sip:{DEVICE}@{REALM}>{tag}\r\nCall-ID: {call}\r\nCSeq: {cseq} {method}\r\n{content_type}Content-Length: {}\r\n\r\n{body}",
+        "{method} sip:{device}@{REALM} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK{call}{cseq};rport\r\nFrom: <sip:{PLATFORM}@{REALM}>;tag=loopback\r\nTo: <sip:{device}@{REALM}>{tag}\r\nCall-ID: {call}\r\nCSeq: {cseq} {method}\r\n{content_type}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -669,4 +680,199 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
     let (stopped, ()) = tokio::join!(stopping, platform_shutdown);
     stopped.unwrap();
     assert_eq!(instance.snapshot().await.status, "stopped");
+}
+
+async fn catalog_statuses(
+    platform: &UdpSocket,
+    peer: std::net::SocketAddr,
+    sn: u32,
+) -> Vec<(String, String)> {
+    let query = format!(
+        "<Query><CmdType>Catalog</CmdType><SN>{sn}</SN><DeviceID>{DEVICE}</DeviceID></Query>"
+    );
+    let call_id = format!("catalog-{sn}");
+    send(
+        platform,
+        peer,
+        &request("MESSAGE", &call_id, 1, None, &query),
+    )
+    .await;
+    let (ack, _) = recv(platform, |m| {
+        m.get_header("Call-ID") == Some(call_id.as_str())
+    })
+    .await;
+    assert!(ok(&ack));
+    let (catalog, _) = recv(platform, |m| m.body.contains("<CmdType>Catalog</CmdType>")).await;
+    send(platform, peer, &reply(&catalog, "200 OK").serialize()).await;
+    let doc = roxmltree::Document::parse(strip_xml_decl(&catalog.body)).unwrap();
+    doc.descendants()
+        .filter(|node| node.has_tag_name("Item"))
+        .map(|item| {
+            (
+                xml_child_text(item, "DeviceID").unwrap().to_owned(),
+                xml_child_text(item, "Status").unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+async fn invite_to(
+    platform: &UdpSocket,
+    peer: std::net::SocketAddr,
+    channel: &str,
+    call: &str,
+    offer: &str,
+) -> SipMessage {
+    send(
+        platform,
+        peer,
+        &request_to(channel, "INVITE", call, 1, None, offer),
+    )
+    .await;
+    recv(platform, |m| m.get_header("Call-ID") == Some(call))
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn loopback_channel_status_controls_catalog_and_live_only() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "channels": 2 })).unwrap();
+    let channels = cfg.channel_ids();
+    let instance = start(
+        cfg,
+        "camera".into(),
+        operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        StreamProfile::new(builtin_clip(), None, None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (register, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform, peer, &reply(&register, "200 OK").serialize()).await;
+    let (keepalive, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform, peer, &reply(&keepalive, "200 OK").serialize()).await;
+
+    let initial = instance.snapshot().await;
+    assert_eq!(initial.details["channel_ids"], json!(channels));
+    assert_eq!(initial.details["channel_online"], json!([true, true]));
+    let both_online = [
+        (channels[0].clone(), "ON".to_owned()),
+        (channels[1].clone(), "ON".to_owned()),
+    ];
+    assert_eq!(catalog_statuses(&platform, peer, 1).await, both_online);
+    for invalid in [
+        json!({ "channel": 0, "online": false }),
+        json!({ "channel": 3, "online": false }),
+        json!({ "channel": 1.5, "online": false }),
+        json!({ "channel": 1, "online": "false" }),
+        json!({ "channel": 1 }),
+        json!({ "online": false }),
+        json!({ "channel": 1, "online": false, "extra": true }),
+    ] {
+        assert!(matches!(
+            instance.action("toggle_channel_status", invalid).await,
+            Err(DriverError::Invalid(_))
+        ));
+    }
+
+    let live_1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let live_2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let playback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let live_offer = sdp("127.0.0.1", live_2.local_addr().unwrap().port());
+    let playback_offer = playback_sdp(
+        "127.0.0.1",
+        playback.local_addr().unwrap().port(),
+        1_765_958_400,
+        1_765_962_000,
+        1_000_000_888,
+    );
+    for (channel, call, offer, media) in [
+        (
+            &channels[0],
+            "live-1",
+            sdp("127.0.0.1", live_1.local_addr().unwrap().port()),
+            &live_1,
+        ),
+        (&channels[1], "live-2", live_offer.clone(), &live_2),
+        (&channels[1], "playback", playback_offer.clone(), &playback),
+    ] {
+        let answer = invite_to(&platform, peer, channel, call, &offer).await;
+        assert!(ok(&answer));
+        let tag = parameter(answer.get_header("To").unwrap(), "tag").unwrap();
+        send(
+            &platform,
+            peer,
+            &request_to(channel, "ACK", call, 1, Some(tag), ""),
+        )
+        .await;
+        let mut packet = [0; 1500];
+        timeout(Duration::from_secs(2), media.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(instance.snapshot().await.details["active_streams"], 3);
+
+    instance
+        .action(
+            "toggle_channel_status",
+            json!({ "channel": 2, "online": false }),
+        )
+        .await
+        .unwrap();
+    let offline = instance.snapshot().await;
+    assert_eq!(offline.details["channel_online"], json!([true, false]));
+    let mut calls: Vec<_> = offline.details["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stream| stream["call_id"].as_str().unwrap())
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, ["live-1", "playback"]);
+    assert_eq!(
+        catalog_statuses(&platform, peer, 2).await,
+        [
+            (channels[0].clone(), "ON".to_owned()),
+            (channels[1].clone(), "OFF".to_owned())
+        ]
+    );
+
+    for (call, offer, expected_code) in [
+        ("offline-live", &live_offer, 480),
+        ("offline-playback", &playback_offer, 200),
+    ] {
+        let answer = invite_to(&platform, peer, &channels[1], call, offer).await;
+        assert_eq!(answer.status_code.unwrap().code(), expected_code);
+    }
+
+    instance
+        .action(
+            "toggle_channel_status",
+            json!({ "channel": 2, "online": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        instance.snapshot().await.details["channel_online"],
+        json!([true, true])
+    );
+    assert_eq!(catalog_statuses(&platform, peer, 3).await, both_online);
+    let answer = invite_to(&platform, peer, &channels[1], "restored-live", &live_offer).await;
+    assert!(ok(&answer));
+
+    let platform_shutdown = async {
+        let (deregister, _) = recv(&platform, |m| {
+            m.method == Some(SipMethod::Register) && m.get_header("Expires") == Some("0")
+        })
+        .await;
+        send(&platform, peer, &reply(&deregister, "200 OK").serialize()).await;
+    };
+    let (stopped, ()) = tokio::join!(instance.stop(), platform_shutdown);
+    stopped.unwrap();
 }

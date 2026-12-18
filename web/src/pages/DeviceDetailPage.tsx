@@ -37,7 +37,7 @@ import {
 } from '../api'
 import { ItcEventSimulator } from '../components/ItcEventSimulator'
 import { SchemaForm } from '../components/SchemaForm'
-import { CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
 import {
   buildSchemaPayload,
   formatConfigEntries,
@@ -57,7 +57,9 @@ import {
   parseSchemaFields,
 } from '../schema'
 
-type DetailTab = 'overview' | 'streams' | 'events' | 'control' | 'config' | 'raw'
+type DetailTab = 'overview' | 'channels' | 'streams' | 'events' | 'control' | 'config' | 'raw'
+
+const CHANNEL_STATUS_ACTION = 'toggle_channel_status'
 
 interface DeviceDetailPageProps {
   drivers: Driver[]
@@ -92,12 +94,12 @@ export function DeviceDetailPage({
   const ctrl = useRef<AbortController | null>(null)
 
   const loadDevice = useCallback((silent = false) => {
-    if (!id) return
+    if (!id || (silent && ctrl.current?.signal.aborted)) return
     ctrl.current?.abort()
     const current = new AbortController()
     ctrl.current = current
     if (!silent) setReadout(undefined)
-    void api
+    return api
       .device(id, current.signal)
       .then(data => {
         if (!current.signal.aborted) setReadout({ data })
@@ -133,7 +135,7 @@ export function DeviceDetailPage({
   const isRunningOrStarting = rawStatus === 'running' || rawStatus === 'starting'
 
   useEffect(() => {
-    if (!device || editing) return
+    if (!device || editing || busy) return
     const ms = rawStatus === 'starting' || rawStatus === 'stopping'
       ? 2000
       : rawStatus === 'running'
@@ -144,7 +146,7 @@ export function DeviceDetailPage({
       if (!document.hidden) loadDevice(true)
     }, ms)
     return () => window.clearTimeout(timer)
-  }, [device, rawStatus, editing, loadDevice])
+  }, [device, rawStatus, editing, busy, loadDevice])
 
   async function handleStart() {
     if (!device || busy) return
@@ -169,6 +171,19 @@ export function DeviceDetailPage({
       onNotify(`已停止 ${device.name}`)
     } catch (err) {
       onNotify(errorMessage(err), 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleChannelStatus(channel: number, online: boolean) {
+    if (!device || busy || !isRunningOrStarting) return
+    setBusy(`channel-${channel}`)
+    try {
+      await api.action(device.id, CHANNEL_STATUS_ACTION, { channel, online })
+      await loadDevice(true)
+    } catch (err) {
+      onNotify(`通道 ${channel} 切换失败：${errorMessage(err)}`, 'error')
     } finally {
       setBusy('')
     }
@@ -282,12 +297,28 @@ export function DeviceDetailPage({
     : typeof detailObj?.rtsp_url === 'string'
       ? detailObj.rtsp_url
       : undefined
-  const channelIds = Array.isArray(detailObj?.channel_ids)
-    ? detailObj.channel_ids.filter((v): v is string => typeof v === 'string')
-    : []
-  const streamUrls = Array.isArray(detailObj?.stream_urls)
-    ? detailObj.stream_urls.filter((v): v is string => typeof v === 'string')
-    : []
+  const channelEndpoints: unknown[] = Array.isArray(detailObj?.channel_ids)
+    ? detailObj.channel_ids
+    : Array.isArray(detailObj?.stream_urls)
+      ? detailObj.stream_urls
+      : device.driver === 'rtsp' && streamUrl ? [streamUrl] : []
+  const channelOnline: unknown[] = Array.isArray(detailObj?.channel_online) ? detailObj.channel_online : []
+  const allActions = driver?.actions ?? []
+  const canControlChannels = allActions.some(a => a.id === CHANNEL_STATUS_ACTION)
+  const configuredChannels = typeof device.config?.channels === 'number' ? device.config.channels : 1
+  const channelCount = Math.max(channelEndpoints.length, channelOnline.length)
+    || (canControlChannels ? configuredChannels : 0)
+  const channels = Array.from({ length: channelCount }, (_, idx) => {
+    const endpoint = channelEndpoints[idx]
+    const online = channelOnline[idx]
+    return {
+      number: idx + 1,
+      label: `CH${String(idx + 1).padStart(2, '0')}`,
+      endpoint: typeof endpoint === 'string' ? endpoint : undefined,
+      online: isRunningOrStarting && typeof online === 'boolean' ? online : undefined,
+    }
+  })
+  const onlineCount = channels.filter(channel => channel.online).length
   const activeStreams = parseGbStreams(details)
   const gbPresets = parseGbPresets(details)
   const itcEvents = parseItcEvents(details)
@@ -302,17 +333,19 @@ export function DeviceDetailPage({
       : 1
 
   const detailEntries = formatDetailEntries(details).filter(
-    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls'].includes(e.key),
+    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online'].includes(e.key),
   )
   const configEntries = formatConfigEntries(device.config)
-  const allActions = driver?.actions ?? []
-  const controlActions = device.driver === 'itc_nettv'
-    ? allActions.filter(a => !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history', 'toggle_channel_status'].includes(a.id))
-    : allActions
+  const controlActions = allActions.filter(a => a.id !== CHANNEL_STATUS_ACTION && (
+    device.driver !== 'itc_nettv' || !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
+  ))
   const hasControlTab = controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
 
   const tabs: Array<{ id: DetailTab; label: string; icon: ReactNode; badge?: string | number; badgeLive?: boolean }> = [
     { id: 'overview', label: '概览', icon: <Cpu size={14} /> },
+    ...(canControlChannels || channelCount > 0
+      ? [{ id: 'channels' as const, label: '通道列表', icon: <Server size={14} />, badge: channelCount }]
+      : []),
     {
       id: 'streams',
       label: '推流与连接',
@@ -429,6 +462,8 @@ export function DeviceDetailPage({
               type="button"
               role="tab"
               aria-selected={active}
+              id={tab.id === 'channels' ? 'detail-channels-tab' : undefined}
+              aria-controls={tab.id === 'channels' ? 'detail-channels-panel' : undefined}
               className={`detail-tab${active ? ' active' : ''}`}
               onClick={() => {
                 setActiveTab(tab.id)
@@ -511,27 +546,6 @@ export function DeviceDetailPage({
           </div>
 
           <div className="detail-col">
-            {(channelIds.length > 0 || streamUrls.length > 0) && (
-              <section className="card">
-                <div className="card-head">
-                  <h2 className="card-title">
-                    通道列表
-                    <span className="sub-tag mono">{Math.max(channelIds.length, streamUrls.length)}</span>
-                  </h2>
-                </div>
-                <div className="card-body">
-                  <dl className="kv-list">
-                    {(channelIds.length > 0 ? channelIds : streamUrls).map((val, idx) => (
-                      <div key={val} className="kv-row">
-                        <dt className="mono">CH{String(idx + 1).padStart(2, '0')}</dt>
-                        <dd><CopyChip value={val} /></dd>
-                      </div>
-                    ))}
-                  </dl>
-                </div>
-              </section>
-            )}
-
             <section className="card">
               <div className="card-head">
                 <h2 className="card-title">配置摘要</h2>
@@ -565,6 +579,62 @@ export function DeviceDetailPage({
             </section>
           </div>
         </div>
+      )}
+
+      {(canControlChannels || channelCount > 0) && (
+        <section
+          className="card detail-single-card"
+          id="detail-channels-panel"
+          role="tabpanel"
+          aria-labelledby="detail-channels-tab"
+          hidden={activeTab !== 'channels'}
+        >
+          <div className="card-head">
+            <h2 className="card-title">通道列表</h2>
+            {channelOnline.length > 0 && isRunningOrStarting && (
+              <span className="sub-tag mono" aria-live="polite">{onlineCount} / {channelCount} 在线</span>
+            )}
+          </div>
+          <div className="card-body">
+            {canControlChannels && (
+              <p className="empty-inline">
+                {isRunningOrStarting
+                  ? '通道离线时会断开该路实时视频，其他通道不受影响。'
+                  : '设备启动后可切换通道状态。每次启动时，所有通道默认在线。'}
+              </p>
+            )}
+            <ul className="detail-channel-list">
+              {channels.map(channel => {
+                const pending = busy === `channel-${channel.number}`
+                return (
+                  <li key={channel.number} className="detail-channel-row" aria-busy={pending || undefined}>
+                    <strong className="mono">{channel.label}</strong>
+                    <div className="detail-channel-endpoint">
+                      {channel.endpoint && <CopyChip value={channel.endpoint} />}
+                    </div>
+                    {canControlChannels && (
+                      <div className="detail-channel-control">
+                        <StatusBadge
+                          tone={channel.online ? 'good' : 'muted'}
+                          label={channel.online === undefined
+                            ? isRunningOrStarting ? '等待状态' : '未启动'
+                            : channel.online ? '在线' : '离线'}
+                        />
+                        <AppleSwitch
+                          checked={channel.online === true}
+                          pending={pending}
+                          disabled={Boolean(busy) || channel.online === undefined}
+                          label={`${channel.label} 在线`}
+                          onChange={online => void handleChannelStatus(channel.number, online)}
+                        />
+                      </div>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        </section>
       )}
 
       {activeTab === 'streams' && (
