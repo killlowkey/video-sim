@@ -157,6 +157,7 @@ export function App() {
   }, [driverReadout])
 
   const healthy = ['ok', 'healthy', 'up', 'ready'].includes((health?.data?.status || '').toLowerCase())
+  const appVersion = (__APP_VERSION__ || health?.data?.version || '').replace(/^v/i, '')
 
   const handleCountsUpdate = useCallback((counts: Record<string, number>, gbIds: string[], total: number) => {
     setCountsByDriver(counts)
@@ -294,9 +295,14 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <span className={`service-pill ${healthy ? 'good' : health?.error ? 'error' : ''}`}>
+          <span
+            className={`service-pill ${healthy ? 'good' : health?.error ? 'error' : ''}`}
+            title={healthy ? `服务在线 · v${appVersion}` : health?.error ? `已断开 · v${appVersion}` : `连接中 · v${appVersion}`}
+          >
             <span className="service-dot" aria-hidden="true" />
-            <span>{healthy ? '服务在线' : health?.error ? '已断开' : '连接中'}</span>
+            <span className={healthy ? 'tnum' : undefined}>
+              {healthy ? `v${appVersion}` : health?.error ? '已断开' : '连接中'}
+            </span>
           </span>
 
           <button

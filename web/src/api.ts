@@ -292,6 +292,7 @@ export interface MediaFileInfo {
 
 export interface Health {
   status: string
+  version?: string
 }
 
 export interface McpInfo {

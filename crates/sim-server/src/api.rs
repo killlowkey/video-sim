@@ -74,7 +74,12 @@ pub fn routes(state: ApiState) -> Router {
     Router::new()
         .route(
             "/api/v1/health",
-            get(|| async { Json(json!({"status":"ok"})) }),
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }))
+            }),
         )
         .route("/api/v1/sdk/itc/events", get(sdk_itc_events))
         .route("/api/v1/mcp/info", get(get_mcp_info))

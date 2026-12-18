@@ -85,7 +85,9 @@ try {
   const asset = index.match(/src="(\/assets\/[^\"]+\.js)"/)
   assert.ok(asset, 'Embedded index references a bundled JS entry')
   await call(url, asset[1])
-  assert.deepEqual(await (await call(url, '/api/v1/health')).json(), { status: 'ok' })
+  const health = await (await call(url, '/api/v1/health')).json()
+  assert.equal(health.status, 'ok')
+  assert.match(health.version ?? '', /^\d+\.\d+\.\d+/)
   const device = await (await call(url, '/api/v1/devices', 'POST', { name: 'Smoke', driver: 'onvif', config: { channels: 2 } })).json()
   const path = `/api/v1/devices/${device.id}`
   const startDevice = async () => (await (await call(url, path + '/start', 'POST')).json()).details
