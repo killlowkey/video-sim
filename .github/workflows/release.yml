@@ -137,6 +137,7 @@ jobs:
           fi
           install -m 755 "target/$TARGET/release/videosim" "package/$ASSET/videosim"
           install -m 755 scripts/start.sh "package/$ASSET/$launcher"
+          install -m 755 scripts/update.sh "package/$ASSET/update.sh"
           cp README.md LICENSE "package/$ASSET/"
           tar -C package -czf "dist/$ASSET.tar.gz" "$ASSET"
 
