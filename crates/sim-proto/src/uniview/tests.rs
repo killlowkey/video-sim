@@ -241,6 +241,58 @@ async fn receive_rtp(url: &str, username: &str, password: &str) {
 }
 
 #[tokio::test]
+async fn lapi_http_device_and_channel_online_probes() {
+    let (device, client) = start(2).await;
+    let info_path = "/LAPI/V1.0/System/DeviceInfo";
+    assert_eq!(
+        client
+            .call_with("admin", "wrong-password", Method::GET, info_path, None)
+            .await
+            .0,
+        401
+    );
+    let info = client.get(info_path).await;
+    assert_eq!(info["DeviceName"], "Uniview test");
+    assert_eq!(info["DeviceType"], 1);
+    let before = lapi::now_secs();
+    let time = client.get("/System/Time").await;
+    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
+    let sign = if offset > 0 { '+' } else { '-' };
+    let minutes = offset.abs();
+    assert_eq!(
+        time["TimeZone"],
+        format!("GMT{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+    );
+    assert_eq!(time["DateFormat"], 0);
+    assert_eq!(time["HourFormat"], 1);
+    assert!((before..=lapi::now_secs()).contains(&time["DeviceTime"].as_u64().unwrap()));
+
+    for (online, status, reason) in [(true, 1, 1), (false, 0, 3), (true, 1, 1)] {
+        device
+            .action(TOGGLE_CHANNEL_STATUS, json!({"channel":1, "online":online}))
+            .await
+            .unwrap();
+        let channels = client.get("/Channels/System/ChannelDetailInfos").await;
+        assert_eq!(channels["Nums"], 2);
+        let first = &channels["DetailInfos"][0];
+        assert_eq!(first["ID"], 1);
+        assert_eq!(first["Status"], status);
+        assert_eq!(first["OffReason"], reason);
+        assert_eq!(channels["DetailInfos"][1]["Status"], 1);
+    }
+
+    device.stop().await.unwrap();
+    assert!(
+        client
+            .http
+            .get(format!("{}{info_path}", client.base))
+            .send()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn lapi_preview_replay_and_http_user_management() {
     let (device, client) = start(2).await;
     let info = client.get("/System/DeviceInfo").await;

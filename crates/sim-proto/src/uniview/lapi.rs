@@ -294,6 +294,7 @@ impl Lapi {
         let query = uri.query().unwrap_or_default().to_owned();
         let kind = match (method.clone(), route.as_slice()) {
             (Method::GET, ["V1.0", "System", "DeviceInfo"]) => "device_info",
+            (Method::GET, ["V1.0", "System", "Time"]) => "system_time",
             (Method::GET, ["V1.0", "Channels", "System", "ChannelDetailInfos"]) => "channels",
             (Method::GET, ["V1.0", "Channels", "System", "DeviceInfos"]) => "channel_devices",
             (
@@ -375,6 +376,17 @@ impl Lapi {
                 "FirmwareVersion": env!("CARGO_PKG_VERSION"), "HardwareID": "", "UbootVersion": "",
                 "BuildDate": {"Year": 2026, "Month": 1, "Day": 1, "Hour": "00", "Minute": "00"}
             })),
+            "system_time" => {
+                let now = chrono::Local::now();
+                let timezone = if now.offset().local_minus_utc() == 0 {
+                    "GMT-00:00".to_owned()
+                } else {
+                    now.format("GMT%:z").to_string()
+                };
+                Ok(json!({
+                    "TimeZone": timezone, "DeviceTime": now.timestamp(), "DateFormat": 0, "HourFormat": 1
+                }))
+            }
             "channels" => {
                 let channels: Vec<_> = self
                     .online
@@ -385,6 +397,7 @@ impl Lapi {
                         let id = index + 1;
                         json!({"ID": id, "Name": format!("CH{id}"), "Status": u8::from(online), "StreamNums": 3,
                             "IsPoEPort": 0, "AllowDistribution": 1, "RemoteIndex": 0,
+                            "OffReason": if online { 1 } else { 3 },
                             "Manufacturer": "UNIVIEW", "DeviceModel": "VideoSim-IPC"})
                     })
                     .collect();
