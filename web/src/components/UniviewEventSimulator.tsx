@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  BellRing,
+  ChevronDown,
   ImagePlus,
   LoaderCircle,
   RotateCcw,
-  Search,
   Send,
   X,
-  Zap,
 } from 'lucide-react'
 import {
   api,
@@ -16,15 +14,12 @@ import {
   isObject,
   jsonText,
   type UniviewEventCatalog,
-  type UniviewEventDef,
   type UniviewEventRecord,
-  type UniviewPayloadSchema,
 } from '../api'
-import { AppleSwitch, Notice, StatusBadge } from './ui'
+import { Notice, StatusBadge } from './ui'
 
 interface UploadedImage {
   name: string
-  dataUrl: string
   base64: string
   bytes: number
 }
@@ -53,7 +48,7 @@ async function prepareJpeg(file: File, maxBytes: number): Promise<UploadedImage>
   const comma = dataUrl.indexOf(',')
   const rawBase64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
   if (rawBase64.startsWith('/9j/') && file.size > 0 && file.size <= maxBytes) {
-    return { name: file.name, dataUrl, base64: rawBase64, bytes: file.size }
+    return { name: file.name, base64: rawBase64, bytes: file.size }
   }
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image()
@@ -82,7 +77,7 @@ async function prepareJpeg(file: File, maxBytes: number): Promise<UploadedImage>
     const jpegUrl = canvas.toDataURL('image/jpeg', quality)
     const b64 = jpegUrl.slice(jpegUrl.indexOf(',') + 1)
     const bytes = base64ByteLength(b64)
-    if (bytes <= maxBytes) return { name: file.name, dataUrl: jpegUrl, base64: b64, bytes }
+    if (bytes <= maxBytes) return { name: file.name, base64: b64, bytes }
     if (quality > 0.5) quality -= 0.15
     else {
       width = Math.max(160, Math.round(width * 0.75))
@@ -93,13 +88,7 @@ async function prepareJpeg(file: File, maxBytes: number): Promise<UploadedImage>
 }
 
 export function UniviewEventSimulator({
-  deviceId,
-  running,
-  channels,
-  subscribers,
-  recentEvents,
-  onNotify,
-  onTriggered,
+  deviceId, running, channels, subscribers, recentEvents, onNotify, onTriggered,
 }: {
   deviceId: string
   running: boolean
@@ -111,380 +100,238 @@ export function UniviewEventSimulator({
 }) {
   const [catalog, setCatalog] = useState<UniviewEventCatalog | null>(null)
   const [catalogError, setCatalogError] = useState('')
+  const [attempt, setAttempt] = useState(0)
   const [category, setCategory] = useState('all')
   const [search, setSearch] = useState('')
   const [selectedKey, setSelectedKey] = useState('alarm')
   const [channel, setChannel] = useState(1)
-  const [withImage, setWithImage] = useState(true)
-  const [fieldValues, setFieldValues] = useState<Record<string, string>>({})
+  const [eventDrafts, setEventDrafts] = useState<Record<string, Record<string, string>>>({})
   const [uploaded, setUploaded] = useState<UploadedImage | null>(null)
   const [uploading, setUploading] = useState(false)
-  const [firing, setFiring] = useState('')
-  const [expandedSeq, setExpandedSeq] = useState<number | null>(null)
-  const fileInput = useRef<HTMLInputElement | null>(null)
+  const [firing, setFiring] = useState(false)
+  const [sendError, setSendError] = useState('')
+  const fileInput = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const ac = new AbortController()
-    void api
-      .univiewEvents(ac.signal)
-      .then(data => {
-        if (!ac.signal.aborted) {
-          setCatalog(data)
-          setCatalogError('')
-        }
-      })
-      .catch(err => {
-        if (!ac.signal.aborted) setCatalogError(errorMessage(err))
-      })
+    void api.univiewEvents(ac.signal).then(data => {
+      if (!ac.signal.aborted) setCatalog(data)
+    }).catch(err => {
+      if (!ac.signal.aborted) setCatalogError(errorMessage(err))
+    })
     return () => ac.abort()
-  }, [])
-
-  useEffect(() => {
-    if (channel > channels) setChannel(1)
-  }, [channel, channels])
-
-  const events = useMemo(() => catalog?.events ?? [], [catalog])
-  const categories = useMemo(
-    () => catalog?.categories ?? [{ id: 'all', label: '全部' }],
-    [catalog],
-  )
-  const selectedEvent: UniviewEventDef | undefined = useMemo(
-    () => events.find(e => e.key === selectedKey) ?? events[0],
-    [events, selectedKey],
-  )
-  const selectedSchema: UniviewPayloadSchema | undefined = useMemo(
-    () => (selectedEvent && catalog ? catalog.schemas[selectedEvent.key] : undefined),
-    [catalog, selectedEvent],
-  )
-  useEffect(() => {
-    setFieldValues({})
-    setUploaded(null)
-    if (fileInput.current) fileInput.current.value = ''
-  }, [selectedEvent?.key])
+  }, [attempt])
 
   const filteredEvents = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    return events.filter(item => {
-      if (category !== 'all' && item.category !== category) return false
-      if (!q) return true
-      return (
-        item.label.toLowerCase().includes(q)
-        || item.key.toLowerCase().includes(q)
-        || item.notification.toLowerCase().includes(q)
-        || item.default_alarm_type.toLowerCase().includes(q)
-      )
-    })
-  }, [events, category, search])
+    const query = search.trim().toLowerCase()
+    return (catalog?.events ?? []).filter(item => (
+      (category === 'all' || item.category === category)
+      && [item.label, item.key, item.notification, item.default_alarm_type].some(text => text.toLowerCase().includes(query))
+    ))
+  }, [catalog, category, search])
+  const selected = filteredEvents.find(event => event.key === selectedKey) ?? filteredEvents[0]
+  const schemaFields = selected ? catalog?.schemas[selected.key]?.fields ?? [] : []
+  const fieldValues = selected ? eventDrafts[selected.key] ?? {} : {}
+  const selectedChannel = channel <= channels ? channel : 1
 
-  function resetFields() {
-    setFieldValues({})
-  }
-
-  async function pickImage(file: File | undefined) {
-    if (!file) return
+  async function pickImage(file: File) {
     setUploading(true)
+    setSendError('')
     try {
-      const prepared = await prepareJpeg(file, 3 * 1024 * 1024)
-      setUploaded(prepared)
-      setWithImage(true)
-      onNotify(`已加载抓拍图 (${formatBytes(prepared.bytes)})`)
+      setUploaded(await prepareJpeg(file, 3 * 1024 * 1024))
     } catch (err) {
-      onNotify(errorMessage(err), 'error')
+      setSendError(errorMessage(err))
     } finally {
       setUploading(false)
     }
   }
 
-  function buildFields(): { fields?: Record<string, unknown>; error?: string } {
-    const out: Record<string, unknown> = {}
-    for (const spec of selectedSchema?.fields ?? []) {
-      const raw = fieldValues[spec.name]
-      if (raw === undefined) continue
-      if (spec.type === 'integer') {
-        const str = String(raw).trim()
-        if (str === '') continue
-        const num = Number(str)
-        if (!Number.isInteger(num)) return { error: `字段 ${spec.label} (${spec.name}) 须为整数` }
-        out[spec.name] = num
-      } else if (spec.type === 'number') {
-        const str = String(raw).trim()
-        if (str === '') continue
-        const num = Number(str)
-        if (!Number.isFinite(num)) return { error: `字段 ${spec.label} (${spec.name}) 须为有效数字` }
-        out[spec.name] = num
-      } else {
-        out[spec.name] = String(raw)
-      }
-    }
-    return { fields: Object.keys(out).length > 0 ? out : undefined }
-  }
-
-  async function fireEvent(eventType: string, label: string, useEditor: boolean) {
-    if (!running || firing) return
-    setFiring(eventType)
-    try {
-      const payload: Record<string, unknown> = { event_type: eventType, channel }
-      if (useEditor) {
-        const { fields, error } = buildFields()
-        if (error) {
-          onNotify(error, 'error')
+  async function send() {
+    if (!selected || !running || firing || uploading) return
+    setSendError('')
+    const fields: Record<string, unknown> = {}
+    for (const spec of schemaFields) {
+      const value = fieldValues[spec.name]
+      if (value === undefined) continue
+      if (spec.type === 'number' || spec.type === 'integer') {
+        if (value.trim() === '') continue
+        const num = Number(value)
+        if (!(spec.type === 'integer' ? Number.isInteger(num) : Number.isFinite(num))) {
+          setSendError(`${spec.label}须为${spec.type === 'integer' ? '整数' : '有效数字'}`)
           return
         }
-        if (fields) payload.fields = fields
-        if (withImage && uploaded) payload.image_base64 = uploaded.base64
+        fields[spec.name] = num
+      } else {
+        fields[spec.name] = value
       }
+    }
+    setFiring(true)
+    try {
+      const payload: Record<string, unknown> = { event_type: selected.key, channel: selectedChannel }
+      if (Object.keys(fields).length) payload.fields = fields
+      if (uploaded) payload.image_base64 = uploaded.base64
       const res = await api.action(deviceId, 'trigger_uniview_event', payload)
       const delivered = isObject(res) && typeof res.delivered === 'number' ? res.delivered : 0
-      const alarmType = isObject(res) && typeof res.alarm_type === 'string' ? res.alarm_type : ''
-      onNotify(`${label}${alarmType ? ` (${alarmType})` : ''} · 送达 ${delivered}`)
+      const failed = isObject(res) && typeof res.failed === 'number' ? res.failed : 0
+      onNotify(delivered > 0 ? `已送达 ${delivered} 个订阅${failed > 0 ? `，${failed} 个失败` : ''}` : '已生成事件，未送达订阅', failed > 0 ? 'error' : 'success')
       onTriggered()
     } catch (err) {
-      onNotify(errorMessage(err), 'error')
+      setSendError(errorMessage(err))
     } finally {
-      setFiring('')
+      setFiring(false)
     }
   }
 
-  const schemaFields = selectedSchema?.fields ?? []
-
   return (
-    <div className="event-studio">
-      {catalogError && <Notice>{catalogError}</Notice>}
-      <div className="event-studio-grid">
-        <div className="detail-col">
-          <section className="card">
-            <div className="card-head">
-              <h2 className="card-title">
-                <BellRing size={15} style={{ color: 'var(--accent)' }} />
-                选择 LiteAPI 事件
-                <span className="sub-tag mono">{filteredEvents.length} / {events.length}</span>
-              </h2>
-              <div className="row-actions">
-                {catalog?.catalog_version && <span className="sub-tag mono">{catalog.catalog_version}</span>}
-                <StatusBadge
-                  tone={subscribers > 0 ? 'good' : 'muted'}
-                  label={subscribers > 0 ? `${subscribers} 订阅在线` : '无订阅客户端'}
-                />
-              </div>
-            </div>
-            <div className="card-body">
-              <div className="event-filter-row">
-                <div className="event-category-pills" role="tablist" aria-label="事件分类">
-                  {categories.map(cat => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={category === cat.id}
-                      className={`mini-chip${category === cat.id ? ' active' : ''}`}
-                      onClick={() => setCategory(cat.id)}
-                    >
-                      {cat.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="search-input-wrap">
-                  <Search size={13} />
-                  <input
-                    type="search"
-                    placeholder="搜名称、通知路径或 AlarmType"
-                    value={search}
-                    onChange={e => setSearch(e.target.value)}
-                  />
-                </div>
-              </div>
-              {!catalog ? (
-                <div className="empty-inline" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <LoaderCircle size={15} className="spin" />
-                  <span>正在加载 LiteAPI 事件表…</span>
-                </div>
-              ) : (
-                <div className="event-grid event-grid-scroll">
-                  {filteredEvents.map(item => {
-                    const active = selectedEvent?.key === item.key
-                    return (
-                      <div key={item.key} className={`event-chip-item${active ? ' active' : ''}`}>
-                        <button
-                          type="button"
-                          className={`event-btn${active ? ' active' : ''}`}
-                          onClick={() => setSelectedKey(item.key)}
-                          title={`${item.notification} · Type bit ${item.category_bit}`}
-                        >
-                          <span className="event-btn-label">{item.label}</span>
-                          <span className="event-code mono">{item.path || 'V1.1'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="event-quick-fire"
-                          disabled={!running || Boolean(firing)}
-                          title={`一键触发 ${item.label}`}
-                          onClick={() => void fireEvent(item.key, item.label, false)}
-                        >
-                          {firing === item.key ? <LoaderCircle size={12} className="spin" /> : <Zap size={12} />}
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </section>
-
-          {selectedEvent && selectedSchema && (
-            <section className="card">
-              <div className="card-head">
-                <h2 className="card-title">
-                  <span>{selectedEvent.label}</span>
-                  <span className="sub-tag mono">{selectedEvent.path || 'V1.1'}</span>
-                </h2>
-                <div className="row-actions">
-                  <button type="button" className="btn ghost xs" onClick={resetFields}>
-                    <RotateCcw size={12} />
-                    <span>重置字段</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary sm"
-                    disabled={!running || Boolean(firing)}
-                    onClick={() => void fireEvent(selectedEvent.key, selectedEvent.label, true)}
-                  >
-                    {firing === selectedEvent.key ? <LoaderCircle size={13} className="spin" /> : <Send size={13} />}
-                    <span>发送模拟事件</span>
-                  </button>
-                </div>
-              </div>
-              <div className="card-body">
-                <div className="event-toolbar">
-                  {channels > 1 && (
-                    <label className="event-param">
-                      <span>通道</span>
-                      <select value={channel} disabled={!running} onChange={e => setChannel(Number(e.target.value))}>
-                        {Array.from({ length: channels }, (_, i) => i + 1).map(ch => (
-                          <option key={ch} value={ch}>CH{String(ch).padStart(2, '0')}</option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  <span className="event-toggle-label">
-                    <ImagePlus size={13} />
-                    <span>附带抓拍图</span>
-                  </span>
-                  <AppleSwitch checked={withImage} disabled={!running} label="附带抓拍图" onChange={setWithImage} />
-                  <input
-                    ref={fileInput}
-                    type="file"
-                    accept="image/jpeg,image/jpg,image/png,image/webp,image/bmp"
-                    style={{ display: 'none' }}
-                    onChange={e => void pickImage(e.target.files?.[0])}
-                  />
-                  <button
-                    type="button"
-                    className="btn secondary xs"
-                    disabled={uploading}
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    {uploading ? <LoaderCircle size={12} className="spin" /> : <ImagePlus size={12} />}
-                    <span>{uploaded ? '更换照片' : '选择本地照片'}</span>
-                  </button>
-                  {uploaded && (
-                    <>
-                      <span className="sub-tag mono">{formatBytes(uploaded.bytes)}</span>
-                      <button
-                        type="button"
-                        className="btn ghost xs"
-                        title="清除抓拍图"
-                        onClick={() => {
-                          setUploaded(null)
-                          if (fileInput.current) fileInput.current.value = ''
-                        }}
-                      >
-                        <X size={12} />
-                      </button>
-                    </>
-                  )}
-                </div>
-                <div className="event-fields-grid" style={{ marginTop: 12 }}>
-                  {schemaFields.map(spec => {
-                    const value = String(fieldValues[spec.name] ?? spec.default ?? '')
-                    const isAlarmType = spec.name === 'alarm_type'
-                    return (
-                      <div key={spec.name} className="event-param">
-                        <div className="event-field-label">
-                          <span>{spec.label}</span>
-                          <code className="event-field-key">{spec.name}</code>
-                        </div>
-                        {isAlarmType && (catalog?.alarm_types?.length ?? 0) > 0 ? (
-                          <select
-                            value={value}
-                            disabled={!running}
-                            onChange={e => setFieldValues(prev => ({ ...prev, [spec.name]: e.target.value }))}
-                          >
-                            {catalog?.alarm_types.map(t => (
-                              <option key={t} value={t}>{t}</option>
-                            ))}
-                          </select>
-                        ) : (
-                          <input
-                            type={spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'}
-                            step={spec.type === 'number' ? '0.01' : '1'}
-                            className={spec.type === 'string' ? undefined : 'mono'}
-                            placeholder={spec.description}
-                            value={value}
-                            onChange={e => setFieldValues(prev => ({ ...prev, [spec.name]: e.target.value }))}
-                          />
-                        )}
-                        <span className="event-field-hint">{spec.description}</span>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            </section>
-          )}
+    <div className="event-studio-grid">
+      <section className="card">
+        <div className="card-head">
+          <h2 className="card-title">发送事件</h2>
+          <StatusBadge tone={subscribers ? 'good' : 'muted'} label={subscribers ? `${subscribers} 个订阅` : '无订阅'} />
         </div>
-
-        <section className="card event-history-card">
-          <div className="card-head">
-            <h2 className="card-title">
-              推送历史
-              <span className="sub-tag mono">{recentEvents.length}</span>
-            </h2>
-          </div>
-          <div className="card-body">
-            {recentEvents.length > 0 ? (
-              <div className="event-history-list">
-                {recentEvents.map(ev => {
-                  const expanded = expandedSeq === ev.seq
-                  return (
-                    <div key={`${ev.seq}-${ev.timestamp_ms}`} className="event-history-item">
-                      <button
-                        type="button"
-                        className="event-history-row clickable-row"
-                        onClick={() => setExpandedSeq(expanded ? null : ev.seq)}
-                      >
-                        <span className="sub-tag mono">{ev.alarm_type || ev.event_type}</span>
-                        <span className="event-history-label">{ev.label}</span>
-                        {ev.has_image && <span className="sub-tag" title="含 JPEG 抓拍图">图</span>}
-                        <span className="sub-tag mono">CH{String(ev.channel).padStart(2, '0')}</span>
-                        <span className="event-history-meta mono">
-                          送达 {ev.delivered}{ev.failed > 0 ? ` · 失败 ${ev.failed}` : ''} · {formatEventTime(ev.timestamp_ms)}
-                        </span>
+        <form className="card-body form-section" onSubmit={event => { event.preventDefault(); void send() }} noValidate>
+          {catalogError ? (
+            <>
+              <Notice>加载事件失败：{catalogError}</Notice>
+              <div><button type="button" className="btn secondary sm" onClick={() => { setCatalogError(''); setAttempt(n => n + 1) }}>重试</button></div>
+            </>
+          ) : !catalog ? (
+            <div className="empty-box" role="status"><LoaderCircle className="spin" size={16} />加载事件中…</div>
+          ) : (
+            <>
+              <div className="field-row-2">
+                <div className="field">
+                  <label htmlFor="uniview-event-query">搜索事件</label>
+                  <input id="uniview-event-query" type="text" placeholder="名称或事件码" value={search}
+                    disabled={firing} onChange={e => { setSearch(e.target.value); setSendError('') }}
+                    onKeyDown={e => { if (e.key === 'Enter') e.preventDefault() }} />
+                </div>
+                <div className="field">
+                  <label htmlFor="uniview-event-category">分类</label>
+                  <select id="uniview-event-category" value={category} disabled={firing}
+                    onChange={e => { setCategory(e.target.value); setSendError('') }}>
+                    {catalog.categories.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="field-row-2">
+                <div className="field">
+                  <label htmlFor="uniview-event-type">事件</label>
+                  <select id="uniview-event-type" value={selected?.key ?? ''} disabled={!selected || firing}
+                    onChange={e => { setSelectedKey(e.target.value); setSendError('') }}>
+                    {!selected && <option value="">无匹配事件</option>}
+                    {filteredEvents.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="uniview-event-channel">通道</label>
+                  <select id="uniview-event-channel" value={selectedChannel} disabled={firing}
+                    onChange={e => setChannel(Number(e.target.value))}>
+                    {Array.from({ length: channels }, (_, i) => i + 1).map(ch => (
+                      <option key={ch} value={ch}>CH{String(ch).padStart(2, '0')}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {selected && (
+                <details key={selected.key} className="form-disclosure">
+                  <summary>
+                    <ChevronDown size={14} />事件字段与抓拍图
+                    {uploaded && <span className="sub-tag">已附图</span>}
+                  </summary>
+                  <div className="form-disclosure-body">
+                    {schemaFields.length > 0 && (
+                      <>
+                        <div className="row-actions">
+                          <button type="button" className="btn ghost xs" disabled={firing || !Object.keys(fieldValues).length}
+                            onClick={() => { setEventDrafts(prev => ({ ...prev, [selected.key]: {} })); setSendError('') }}>
+                            <RotateCcw size={12} />恢复默认字段
+                          </button>
+                        </div>
+                        <div className="field-row-2">
+                          {schemaFields.map(spec => {
+                            const id = `uniview-event-${spec.name}`
+                            const value = String(fieldValues[spec.name] ?? spec.default ?? '')
+                            const update = (val: string) => {
+                              setEventDrafts(prev => ({ ...prev, [selected.key]: { ...prev[selected.key], [spec.name]: val } }))
+                              setSendError('')
+                            }
+                            const alarmTypes = spec.name === 'alarm_type' ? catalog.alarm_types : undefined
+                            return (
+                              <div key={spec.name} className="field">
+                                <label htmlFor={id} title={spec.description}>{spec.label}</label>
+                                {alarmTypes?.length ? (
+                                  <select id={id} value={value} disabled={firing} onChange={e => update(e.target.value)}>
+                                    {!alarmTypes.includes(value) && <option value={value}>{value || '默认'}</option>}
+                                    {alarmTypes.map(type => <option key={type} value={type}>{type}</option>)}
+                                  </select>
+                                ) : (
+                                  <input id={id} type={spec.type === 'string' ? 'text' : 'number'} step={spec.type === 'integer' ? 1 : 'any'}
+                                    value={value} disabled={firing} onChange={e => update(e.target.value)} />
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </>
+                    )}
+                    <div className="row-actions event-attachment">
+                      <input ref={fileInput} type="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden
+                        onChange={e => {
+                          const file = e.target.files?.[0]
+                          e.target.value = ''
+                          if (file) void pickImage(file)
+                        }} />
+                      <button type="button" className="btn secondary sm" disabled={uploading || firing} onClick={() => fileInput.current?.click()}>
+                        {uploading ? <LoaderCircle size={13} className="spin" /> : <ImagePlus size={13} />}
+                        {uploading ? '处理图片中…' : uploaded ? '更换抓拍图' : '添加抓拍图'}
                       </button>
-                      {expanded && ev.payload_preview !== undefined && (
-                        <pre className="event-payload-preview">
-                          <code>{jsonText(ev.payload_preview)}</code>
-                        </pre>
+                      {uploaded && (
+                        <>
+                          <span className="cell-muted">{uploaded.name}（{formatBytes(uploaded.bytes)}）</span>
+                          <button type="button" className="btn-icon sm" disabled={uploading || firing} aria-label="移除抓拍图" onClick={() => setUploaded(null)}><X size={14} /></button>
+                        </>
                       )}
                     </div>
-                  )
-                })}
+                  </div>
+                </details>
+              )}
+              {sendError && <Notice>{sendError}</Notice>}
+              <div className="row-actions">
+                <button type="submit" className="btn primary" disabled={!running || !selected || firing || uploading}>
+                  {firing ? <LoaderCircle size={14} className="spin" /> : <Send size={14} />}
+                  {firing ? '发送中…' : '发送事件'}
+                </button>
+                {!running && <span className="cell-muted">启动设备后可发送</span>}
               </div>
-            ) : (
-              <p className="empty-inline">{running ? '选择左侧事件编辑字段后发送，或点击闪电图标一键触发' : '设备未启动'}</p>
-            )}
-          </div>
-        </section>
-      </div>
+            </>
+          )}
+        </form>
+      </section>
+
+      <section className="card event-history-card">
+        <div className="card-head"><h2 className="card-title">发送记录</h2></div>
+        <div className="card-body">
+          {recentEvents.length ? (
+            <div className="event-history-list">
+              {recentEvents.map(ev => (
+                <details key={`${ev.seq}-${ev.timestamp_ms}`} className="event-history-item">
+                  <summary className="event-history-row">
+                    <span className="event-history-label">{ev.label}</span>
+                    <span className="sub-tag mono">CH{String(ev.channel).padStart(2, '0')}</span>
+                    {ev.has_image && <span className="sub-tag">含图</span>}
+                    <span className="event-history-meta mono">
+                      {ev.delivered ? `送达 ${ev.delivered}` : '未送达'}{ev.failed > 0 ? ` / 失败 ${ev.failed}` : ''} · {formatEventTime(ev.timestamp_ms)}
+                    </span>
+                    <ChevronDown size={13} />
+                  </summary>
+                  <pre className="event-payload-preview"><code>{jsonText(ev.payload_preview ?? { event_type: ev.event_type, alarm_type: ev.alarm_type })}</code></pre>
+                </details>
+              ))}
+            </div>
+          ) : <p className="empty-inline">暂无发送记录</p>}
+        </div>
+      </section>
     </div>
   )
 }

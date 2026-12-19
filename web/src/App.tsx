@@ -351,7 +351,7 @@ export function App() {
                 onClick={() => setBulkCreateDriver('')}
               >
                 <Layers size={15} />
-                <span>批量生成</span>
+                <span>批量新建</span>
               </button>
               <button
                 type="button"
@@ -478,11 +478,9 @@ export function App() {
             setBulkCreateDriver(null)
             const total = res.created.length
             if (res.failed.length > 0) {
-              notify(`已生成 ${total} 台（启动 ${res.started} 台，${res.failed.length} 台启动失败）`, 'error')
-            } else if (res.started > 0) {
-              notify(`已批量生成并启动 ${total} 台设备`)
+              notify(`已创建 ${total} 台，${res.failed.length} 台未启动`, 'error')
             } else {
-              notify(`已批量生成 ${total} 台设备`)
+              notify(res.started > 0 ? `已创建并启动 ${total} 台设备` : `已创建 ${total} 台设备`)
             }
             setRefreshToken(t => t + 1)
             loadMeta()

@@ -23,7 +23,7 @@ import {
   type OverviewData,
   type Readout,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, ProtocolTag, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Modal, Notice, ProtocolTag, StatusBadge } from '../components/ui'
 import { formatMediaName, formatStreamType, protocolMeta } from '../schema'
 
 function driverRank(id: string): number {
@@ -103,6 +103,7 @@ export function DashboardPage({
   const [bitrateHistory, setBitrateHistory] = useState<number[]>([])
   const [busyById, setBusyById] = useState<Record<string, boolean>>({})
   const [batchBusy, setBatchBusy] = useState('')
+  const [confirmStopAll, setConfirmStopAll] = useState(false)
   const ctrl = useRef<AbortController | null>(null)
 
   const load = useCallback(() => {
@@ -198,8 +199,37 @@ export function DashboardPage({
     )
   }
 
+  const stopDialog = confirmStopAll && (
+    <Modal title="停止全部设备？" onClose={() => setConfirmStopAll(false)} size="sm">
+      <div className="modal-body">
+        <Notice>将停止所有运行中或启动中的设备，并中断正在进行的推流。</Notice>
+      </div>
+      <footer className="modal-foot">
+        <button type="button" className="btn secondary" data-autofocus onClick={() => setConfirmStopAll(false)}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="btn danger-solid"
+          disabled={Boolean(batchBusy)}
+          onClick={() => {
+            setConfirmStopAll(false)
+            void runBatchAll('stop')
+          }}
+        >
+          停止全部设备
+        </button>
+      </footer>
+    </Modal>
+  )
+
   if (readout.error || !data) {
-    return <Notice>{readout.error || '加载失败'}</Notice>
+    return (
+      <>
+        {stopDialog}
+        <Notice>{readout.error || '加载失败'}</Notice>
+      </>
+    )
   }
 
   const totalDevices = data.devices.total
@@ -215,6 +245,7 @@ export function DashboardPage({
 
   return (
     <>
+      {stopDialog}
       <section className="telemetry-strip" aria-label="实时指标">
         <div className="telemetry-cell clickable" onClick={() => navigate('/devices')}>
           <span className="telemetry-label">
@@ -411,7 +442,8 @@ export function DashboardPage({
                       type="button"
                       className="btn power-off xs"
                       disabled={Boolean(batchBusy) || onlineDevices === 0}
-                      onClick={() => void runBatchAll('stop')}
+                      aria-haspopup="dialog"
+                      onClick={() => setConfirmStopAll(true)}
                     >
                       <PowerOff size={12} strokeWidth={2.2} />
                       <span>{batchBusy === 'stop' ? '停止中' : '全停'}</span>

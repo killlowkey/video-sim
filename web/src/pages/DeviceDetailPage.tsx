@@ -90,6 +90,7 @@ export function DeviceDetailPage({
 
   const [readout, setReadout] = useState<Readout<DeviceWithState>>()
   const [activeTab, setActiveTab] = useState<DetailTab>('overview')
+  const [streamKind, setStreamKind] = useState<'main' | 'sub'>('main')
   const [busy, setBusy] = useState('')
   const [stoppingCallId, setStoppingCallId] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -121,6 +122,7 @@ export function DeviceDetailPage({
     setConfirmDelete(false)
     setEditing(false)
     setActiveTab('overview')
+    setStreamKind('main')
     loadDevice(false)
     return () => ctrl.current?.abort()
   }, [loadDevice])
@@ -147,7 +149,7 @@ export function DeviceDetailPage({
   const isRunningOrStarting = rawStatus === 'running' || rawStatus === 'starting'
 
   useEffect(() => {
-    if (!device || editing || busy) return
+    if (!device || (editing && activeTab === 'config') || busy) return
     const ms = rawStatus === 'starting' || rawStatus === 'stopping'
       ? 2000
       : rawStatus === 'running'
@@ -158,7 +160,7 @@ export function DeviceDetailPage({
       if (!document.hidden) loadDevice(true)
     }, ms)
     return () => window.clearTimeout(timer)
-  }, [device, rawStatus, editing, busy, loadDevice])
+  }, [device, rawStatus, editing, activeTab, busy, loadDevice])
 
   async function handleStart() {
     if (!device || busy) return
@@ -248,12 +250,13 @@ export function DeviceDetailPage({
 
   function openEditConfig() {
     if (!device) return
+    setActiveTab('config')
+    if (editing) return
     setEditName(device.name)
     setEditValues(formValuesFromConfig(configFields, device.config, gbGlobal))
     setEditErrors({})
     setSaveError('')
     setEditing(true)
-    setActiveTab('config')
   }
 
   async function handleSave(event: FormEvent) {
@@ -322,6 +325,10 @@ export function DeviceDetailPage({
 
   const xaddr = typeof detailObj?.xaddr === 'string' ? detailObj.xaddr : undefined
   const sdkUrl = typeof detailObj?.sdk_url === 'string' ? detailObj.sdk_url : undefined
+  const isUniview = device.driver === 'uniview'
+  const lapiUrl = typeof detailObj?.api_url === 'string' ? resolveUniviewEndpoint(detailObj.api_url) : undefined
+  const subEndpoints: unknown[] = Array.isArray(detailObj?.sub_stream_urls) ? detailObj.sub_stream_urls : []
+  const username = typeof detailObj?.username === 'string' ? detailObj.username : device.config?.username
   const streamUrl = typeof detailObj?.url === 'string'
     ? detailObj.url
     : typeof detailObj?.rtsp_url === 'string'
@@ -339,21 +346,16 @@ export function DeviceDetailPage({
   const canSwitchMedia = allActions.some(a => a.id === SWITCH_MEDIA_ACTION)
   const faultActive = detailObj?.fault_active === true
   const currentFault = isObject(detailObj?.fault) ? (detailObj.fault as unknown as NetFaultProfile) : undefined
-  const defaultMediaId = typeof detailObj?.media_file === 'string'
-    ? detailObj.media_file
-    : typeof device.config?.media_file === 'string'
-      ? device.config.media_file
-      : '__builtin__'
   const configuredChannels = typeof device.config?.channels === 'number' ? device.config.channels : 1
   const channelCount = Math.max(channelEndpoints.length, channelOnline.length)
     || (canControlChannels ? configuredChannels : 0)
   const channels = Array.from({ length: channelCount }, (_, idx) => {
-    const endpoint = channelEndpoints[idx]
+    const endpoint = isUniview && streamKind === 'sub' ? subEndpoints[idx] : channelEndpoints[idx]
     const online = channelOnline[idx]
     return {
       number: idx + 1,
       label: `CH${String(idx + 1).padStart(2, '0')}`,
-      endpoint: typeof endpoint === 'string' ? endpoint : undefined,
+      endpoint: typeof endpoint === 'string' ? isUniview ? resolveUniviewEndpoint(endpoint) : endpoint : undefined,
       online: isRunningOrStarting && typeof online === 'boolean' ? online : undefined,
     }
   })
@@ -374,7 +376,7 @@ export function DeviceDetailPage({
       : 1
 
   const detailEntries = formatDetailEntries(details).filter(
-    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'channel_ids', 'stream_urls', 'channel_online', 'fault', 'gb_alarms'].includes(e.key),
+    e => !['url', 'rtsp_url', 'xaddr', 'sdk_url', 'api_url', 'channel_ids', 'stream_urls', 'channel_online', 'fault', 'gb_alarms'].includes(e.key),
   )
   const configEntries = formatConfigEntries(device.config)
   const controlActions = allActions.filter(a => ![CHANNEL_STATUS_ACTION, FAULT_ACTION, 'trigger_gb_alarm'].includes(a.id) && (
@@ -389,7 +391,7 @@ export function DeviceDetailPage({
       : []),
     {
       id: 'streams',
-      label: '推流与连接',
+      label: isUniview ? '连接' : '推流与连接',
       icon: <Radio size={14} />,
       badge: activeStreams.length > 0 ? activeStreams.length : connectedPeers.length > 0 ? connectedPeers.length : undefined,
       badgeLive: activeStreams.length > 0,
@@ -417,7 +419,7 @@ export function DeviceDetailPage({
         }]
       : []),
     { id: 'config', label: editing ? '编辑配置' : '设备配置', icon: <SlidersHorizontal size={14} /> },
-    { id: 'raw', label: 'JSON', icon: <Code2 size={14} /> },
+    { id: 'raw', label: '诊断', icon: <Code2 size={14} /> },
   ]
 
   return (
@@ -433,7 +435,6 @@ export function DeviceDetailPage({
             <ProtocolTag driverId={device.driver} driver={driver} />
             <StatusBadge tone={status.tone} label={status.label} pulse={status.busy} />
           </div>
-          <code className="detail-id">{device.id}</code>
         </div>
 
         <div className="row-actions">
@@ -459,15 +460,10 @@ export function DeviceDetailPage({
             </button>
           )}
 
-          {driver && (
-            <button
-              type="button"
-              className={`btn ${activeTab === 'config' && editing ? 'primary' : 'secondary'} sm`}
-              disabled={Boolean(busy)}
-              onClick={openEditConfig}
-            >
+          {driver && activeTab !== 'config' && (
+            <button type="button" className="btn secondary sm" disabled={Boolean(busy)} onClick={openEditConfig}>
               <Pencil size={13} />
-              <span>编辑配置</span>
+              <span>{editing ? '继续编辑' : '编辑配置'}</span>
             </button>
           )}
 
@@ -513,12 +509,21 @@ export function DeviceDetailPage({
               type="button"
               role="tab"
               aria-selected={active}
-              id={tab.id === 'channels' ? 'detail-channels-tab' : undefined}
-              aria-controls={tab.id === 'channels' ? 'detail-channels-panel' : undefined}
+              id={`detail-tab-${tab.id}`}
+              aria-controls="detail-tab-panel"
+              tabIndex={active ? 0 : -1}
               className={`detail-tab${active ? ' active' : ''}`}
-              onClick={() => {
-                setActiveTab(tab.id)
-                if (tab.id !== 'config' && editing) setEditing(false)
+              onClick={() => setActiveTab(tab.id)}
+              onKeyDown={event => {
+                const index = tabs.findIndex(item => item.id === tab.id)
+                const next = event.key === 'ArrowRight' ? tabs[(index + 1) % tabs.length]
+                  : event.key === 'ArrowLeft' ? tabs[(index + tabs.length - 1) % tabs.length]
+                  : event.key === 'Home' ? tabs[0]
+                  : event.key === 'End' ? tabs[tabs.length - 1] : undefined
+                if (!next) return
+                event.preventDefault()
+                setActiveTab(next.id)
+                document.getElementById(`detail-tab-${next.id}`)?.focus()
               }}
             >
               {tab.icon}
@@ -535,9 +540,34 @@ export function DeviceDetailPage({
 
       <div
         ref={panelRef}
+        id="detail-tab-panel"
+        role="tabpanel"
+        aria-labelledby={`detail-tab-${activeTab}`}
         className={`detail-panel${activeTab === 'overview' || activeTab === 'control' || activeTab === 'events' ? ' scrollable' : ''}`}
       >
-        {activeTab === 'overview' && (
+        {activeTab === 'overview' && isUniview && (
+          <section className="card detail-single-card">
+            <div className="card-head"><h2 className="card-title">宇视设备接入</h2></div>
+            <div className="card-body form-section">
+              {isRunningOrStarting && lapiUrl ? (
+                <div className="field">
+                  <span className="endpoint-label">LiteAPI（HTTP）</span>
+                  <CopyChip value={lapiUrl} prominent />
+                </div>
+              ) : <p className="empty-inline">{isRunningOrStarting ? '等待接入地址…' : '启动设备后可复制接入地址'}</p>}
+              <dl className="kv-list">
+                {typeof username === 'string' && username && <div className="kv-row"><dt>用户名</dt><dd>{username}</dd></div>}
+                <div className="kv-row"><dt>视频通道</dt><dd>{isRunningOrStarting ? `${onlineCount} / ${channelCount} 在线` : `${channelCount} 路`}</dd></div>
+                <div className="kv-row"><dt>事件订阅</dt><dd>{univiewSubscribers} 个</dd></div>
+              </dl>
+              <div className="row-actions">
+                {(canControlChannels || channelCount > 0) && <button type="button" className="btn secondary sm" onClick={() => { setActiveTab('channels'); document.getElementById('detail-tab-channels')?.focus() }}>查看通道与 RTSP</button>}
+                <button type="button" className="btn secondary sm" onClick={() => { setActiveTab('events'); document.getElementById('detail-tab-events')?.focus() }}>模拟事件</button>
+              </div>
+            </div>
+          </section>
+        )}
+        {activeTab === 'overview' && !isUniview && (
         <div className="detail-grid">
           <div className="detail-col">
             {(xaddr || sdkUrl || streamUrl) && (
@@ -639,14 +669,18 @@ export function DeviceDetailPage({
       {(canControlChannels || channelCount > 0) && (
         <section
           className="card detail-single-card fill-card"
-          id="detail-channels-panel"
-          role="tabpanel"
-          aria-labelledby="detail-channels-tab"
           hidden={activeTab !== 'channels'}
         >
           <div className="card-head">
             <h2 className="card-title">通道列表</h2>
             <div className="row-actions">
+              {isUniview && subEndpoints.length > 0 && isRunningOrStarting && (
+                <select aria-label="RTSP 码流" className="channel-media-select" value={streamKind}
+                  onChange={e => setStreamKind(e.target.value === 'sub' ? 'sub' : 'main')}>
+                  <option value="main">RTSP 主码流</option>
+                  <option value="sub">RTSP 子码流</option>
+                </select>
+              )}
               {canSwitchMedia && isRunningOrStarting && mediaFiles.length > 0 && (
                 <select
                   aria-label="全部通道热切媒体源"
@@ -672,12 +706,8 @@ export function DeviceDetailPage({
               )}
             </div>
           </div>
-          {canControlChannels && (
-            <div className="card-subbar">
-              {isRunningOrStarting
-                ? '通道离线时会断开该路实时视频，其他通道不受影响；可直接按通道热切换视频源。'
-                : '设备启动后可切换通道状态与视频源，离线状态会在重启后保留。'}
-            </div>
+          {canControlChannels && !isRunningOrStarting && (
+            <div className="card-subbar">启动设备后可管理通道</div>
           )}
           <ul className="detail-channel-list">
             {channels.map(channel => {
@@ -700,7 +730,7 @@ export function DeviceDetailPage({
                         if (val) void handleSwitchChannelMedia(channel.number, val)
                       }}
                     >
-                      <option value="">切源（当前：{formatMediaName(defaultMediaId)}）</option>
+                      <option value="">切换媒体源…</option>
                       {mediaFiles.map(m => (
                         <option key={m.id} value={m.id}>
                           {m.name} ({m.video_codec || 'H264'}{m.has_audio ? `+${m.audio_codec || 'Audio'}` : ''})
@@ -877,10 +907,11 @@ export function DeviceDetailPage({
         />
       )}
 
-      {activeTab === 'events' && device.driver === 'uniview' && (
+      {activeTab === 'events' && isUniview && (
         <UniviewEventSimulator
+          key={device.id}
           deviceId={device.id}
-          running={isRunningOrStarting}
+          running={rawStatus === 'running'}
           channels={itcChannels}
           subscribers={univiewSubscribers}
           recentEvents={univiewEvents}
@@ -1085,6 +1116,12 @@ export function DeviceDetailPage({
       </div>
     </>
   )
+}
+
+function resolveUniviewEndpoint(value: string) {
+  const host = window.location.hostname
+  if (!host || host === 'localhost' || host === '[::1]') return value
+  return value.replace(/^((?:http|rtsp):\/\/)127\.0\.0\.1(?=:)/, `$1${host}`)
 }
 
 function formatEventTime(tsMs: number): string {

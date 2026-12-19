@@ -430,7 +430,7 @@ export function StreamsPage({
                   <th>推流地址 / 编码</th>
                   <th>媒体源与码流</th>
                   <th>状态</th>
-                  <th className="col-right">启停</th>
+                  <th className="col-right">整台设备启停</th>
                 </tr>
               </thead>
               <tbody>
@@ -488,7 +488,7 @@ export function StreamsPage({
                           checked={active}
                           pending={ch.status === 'starting'}
                           disabled={Boolean(busyById[ch.device_id])}
-                          label={`切换 ${ch.device_name}`}
+                          label={`整台设备启停：${ch.device_name}`}
                           onChange={next => void toggleDevice(ch.device_id, ch.device_name, next)}
                         />
                       </td>

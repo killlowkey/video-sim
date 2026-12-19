@@ -24,7 +24,7 @@ import {
   type PagedDevices,
   type Readout,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, PaginationBar, ProtocolTag, SearchInput, SegmentedControl, StatusBadge } from '../components/ui'
+import { AppleSwitch, CopyChip, Modal, Notice, PaginationBar, ProtocolTag, SearchInput, SegmentedControl, StatusBadge } from '../components/ui'
 import { collectGbIds, parseConnectedPeers, protocolMeta } from '../schema'
 
 async function readout<T>(promise: Promise<T>): Promise<Readout<T>> {
@@ -173,6 +173,7 @@ export function DevicesPage({
   const [busyById, setBusyById] = useState<Record<string, string>>({})
   const [batchBusy, setBatchBusy] = useState('')
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
+  const [confirmStopAll, setConfirmStopAll] = useState(false)
   const [confirmRowId, setConfirmRowId] = useState<string | null>(null)
   const pageCtrl = useRef<AbortController | null>(null)
   const tableScrollRef = useRef<HTMLDivElement>(null)
@@ -298,8 +299,14 @@ export function DevicesPage({
 
   function toggleSelectAll() {
     setConfirmBatchDelete(false)
-    if (allOnPageSelected) setSelectedIds(new Set())
-    else setSelectedIds(new Set(items.map(i => i.id)))
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      for (const item of items) {
+        if (allOnPageSelected) next.delete(item.id)
+        else next.add(item.id)
+      }
+      return next
+    })
   }
 
   function toggleRow(id: string) {
@@ -465,6 +472,22 @@ export function DevicesPage({
 
   return (
     <>
+      {confirmStopAll && (
+        <Modal title="停止筛选范围内的设备？" onClose={() => setConfirmStopAll(false)} size="sm">
+          <div className="modal-body">
+            <Notice>{driverFilter || statusFilter || debouncedQuery
+              ? '将停止符合当前筛选条件的设备，包含其他页。'
+              : '将停止所有设备，包含其他页。'}正在进行的推流会中断。</Notice>
+          </div>
+          <footer className="modal-foot">
+            <button type="button" className="btn secondary" data-autofocus onClick={() => setConfirmStopAll(false)}>取消</button>
+            <button type="button" className="btn danger-solid" disabled={Boolean(batchBusy)} onClick={() => {
+              setConfirmStopAll(false)
+              void runBatch('stop', true)
+            }}>确认停止</button>
+          </footer>
+        </Modal>
+      )}
       <div className="filter-bar">
         <div className="toolbar">
           <SegmentedControl
@@ -480,20 +503,21 @@ export function DevicesPage({
                 <button
                   type="button"
                   className="btn power-on sm"
-                  disabled={Boolean(batchBusy)}
+                  disabled={Boolean(batchBusy) || query !== debouncedQuery}
                   onClick={() => void runBatch('start', true)}
                 >
                   <Power size={14} strokeWidth={2.2} />
-                  <span>{batchBusy === 'all-start' ? '启动中' : '全启'}</span>
+                  <span>{batchBusy === 'all-start' ? '启动中' : '启动筛选结果'}</span>
                 </button>
                 <button
                   type="button"
                   className="btn power-off sm"
-                  disabled={Boolean(batchBusy) || runningCount === 0}
-                  onClick={() => void runBatch('stop', true)}
+                  disabled={Boolean(batchBusy) || runningCount === 0 || query !== debouncedQuery}
+                  aria-haspopup="dialog"
+                  onClick={() => setConfirmStopAll(true)}
                 >
                   <PowerOff size={14} strokeWidth={2.2} />
-                  <span>{batchBusy === 'all-stop' ? '停止中' : '全停'}</span>
+                  <span>{batchBusy === 'all-stop' ? '停止中' : '停止筛选结果'}</span>
                 </button>
               </div>
             )}

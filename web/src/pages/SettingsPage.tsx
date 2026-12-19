@@ -2,6 +2,7 @@ import { type ChangeEvent, type FormEvent, useCallback, useEffect, useRef, useSt
 import { Download, Eye, EyeOff, RefreshCw, RotateCcw, Save, Upload } from 'lucide-react'
 import {
   api,
+  type BatchFailure,
   type ConfigBundle,
   DEFAULT_GB_PLATFORM_ID,
   DEFAULT_GB_PORT,
@@ -12,7 +13,9 @@ import {
   type PlatformSettings,
   type Readout,
 } from '../api'
-import { AppleSwitch, CopyChip, Notice, SegmentedControl } from '../components/ui'
+import { AppleSwitch, CopyChip, Modal, Notice, SegmentedControl } from '../components/ui'
+
+type ImportDraft = Parameters<typeof api.importConfig>[0] & { fileName: string }
 
 function splitLegacyUpstream(settings: GbSettings): { host: string; port: string } {
   if (settings.upstream_host) {
@@ -99,17 +102,26 @@ export function SettingsPage({
 
   // Config Backup / Restore
   const [exportBusy, setExportBusy] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const [importReading, setImportReading] = useState(false)
   const [importBusy, setImportBusy] = useState(false)
-  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importMode, setImportMode] = useState<ImportDraft['mode']>('merge')
   const [importSettings, setImportSettings] = useState(true)
+  const [importDraft, setImportDraft] = useState<ImportDraft | null>(null)
   const [importError, setImportError] = useState('')
-  const [importInfo, setImportInfo] = useState('')
+  const [importResult, setImportResult] = useState<{ summary: string; failed: BatchFailure[] } | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
+  const importPending = importReading || importBusy
+  const importReplaces = importDraft?.mode === 'replace'
+  const settingsToRestore = [
+    importDraft?.bundle.gb28181 ? '国标设置' : '',
+    importDraft?.bundle.platform ? '平台地址' : '',
+  ].filter(Boolean).join('、')
 
   async function handleExportConfig() {
     if (exportBusy) return
     setExportBusy(true)
-    setImportError('')
+    setExportError('')
     try {
       const bundle = await api.exportConfig()
       const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
@@ -124,7 +136,7 @@ export function SettingsPage({
       URL.revokeObjectURL(url)
       onNotify?.(`已导出 ${bundle.devices.length} 台设备及系统设置`)
     } catch (err) {
-      setImportError(errorMessage(err))
+      setExportError(errorMessage(err))
     } finally {
       setExportBusy(false)
     }
@@ -133,37 +145,61 @@ export function SettingsPage({
   async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file || importBusy) return
+    if (!file || importPending || importDraft) return
     setImportError('')
-    setImportInfo('')
-    setImportBusy(true)
+    setImportResult(null)
+    setImportReading(true)
     try {
       const text = await file.text()
-      let parsed: ConfigBundle
+      let parsed: ConfigBundle | null
       try {
-        parsed = JSON.parse(text) as ConfigBundle
+        parsed = JSON.parse(text)
       } catch {
-        throw new Error('所选文件不是有效的 JSON 格式')
+        throw new Error('所选文件的 JSON 格式无效')
       }
       if (!parsed || typeof parsed !== 'object' || typeof parsed.version !== 'number' || !Array.isArray(parsed.devices)) {
-        throw new Error('配置文件缺少 version 或 devices 字段')
+        throw new Error('配置包需包含版本号和设备列表')
       }
-      const res = await api.importConfig({
-        mode: importMode,
-        include_settings: importSettings,
-        bundle: parsed,
-      })
-      const summary = [
-        res.deleted > 0 ? `替换原有 ${res.deleted} 台` : '',
-        `导入 ${res.created} 台设备`,
-        res.settings_updated ? '已同步全局设置' : '',
-        res.failed.length > 0 ? `${res.failed.length} 台失败` : '',
-      ].filter(Boolean).join('，')
-      setImportInfo(summary)
-      onConfigImported?.(summary)
+      if (parsed.version !== 1) {
+        throw new Error(`不支持配置包版本 ${parsed.version}`)
+      }
+      const invalidDevice = parsed.devices.findIndex(device =>
+        typeof device?.name !== 'string' || typeof device?.driver !== 'string',
+      )
+      if (invalidDevice !== -1) {
+        throw new Error(`第 ${invalidDevice + 1} 台设备缺少有效的名称或驱动`)
+      }
+      if ([parsed.gb28181, parsed.platform].some(value =>
+        value != null && (typeof value !== 'object' || Array.isArray(value)),
+      )) {
+        throw new Error('全局设置格式无效')
+      }
+      setImportDraft({ fileName: file.name, mode: importMode, include_settings: importSettings, bundle: parsed })
     } catch (err) {
       setImportError(errorMessage(err))
     } finally {
+      setImportReading(false)
+    }
+  }
+
+  async function confirmImport() {
+    if (!importDraft || importBusy) return
+    const { mode, include_settings, bundle } = importDraft
+    setImportBusy(true)
+    try {
+      const res = await api.importConfig({ mode, include_settings, bundle })
+      const summary = [
+        mode === 'replace' ? `已删除原有设备 ${res.deleted} 台` : '',
+        `已导入 ${res.created} 台设备`,
+        res.settings_updated ? '已恢复全局设置' : '',
+        res.failed.length > 0 ? `${res.failed.length} 台失败` : '',
+      ].filter(Boolean).join('，')
+      setImportResult({ summary, failed: res.failed })
+      onConfigImported?.(summary)
+    } catch (err) {
+      setImportError(`导入出错：${errorMessage(err)}。请核对当前配置后再试。`)
+    } finally {
+      setImportDraft(null)
       setImportBusy(false)
     }
   }
@@ -637,7 +673,7 @@ export function SettingsPage({
       <div className="settings-section">
         <div className="settings-section-head">
           <h2>配置备份与恢复</h2>
-          <p className="settings-hint">导出当前设备列表与全局设置为 JSON 场景包，或导入已有配置快速重建测试环境。</p>
+          <p className="settings-hint">用 JSON 备份设备和全局设置。导入前可预览影响。</p>
         </div>
         <div className="settings-card">
           <div className="settings-row">
@@ -655,12 +691,18 @@ export function SettingsPage({
             </div>
           </div>
 
+          {exportError && (
+            <div className="settings-row">
+              <Notice>{exportError}</Notice>
+            </div>
+          )}
+
           <div className="settings-row">
             <span className="settings-row-label">导入模式</span>
             <div className="settings-row-control">
               <SegmentedControl
                 ariaLabel="导入模式"
-                disabled={importBusy}
+                disabled={importPending}
                 value={importMode}
                 onChange={v => setImportMode(v === 'replace' ? 'replace' : 'merge')}
                 options={[
@@ -676,7 +718,7 @@ export function SettingsPage({
             <div className="settings-row-control">
               <AppleSwitch
                 checked={importSettings}
-                disabled={importBusy}
+                disabled={importPending}
                 label="同时恢复全局设置"
                 onChange={setImportSettings}
               />
@@ -696,11 +738,12 @@ export function SettingsPage({
               <button
                 type="button"
                 className="btn primary sm"
-                disabled={importBusy}
+                disabled={importPending}
+                aria-haspopup="dialog"
                 onClick={() => importFileRef.current?.click()}
               >
                 <Upload size={13} />
-                <span>{importBusy ? '导入中…' : importMode === 'replace' ? '选择 JSON 并覆盖导入' : '选择 JSON 并追加导入'}</span>
+                <span>{importReading ? '读取中…' : '选择 JSON 文件'}</span>
               </button>
             </div>
           </div>
@@ -711,14 +754,67 @@ export function SettingsPage({
             </div>
           )}
 
-          {importInfo && !importError && (
+          {importResult && (
             <div className="settings-row">
-              <span className="settings-hint">{importInfo}</span>
+              <Notice tone={importResult.failed.length > 0 ? 'error' : 'info'}>{importResult.summary}</Notice>
+            </div>
+          )}
+          {importResult && importResult.failed.length > 0 && (
+            <div className="settings-row">
+              <details style={{ minWidth: 0, overflowWrap: 'anywhere', fontSize: 13 }}>
+                <summary>查看失败详情</summary>
+                <ul>
+                  {importResult.failed.map(({ id, name, error }) => (
+                    <li key={id}>{id} {name}：{error}</li>
+                  ))}
+                </ul>
+              </details>
             </div>
           )}
         </div>
       </div>
     </div>
+    {importDraft && (
+      <Modal title="确认导入配置" onClose={() => setImportDraft(null)} busy={importBusy} size="sm">
+        <div className="modal-body" style={{ fontSize: 13, overflowWrap: 'anywhere' }}>
+          <div>文件：{importDraft.fileName}</div>
+          <div>
+            模式：{importReplaces ? '清空覆盖' : '追加合并'}，文件含 {importDraft.bundle.devices.length} 台设备
+          </div>
+          {importReplaces ? (
+            <Notice>
+              {importDraft.bundle.devices.length === 0
+                ? '文件没有设备。确认后将停止并删除所有现有设备。'
+                : '将停止并删除所有现有设备，再导入文件中的设备。'}
+            </Notice>
+          ) : <div>保留现有设备，新增文件中的设备。</div>}
+          <div>
+            {importDraft.include_settings && settingsToRestore
+              ? `覆盖全局设置：${settingsToRestore}。`
+              : '保留当前全局设置。'}
+          </div>
+        </div>
+        <footer className="modal-foot">
+          <button
+            type="button"
+            className="btn secondary"
+            data-autofocus
+            disabled={importBusy}
+            onClick={() => setImportDraft(null)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className={`btn ${importReplaces ? 'danger-solid' : 'primary'}`}
+            disabled={importBusy}
+            onClick={() => void confirmImport()}
+          >
+            {importBusy ? '导入中…' : importReplaces ? '确认覆盖导入' : '确认追加导入'}
+          </button>
+        </footer>
+      </Modal>
+    )}
     </div>
   )
 }

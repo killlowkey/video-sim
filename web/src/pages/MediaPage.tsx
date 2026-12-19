@@ -1,7 +1,7 @@
 import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Film, Trash2, Upload } from 'lucide-react'
 import { api, errorMessage, formatBitrate, formatBytes, type MediaFileInfo } from '../api'
-import { Notice, PaginationBar } from '../components/ui'
+import { Modal, Notice, PaginationBar } from '../components/ui'
 
 export function MediaPage({
   items,
@@ -15,6 +15,7 @@ export function MediaPage({
   const inputRef = useRef<HTMLInputElement>(null)
   const tableScrollRef = useRef<HTMLDivElement>(null)
   const [busy, setBusy] = useState(false)
+  const [replacement, setReplacement] = useState<{ file: File; name: string } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [deletingId, setDeletingId] = useState('')
   const [confirmId, setConfirmId] = useState('')
@@ -39,12 +40,13 @@ export function MediaPage({
     return items.slice(start, start + pageSize)
   }, [items, safePage, pageSize])
 
-  async function uploadFile(file: File) {
+  async function uploadFile(file: File, replacing = false) {
+    if (busy) return
     setError('')
     setBusy(true)
     try {
       const saved = await api.uploadMedia(file)
-      onNotify(`已上传 ${saved.name}`)
+      onNotify(`${replacing ? '已替换' : '已上传'} ${saved.name}`)
       onChanged()
     } catch (err) {
       setError(errorMessage(err))
@@ -53,10 +55,18 @@ export function MediaPage({
     }
   }
 
+  function stageFile(file: File) {
+    if (busy || replacement) return
+    const storedName = file.name.trim().replace(/[<>:"|?*]/g, '_').toLowerCase()
+    const match = items.find(item => !item.builtin && item.id.toLowerCase() === storedName)
+    if (match) setReplacement({ file, name: match.name })
+    else void uploadFile(file)
+  }
+
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (file) void uploadFile(file)
+    if (file) stageFile(file)
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {
@@ -64,7 +74,7 @@ export function MediaPage({
     setDragging(false)
     if (busy) return
     const file = event.dataTransfer.files?.[0]
-    if (file) void uploadFile(file)
+    if (file) stageFile(file)
   }
 
   async function handleDelete(item: MediaFileInfo) {
@@ -126,6 +136,18 @@ export function MediaPage({
       </div>
 
       {error && <Notice>{error}</Notice>}
+      {replacement && (
+        <Modal title="替换同名媒体？" onClose={() => setReplacement(null)} size="sm">
+          <div className="modal-body"><Notice>媒体库已有「{replacement.name}」。确认后将上传并替换该文件。</Notice></div>
+          <footer className="modal-foot">
+            <button type="button" className="btn secondary" data-autofocus onClick={() => setReplacement(null)}>取消</button>
+            <button type="button" className="btn danger-solid" onClick={() => {
+              setReplacement(null)
+              void uploadFile(replacement.file, true)
+            }}>替换文件</button>
+          </footer>
+        </Modal>
+      )}
 
       <section className="card paginated-card" aria-label="媒体文件">
         {items.length === 0 ? (

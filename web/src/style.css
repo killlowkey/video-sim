@@ -3317,9 +3317,10 @@ dialog.modal::backdrop {
   gap: 8px;
 }
 
-.bulk-count-row input {
+.bulk-count-row input[type='number'] {
   width: 84px;
-  flex-shrink: 0;
+  flex: 0 0 84px;
+  min-width: 0;
 }
 
 .preset-chips {
@@ -3335,24 +3336,47 @@ dialog.modal::backdrop {
 }
 
 .bulk-preview {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px solid var(--line-soft);
-  font-size: 12.5px;
+  display: grid;
+  gap: 4px;
+  padding: 9px 12px;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--accent-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
-.bulk-preview-label {
+.bulk-preview-label,
+.endpoint-label {
+  color: var(--ink-secondary);
+  font-size: 12px;
   font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-soft);
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
+}
+
+.bulk-submit-error {
+  padding: 0 20px 12px;
+  overflow-wrap: anywhere;
+}
+
+.bulk-count-row input[aria-invalid='true'] {
+  border-color: var(--red);
+}
+
+.event-attachment {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+summary.event-history-row {
+  cursor: pointer;
+  list-style: none;
+}
+
+summary.event-history-row::-webkit-details-marker {
+  display: none;
+}
+
+.event-history-item[open] > summary > svg:last-child {
+  transform: rotate(180deg);
 }
 
 /* ── Fault Control Panel & Channel Media Switcher ──────────────────────── */
