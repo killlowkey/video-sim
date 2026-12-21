@@ -421,7 +421,29 @@ impl Simulator {
     }
 
     #[tool(
-        description = "List active streams newest first, optionally by device ID and driver. Returns paged stream identifiers and live counters."
+        description = "List channels reporting runtime status, filtered by id, driver, online or streaming. Returns device_id, one-based channel, GB channel_id if present, online and active_streams. Stopped devices are omitted."
+    )]
+    async fn list_channels(&self, Parameters(input): Parameters<ListChannels>) -> CallToolResult {
+        result("list_channels", self.channels(input).await)
+    }
+
+    #[tool(
+        description = "Set multiple channels of one running device online or offline. Persists across restarts. Going offline can disconnect streams. Validates the entire selection first, then reports succeeded and failed channels without rollback."
+    )]
+    async fn batch_set_channel_online(
+        &self,
+        Parameters(input): Parameters<BatchChannelStatus>,
+    ) -> CallToolResult {
+        result(
+            "batch_set_channel_online",
+            self.engine
+                .set_channels_online(&input.id, &input.channels, input.online)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List active streams newest first, optionally by device ID, driver and one-based channel. Returns paged stream identifiers and live counters."
     )]
     async fn list_streams(&self, Parameters(input): Parameters<ListStreams>) -> CallToolResult {
         result("list_streams", self.streams(input).await)
@@ -895,7 +917,7 @@ fn server_info() -> ServerConfig {
     )
     .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
     .with_instructions(
-        "VideoSim device simulator MCP server. Start with get_overview and search_devices. Inspect get_driver_schema and list_media before validate_device (dry run). Use list_streams to find call IDs for stop_stream. For running devices use set_channel_online, switch_media and set_fault_profile. Use list_protocol_drivers to inspect all drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use list_uniview_events, get_uniview_event_schema and simulate_uniview_event to send any Uniview LiteAPI 6.4 event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
+        "VideoSim device simulator MCP server. Start with get_overview and search_devices. Inspect get_driver_schema and list_media before validate_device (dry run). Use list_channels to find channel numbers for list_streams, set_channel_online and batch_set_channel_online. Use list_streams to find call IDs for stop_stream. For running devices use switch_media and set_fault_profile. Use list_protocol_drivers to inspect all drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use list_uniview_events, get_uniview_event_schema and simulate_uniview_event to send any Uniview LiteAPI 6.4 event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
     )
 }
 

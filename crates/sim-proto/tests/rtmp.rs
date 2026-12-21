@@ -223,6 +223,7 @@ async fn rtmp_driver_publishes_dual_track_and_reconnects_after_drop() {
     assert_eq!(snap.status, "running");
     assert_eq!(snap.details["codec"], "H264+AAC");
     assert_eq!(snap.details["active_streams"], 1);
+    assert_eq!(snap.details["streams"][0]["channel"], 1);
     assert!(snap.details["reconnects"].as_u64().unwrap() >= 1);
 
     instance.stop().await.unwrap();

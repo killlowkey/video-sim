@@ -188,6 +188,7 @@ impl Config {
 #[derive(Clone, Serialize)]
 struct RtmpStreamSnapshot {
     call_id: String,
+    channel: u16,
     channel_id: String,
     stream_type: &'static str,
     protocol: &'static str,
@@ -403,6 +404,7 @@ impl DeviceInstance for RtmpInstance {
                 let started = ch.started_at_ms.load(Ordering::Relaxed);
                 streams.push(RtmpStreamSnapshot {
                     call_id: ch.call_id.clone(),
+                    channel: ch.channel,
                     channel_id: format!("CH{:02}", ch.channel),
                     stream_type: "Play",
                     protocol: "RTMP",

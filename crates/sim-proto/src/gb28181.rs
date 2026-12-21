@@ -506,6 +506,7 @@ fn resolve_upstream(
 #[derive(Clone, Serialize)]
 struct StreamSnapshot {
     call_id: String,
+    channel: u16,
     channel_id: String,
     stream_type: &'static str,
     protocol: &'static str,
@@ -3052,6 +3053,7 @@ impl Stream {
     fn snapshot(&self, profile: &StreamProfile, fault_active: bool) -> StreamSnapshot {
         StreamSnapshot {
             call_id: self.invite.call_id.clone(),
+            channel: self.channel_num,
             channel_id: self.channel_id.clone(),
             stream_type: self.mode.as_str(),
             protocol: if self.is_tcp {

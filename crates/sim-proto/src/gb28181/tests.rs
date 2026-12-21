@@ -551,6 +551,7 @@ async fn loopback_platform_can_register_query_and_play_embedded_ps_rtp() {
     assert_eq!(streams.len(), 1);
     assert_eq!(streams[0]["stream_type"], "Play");
     assert_eq!(streams[0]["channel_id"], DEVICE);
+    assert_eq!(streams[0]["channel"], 1);
     assert_eq!(streams[0]["ssrc"], "0000000777");
     assert_eq!(streams[0]["protocol"], "UDP");
     assert_eq!(streams[0]["destination"], format!("127.0.0.1:{port}"));
@@ -833,7 +834,12 @@ async fn loopback_channel_status_controls_catalog_and_live_only() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(instance.snapshot().await.details["active_streams"], 3);
+    let live = instance.snapshot().await;
+    assert_eq!(live.details["active_streams"], 3);
+    for stream in live.details["streams"].as_array().unwrap() {
+        let expected = if stream["call_id"] == "live-1" { 1 } else { 2 };
+        assert_eq!(stream["channel"], expected);
+    }
 
     instance
         .action(

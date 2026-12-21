@@ -45,9 +45,13 @@ cargo run --locked -p videosim
 
 创建前用 `get_driver_schema` 查询单个驱动，例如 `{"driver":"rtsp"}`。将 `create_device` 的参数传给 `validate_device` 可预检名称、驱动配置和 MCP 限制，不写数据库、不占用端口，也不保证启动时端口和片源可用。`list_media` 列出内置和已上传的片源，使用返回的 `id` 作为 `media_file`。概览和媒体列表也可以通过 `videosim://overview`、`videosim://media` 资源读取。
 
+用 `list_channels` 查运行中的设备通道。例如 `{"driver":"rtsp","online":true,"streaming":false}` 查在线且没有活跃流的通道。传 `id` 可限定设备。每行返回设备 ID、名称、驱动、从 1 开始的 `channel`、国标通道编码 `channel_id`（其他协议为空）、在线标记和活跃流数（含回放）。已停止或没有通道状态的设备不出现在结果中。
+
+同一台设备的多个通道可用 `batch_set_channel_online` 一次切换，例如 `{"id":"<设备 ID>","channels":[1,3],"online":false}`。下线可能中断推流，状态会持久化。空列表、重复或越界会整批拒绝。执行后请检查 `succeeded` 中的通道号和 `failed` 中的通道号及错误原因，已成功的操作不会回滚。
+
 运行中可用 `set_channel_online` 设置通道上下线（`{"id":"<设备 ID>","channel":2,"online":false}`，状态持久化）。`switch_media` 临时切源，例如 `{"id":"<设备 ID>","params":{"channel":1,"media_file":"builtin","fps":15}}`，省略 `channel` 会作用于所有通道。`set_fault_profile` 用 `{"id":"<设备 ID>","params":{"delay_ms":100}}` 模拟延迟，以 `{"id":"<设备 ID>","params":{"enabled":false}}` 关闭故障注入。
 
-用 `list_streams` 查询活跃流，可按 `id`、`driver` 筛选。它和 `search_devices` 都返回 `items`、`total`、`page`、`page_size`、`total_pages`，从第 1 页开始，默认每页 20 条，最多 200 条。将同一行的 `device_id` 和 `call_id` 传给 `stop_stream`：`{"id":"<device_id>","call_id":"<call_id>"}`。设备保持运行，RTMP 对应通道会离线，可用 `set_channel_online` 恢复。
+用 `list_streams` 查询活跃流，可按 `id`、`driver` 和数字通道号 `channel` 筛选，例如 `{"id":"<设备 ID>","channel":2}`。`list_streams`、`list_channels` 和 `search_devices` 都返回 `items`、`total`、`page`、`page_size`、`total_pages`，从第 1 页开始，默认每页 20 条，最多 200 条。将同一行的 `device_id` 和 `call_id` 传给 `stop_stream`：`{"id":"<device_id>","call_id":"<call_id>"}`。设备保持运行，RTMP 对应通道会离线，可用 `set_channel_online` 恢复。
 
 MCP 支持新增、编辑、删除和批量管理设备。用 `list_sdk_events` 查看 `lib-msvc-new-1216` 的 95 种事件，用 `get_sdk_event_schema` 查询单个事件的字段和图片参数，再用 `simulate_event` 推送事件；宇视设备对应 `list_uniview_events`、`get_uniview_event_schema` 与 `simulate_uniview_event`。`fields` 可覆盖事件字段，`custom_alarmer` 可覆盖报警设备信息。支持图片的事件默认附带按事件场景匹配的内置公有领域实拍照片（全景、目标、人脸、车牌等，素材来源清单见 `crates/sim-proto/assets/events/ATTRIBUTION.md`），也可传 `include_image: false` 关闭附图；上传本地照片时，由客户端读取 JPEG 并把 Base64 内容传给对应的 `*_image_base64` / `image_base64` 参数（ITC 单图最大 4 MiB，宇视单图最大 3 MiB），Web 设备详情的事件模拟面板可直接选图并编辑同一套事件字段。
 

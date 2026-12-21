@@ -259,6 +259,7 @@ impl Config {
 #[derive(Clone, Serialize)]
 pub(crate) struct RtspStreamSnapshot {
     pub(crate) call_id: String,
+    pub(crate) channel: u16,
     pub(crate) channel_id: String,
     pub(crate) stream_type: &'static str,
     pub(crate) protocol: String,
@@ -576,6 +577,7 @@ impl RtspPeers {
             .map(|entry| &entry.stats)
             .map(|s| RtspStreamSnapshot {
                 call_id: s.call_id.clone(),
+                channel: s.source.channel(),
                 channel_id: s.channel_id.clone(),
                 stream_type: match s.source {
                     StreamSource::Live {

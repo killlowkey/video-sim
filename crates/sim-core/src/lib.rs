@@ -70,6 +70,9 @@ pub struct DeviceStreamEntry {
     pub device_name: String,
     pub driver: String,
     pub call_id: String,
+    /// One-based channel number when reported by the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u16>,
     pub channel_id: String,
     pub stream_type: String,
     pub protocol: String,
@@ -111,6 +114,11 @@ pub fn extract_device_streams(device: &DeviceWithState) -> Vec<DeviceStreamEntry
                 device_name: device.name.clone(),
                 driver: device.driver.clone(),
                 call_id,
+                channel: obj
+                    .get("channel")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|&n| n > 0),
                 channel_id: obj
                     .get("channel_id")
                     .and_then(Value::as_str)

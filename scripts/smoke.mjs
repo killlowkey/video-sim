@@ -82,6 +82,8 @@ async function testGbAlarms(url, tool) {
       throw new Error('Timed out waiting for GB alarm state')
     }
     await waitFor(details => details.registered)
+    const channels = await tool('list_channels', { id: device.id })
+    assert.equal(channels.structuredContent?.data?.items[1]?.channel_id, '34020000001320000002')
 
     const rest = await (await call(url, path + '/actions/trigger_gb_alarm', 'POST', { event_type: 'motion_detection' })).json()
     assert.equal(rest.alarm_method, 5)
@@ -140,7 +142,13 @@ async function testStdio(url, id) {
   assert.equal((await data('set_fault_profile', { id, params: { enabled: false } })).enabled, false)
   await data('set_channel_online', { id, channel: 2, online: false })
   assert.deepEqual((await data('get_device_state', { id })).details.channel_online, [true, false])
-  await data('set_channel_online', { id, channel: 2, online: true })
+  const offline = await data('list_channels', { id, online: false })
+  assert.deepEqual(offline.items.map(item => item.channel), [2])
+  const batch = await data('batch_set_channel_online', { id, channels: [1, 2], online: true })
+  assert.deepEqual(batch.succeeded, [1, 2])
+  assert.deepEqual(batch.failed, [])
+  assert.equal((await data('list_channels', { id, online: true })).total, 2)
+  assert.equal((await data('list_streams', { id, channel: 2 })).total, 0)
   assert.equal((await data('list_streams', { id })).total, 0)
   assert.equal((await data('stop_stream', { id, call_id: 'absent' })).stopped, false)
   const created = await tool('create_device', { driver: 'uniview', name: 'Uniview smoke' })

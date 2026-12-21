@@ -29,7 +29,34 @@ pub(super) struct SearchDevices {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ListChannels {
+    /// Limit to one device ID. Omit to inspect all devices reporting channel status.
+    id: Option<String>,
+    driver: Option<String>,
+    /// Filter by the channel's configured online flag.
+    online: Option<bool>,
+    /// True for channels with at least one active stream, including playback.
+    streaming: Option<bool>,
+    /// One-based, default 1.
+    page: Option<usize>,
+    /// Default 20, maximum 200.
+    page_size: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchChannelStatus {
+    pub id: String,
+    /// Non-empty, distinct one-based channel numbers from list_channels.
+    pub channels: Vec<u16>,
+    pub online: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ListStreams {
+    /// One-based channel number from list_channels.
+    channel: Option<u16>,
     /// Limit to one device ID.
     id: Option<String>,
     driver: Option<String>,
@@ -144,22 +171,80 @@ impl Simulator {
         }))
     }
 
-    pub(super) async fn streams(&self, input: ListStreams) -> Result<Value, sim_engine::Error> {
-        let devices = match input.id {
+    async fn select_devices(
+        &self,
+        id: Option<String>,
+        driver: Option<String>,
+    ) -> Result<Vec<DeviceWithState>, sim_engine::Error> {
+        let mut devices = match id {
             Some(id) => vec![self.engine.get_with_state(&id).await?],
             None => self.engine.list_all_with_state().await?,
         };
+        if let Some(driver) = driver {
+            devices.retain(|d| d.driver == driver);
+        }
+        Ok(devices)
+    }
+
+    pub(super) async fn channels(&self, input: ListChannels) -> Result<Value, sim_engine::Error> {
+        let devices = self.select_devices(input.id, input.driver).await?;
+        let mut rows = Vec::new();
+        for d in &devices {
+            let details = &d.state.details;
+            let Some(states) = details["channel_online"].as_array() else {
+                continue;
+            };
+            let mut counts = vec![0usize; states.len()];
+            for stream in extract_device_streams(d) {
+                if let Some(channel) = stream.channel
+                    && let Some(count) = counts.get_mut(usize::from(channel) - 1)
+                {
+                    *count += 1;
+                }
+            }
+            for (index, (state, active)) in states.iter().zip(counts).enumerate() {
+                let Some(online) = state.as_bool() else {
+                    continue;
+                };
+                if input.online.is_some_and(|v| v != online)
+                    || input.streaming.is_some_and(|v| v != (active > 0))
+                {
+                    continue;
+                }
+                rows.push((d, index, online, active));
+            }
+        }
+        Ok(paginate(
+            &rows,
+            input.page,
+            input.page_size,
+            |&(d, index, online, active)| {
+                // Never include stream URLs or destinations, which may hold publishing keys.
+                json!({
+                    "device_id":d.id, "device_name":d.name, "driver":d.driver,
+                    "channel":index + 1, "channel_id":d.state.details["channel_ids"][index].as_str(),
+                    "online":online, "active_streams":active,
+                })
+            },
+        ))
+    }
+
+    pub(super) async fn streams(&self, input: ListStreams) -> Result<Value, sim_engine::Error> {
+        if input.channel == Some(0) {
+            return Err(sim_sdk::DriverError::Invalid("通道编号从 1 开始".into()).into());
+        }
+        let devices = self.select_devices(input.id, input.driver).await?;
         let mut streams: Vec<_> = devices
             .iter()
-            .filter(|d| input.driver.as_ref().is_none_or(|v| d.driver == *v))
             .flat_map(extract_device_streams)
+            .filter(|s| input.channel.is_none() || s.channel == input.channel)
             .collect();
         streams.sort_by_key(|s| std::cmp::Reverse(s.started_at_ms));
         Ok(paginate(&streams, input.page, input.page_size, |s| {
             // Destinations can contain RTMP stream keys. Return identifiers and counters only.
             json!({
                 "device_id":s.device_id, "device_name":s.device_name, "driver":s.driver,
-                "call_id":s.call_id, "channel_id":s.channel_id, "stream_type":s.stream_type,
+                "call_id":s.call_id, "channel":s.channel, "channel_id":s.channel_id, "stream_type":s.stream_type,
                 "protocol":s.protocol, "codec":s.codec, "media_file":s.media_file, "fps":s.fps,
                 "bitrate_kbps":s.bitrate_kbps, "frames_sent":s.frames_sent, "bytes_sent":s.bytes_sent,
                 "started_at_ms":s.started_at_ms, "paused":s.paused, "fault_active":s.fault_active,
@@ -225,13 +310,26 @@ mod tests {
             .create(CreateDevice {
                 name: "Live".into(),
                 driver: "rtsp".into(),
-                config: json!({"port":0}),
+                config: json!({"port":0,"channels":2}),
             })
             .await?;
         let state = engine.start(&device.id).await?;
-        let url = state.details["url"].as_str().unwrap();
-        let _first = tokio::time::timeout(Duration::from_secs(5), play(url)).await??;
-        let _second = tokio::time::timeout(Duration::from_secs(5), play(url)).await??;
+        let urls = &state.details["stream_urls"];
+        let _first =
+            tokio::time::timeout(Duration::from_secs(5), play(urls[0].as_str().unwrap())).await??;
+        let _second =
+            tokio::time::timeout(Duration::from_secs(5), play(urls[1].as_str().unwrap())).await??;
+        let channels = sim
+            .channels(serde_json::from_value(json!({"streaming":true}))?)
+            .await?;
+        assert_eq!(channels["total"], 2);
+        assert_eq!(channels["items"][1]["channel"], 2);
+        assert_eq!(channels["items"][1]["active_streams"], 1);
+        let filtered = sim
+            .streams(serde_json::from_value(json!({"channel":2}))?)
+            .await?;
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["items"][0]["channel"], 2);
         let input = serde_json::from_value(json!({"id":device.id,"page_size":1}))?;
         let page = sim.streams(input).await?;
         assert_eq!(page["total"], 2);
@@ -249,6 +347,11 @@ mod tests {
         assert_eq!(remaining["total"], 1);
         assert_ne!(remaining["items"][0]["call_id"], stream["call_id"]);
         assert_eq!(sim.overview().await?["active_streams"], 1);
+        let idle = sim
+            .channels(serde_json::from_value(json!({"streaming":false}))?)
+            .await?;
+        assert_eq!(idle["total"], 1);
+        assert_eq!(idle["items"][0]["channel"], stream["channel"]);
         engine.shutdown().await;
         Ok(())
     }

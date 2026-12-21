@@ -513,7 +513,7 @@ async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Res
         json!({
             "name": "rtsp-auth",
             "driver": "rtsp",
-            "config": {"auth_mode": "basic", "username": "admin", "password": "plain-password-123"}
+            "config": {"channels":3, "auth_mode": "basic", "username": "admin", "password": "plain-password-123"}
         }),
     )
     .await?;
@@ -536,6 +536,7 @@ async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Res
         ("switch_media", json!({"params":{"media_file":"../unsafe"}})),
         ("switch_media", json!({"params":{"fps":61}})),
         ("set_channel_online", json!({"channel":0,"online":false})),
+        ("list_streams", json!({"channel":0})),
         (
             "set_fault_profile",
             json!({"params":{"packet_loss_pct":51}}),
@@ -546,6 +547,50 @@ async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Res
         request["id"] = json!(rtsp_id);
         assert_eq!(call(tool, request).await?.is_error, Some(true), "{tool}");
     }
+
+    for channels in [json!([]), json!([1, 0]), json!([1, 4]), json!([1, 1])] {
+        let reply = call(
+            "batch_set_channel_online",
+            json!({"id":rtsp_id, "channels":channels, "online":false}),
+        )
+        .await?;
+        assert_eq!(reply.is_error, Some(true), "{reply:?}");
+    }
+    assert_eq!(
+        engine.snapshot(&rtsp_id).await?.details["channel_online"],
+        json!([true, true, true])
+    );
+    let batch = call(
+        "batch_set_channel_online",
+        json!({"id":rtsp_id,"channels":[1,3],"online":false}),
+    )
+    .await?;
+    let result = &batch.structured_content.unwrap()["data"];
+    assert_eq!(result["succeeded"], json!([1, 3]));
+    assert_eq!(result["failed"], json!([]));
+    assert_eq!(
+        engine.get_setting("channel_online").await?.unwrap()[&rtsp_id],
+        json!([false, true, false])
+    );
+    engine.stop(&rtsp_id).await?;
+    let stopped = call("list_channels", json!({"id":rtsp_id})).await?;
+    assert_eq!(stopped.structured_content.unwrap()["data"]["total"], 0);
+    engine.start(&rtsp_id).await?;
+    let page = call(
+        "list_channels",
+        json!({"driver":"rtsp","online":false,"page":2,"page_size":1}),
+    )
+    .await?;
+    let page = &page.structured_content.unwrap()["data"];
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["total_pages"], 2);
+    assert_eq!(
+        page["items"],
+        json!([{
+            "device_id":rtsp_id,"device_name":"rtsp-auth","driver":"rtsp",
+            "channel":3,"channel_id":null,"online":false,"active_streams":0
+        }])
+    );
 
     let search = call(
         "search_devices",

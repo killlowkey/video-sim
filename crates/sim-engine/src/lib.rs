@@ -1274,15 +1274,7 @@ impl Engine {
         };
         let stopped = instance.stop_stream(call_id).await?;
         if stopped {
-            let snap = instance.snapshot().await;
-            let mut lifecycle = self.lifecycle.lock().await;
-            if lifecycle
-                .running
-                .get(id)
-                .is_some_and(|current| Arc::ptr_eq(current, &instance))
-            {
-                self.sync_channel_online(&mut lifecycle, id, &snap).await;
-            }
+            self.sync_instance_channels(id, &instance).await;
         }
         Ok(stopped)
     }
@@ -1309,32 +1301,80 @@ impl Engine {
         }
     }
 
-    pub async fn action(&self, id: &str, action: &str, params: Value) -> Result<Value, Error> {
+    async fn action_instance(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<Arc<dyn DeviceInstance>, Error> {
         let spec = self.repo.get(id).await?.ok_or(Error::Missing)?;
         if !self.registry.action_allowed(&spec.driver, action) {
             return Err(DriverError::Unsupported("驱动没有声明该动作".into()).into());
         }
-        let instance = {
-            let lifecycle = self.lifecycle.lock().await;
-            lifecycle
-                .running
-                .get(id)
-                .map(Arc::clone)
-                .ok_or(Error::Conflict("设备尚未启动"))?
-        };
+        self.lifecycle
+            .lock()
+            .await
+            .running
+            .get(id)
+            .cloned()
+            .ok_or(Error::Conflict("设备尚未启动"))
+    }
+
+    async fn sync_instance_channels(&self, id: &str, instance: &Arc<dyn DeviceInstance>) {
+        let snap = instance.snapshot().await;
+        let mut lifecycle = self.lifecycle.lock().await;
+        if lifecycle
+            .running
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, instance))
+        {
+            self.sync_channel_online(&mut lifecycle, id, &snap).await;
+        }
+    }
+
+    pub async fn action(&self, id: &str, action: &str, params: Value) -> Result<Value, Error> {
+        let instance = self.action_instance(id, action).await?;
         let outcome = instance.action(action, params).await?;
         if matches!(action, "toggle_channel_status" | "trigger_event") {
-            let snap = instance.snapshot().await;
-            let mut lifecycle = self.lifecycle.lock().await;
-            if lifecycle
-                .running
-                .get(id)
-                .is_some_and(|current| Arc::ptr_eq(current, &instance))
-            {
-                self.sync_channel_online(&mut lifecycle, id, &snap).await;
-            }
+            self.sync_instance_channels(id, &instance).await;
         }
         Ok(outcome)
+    }
+
+    /// Validate the whole selection before dispatch. Keep one instance throughout
+    /// the batch so a concurrent restart cannot redirect actions to a new device.
+    pub async fn set_channels_online(
+        &self,
+        id: &str,
+        channels: &[u16],
+        online: bool,
+    ) -> Result<Value, Error> {
+        const ACTION: &str = "toggle_channel_status";
+        let instance = self.action_instance(id, ACTION).await?;
+        let states = extract_channel_online(&instance.snapshot().await)
+            .ok_or_else(|| DriverError::Unsupported("设备没有通道状态".into()))?;
+        let mut seen = HashSet::new();
+        if channels.is_empty()
+            || channels
+                .iter()
+                .any(|&ch| ch == 0 || usize::from(ch) > states.len() || !seen.insert(ch))
+        {
+            return Err(DriverError::Invalid(format!(
+                "请选择不重复的通道，范围为 1–{}",
+                states.len()
+            ))
+            .into());
+        }
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+        for &channel in channels {
+            let params = json!({"channel":channel, "online":online});
+            match instance.action(ACTION, params).await {
+                Ok(_) => succeeded.push(channel),
+                Err(error) => failed.push(json!({"channel":channel, "error":error.to_string()})),
+            }
+        }
+        self.sync_instance_channels(id, &instance).await;
+        Ok(json!({"id":id, "online":online, "succeeded":succeeded, "failed":failed}))
     }
 
     pub async fn get_setting(&self, key: &str) -> Result<Option<Value>, Error> {
