@@ -239,14 +239,14 @@ struct LocalHttp {
 }
 
 fn app(state: api::ApiState, cancel: CancellationToken, host: String, port: u16) -> Router {
-    let engine = Arc::clone(&state.engine);
-    let mcp_settings = Arc::clone(&state.mcp_settings);
-    let app = api::routes(state).merge(sim_mcp::http_routes_dynamic(
-        engine,
-        mcp_settings,
+    let mcp = sim_mcp::http_routes_with_media(
+        Arc::clone(&state.engine),
+        Arc::clone(&state.media),
+        Arc::clone(&state.mcp_settings),
         cancel,
         &host,
-    ));
+    );
+    let app = api::routes(state).merge(mcp);
     app.fallback(assets::serve)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(

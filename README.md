@@ -41,6 +41,14 @@ cargo run --locked -p videosim
 
 在网页设置中开启 MCP；开启令牌认证时，服务和客户端使用同一个令牌，也可通过 `VIDEOSIM_MCP_TOKEN` 配置（最少 24 个字符）。使用启动脚本时，HTTP 客户端连接 `http://127.0.0.1:8088/mcp` 并发送 `Authorization: Bearer <token>`。支持 stdio 的客户端执行 `videosim mcp --endpoint http://127.0.0.1:8088/mcp`，并给子进程配置同一个环境变量。Web、REST 和两种 MCP 接入共享设备状态与数据库。
 
+先用 `get_overview` 查看设备状态分布、活跃流数和码率，再用 `search_devices` 找设备，例如 `{"driver":"rtsp","status":"running","q":"门口","page":1,"page_size":20}`。`q` 只匹配名称、ID 和驱动，不搜索配置。结果只含摘要，需要详情时用 `get_device`。原有 `list_devices` 仍返回全部设备和配置。
+
+创建前用 `get_driver_schema` 查询单个驱动，例如 `{"driver":"rtsp"}`。将 `create_device` 的参数传给 `validate_device` 可预检名称、驱动配置和 MCP 限制，不写数据库、不占用端口，也不保证启动时端口和片源可用。`list_media` 列出内置和已上传的片源，使用返回的 `id` 作为 `media_file`。概览和媒体列表也可以通过 `videosim://overview`、`videosim://media` 资源读取。
+
+运行中可用 `set_channel_online` 设置通道上下线（`{"id":"<设备 ID>","channel":2,"online":false}`，状态持久化）。`switch_media` 临时切源，例如 `{"id":"<设备 ID>","params":{"channel":1,"media_file":"builtin","fps":15}}`，省略 `channel` 会作用于所有通道。`set_fault_profile` 用 `{"id":"<设备 ID>","params":{"delay_ms":100}}` 模拟延迟，以 `{"id":"<设备 ID>","params":{"enabled":false}}` 关闭故障注入。
+
+用 `list_streams` 查询活跃流，可按 `id`、`driver` 筛选。它和 `search_devices` 都返回 `items`、`total`、`page`、`page_size`、`total_pages`，从第 1 页开始，默认每页 20 条，最多 200 条。将同一行的 `device_id` 和 `call_id` 传给 `stop_stream`：`{"id":"<device_id>","call_id":"<call_id>"}`。设备保持运行，RTMP 对应通道会离线，可用 `set_channel_online` 恢复。
+
 MCP 支持新增、编辑、删除和批量管理设备。用 `list_sdk_events` 查看 `lib-msvc-new-1216` 的 95 种事件，用 `get_sdk_event_schema` 查询单个事件的字段和图片参数，再用 `simulate_event` 推送事件。`fields` 可覆盖事件字段，`custom_alarmer` 可覆盖报警设备信息。上传本地照片时，由客户端读取 JPEG 并把 Base64 内容传给对应的 `*_image_base64` 参数（单图最大 4 MiB，例如 `panorama_image_base64`）；Web 设备详情的事件模拟面板可直接选图，也可编辑同一套事件字段。
 
 国标报警使用 `simulate_gb_alarm`，例如 `{"id":"<模拟器设备 ID>","alarm":{"event_type":"motion_detection","channel":1,"priority":2,"description":"门口移动侦测"}}`。工具返回已发送的流水号 `sn`；调用 `get_device_state` 查看 `details.gb_alarms` 里的 `sip_status` 和 `platform_result`。部分平台只回 SIP 状态码。

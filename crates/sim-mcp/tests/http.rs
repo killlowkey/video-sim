@@ -344,6 +344,22 @@ async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Res
         "unexpected description: {desc}"
     );
 
+    let preview = call(
+        "validate_device",
+        json!({"name":"  test  ", "driver":"rtsp"}),
+    )
+    .await?;
+    assert_eq!(preview.structured_content.unwrap()["data"]["name"], "test");
+    for config in [json!({"channels":0}), json!({"media_file":"../unsafe"})] {
+        let preview = call(
+            "validate_device",
+            json!({"name":"test", "driver":"rtsp", "config":config}),
+        )
+        .await?;
+        assert_eq!(preview.is_error, Some(true));
+    }
+    assert!(engine.list().await?.is_empty());
+
     // 1. Reject GB28181 restricted fields in create_device and bulk_create_devices
     for (field, val) in [
         ("upstream", json!("127.0.0.1:5060")),
@@ -450,6 +466,43 @@ async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Res
     )
     .await?;
     assert_eq!(switch_bad.is_error, Some(true));
+    for (tool, args) in [
+        ("switch_media", json!({"params":{"media_file":"../unsafe"}})),
+        ("switch_media", json!({"params":{"fps":61}})),
+        ("set_channel_online", json!({"channel":0,"online":false})),
+        (
+            "set_fault_profile",
+            json!({"params":{"packet_loss_pct":51}}),
+        ),
+        ("stop_stream", json!({"call_id":" "})),
+    ] {
+        let mut request = args;
+        request["id"] = json!(rtsp_id);
+        assert_eq!(call(tool, request).await?.is_error, Some(true), "{tool}");
+    }
+
+    let search = call(
+        "search_devices",
+        json!({"driver":"rtsp","status":"running","q":"AUTH"}),
+    )
+    .await?;
+    let data = &search.structured_content.unwrap()["data"];
+    assert_eq!(data["total"], 1);
+    assert_eq!(data["items"][0]["id"], rtsp_id);
+    assert!(data["items"][0].get("config").is_none());
+    let hidden = call("search_devices", json!({"q":"plain-password-123"})).await?;
+    assert_eq!(hidden.structured_content.unwrap()["data"]["total"], 0);
+    let page = call("search_devices", json!({"page":999,"page_size":1})).await?;
+    let data = &page.structured_content.unwrap()["data"];
+    assert_eq!(data["total"], 2);
+    assert_eq!(data["page"], 2);
+    assert_eq!(data["items"].as_array().unwrap().len(), 1);
+    for uri in ["videosim://overview", "videosim://media"] {
+        let res = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await?;
+        assert!(!serde_json::to_string(&res.contents)?.contains("plain-password-123"));
+    }
 
     // 4. Verify password redaction across get_device, list_devices, and videosim://devices resource
     let fetched = call("get_device", json!({"id": rtsp_id})).await?;

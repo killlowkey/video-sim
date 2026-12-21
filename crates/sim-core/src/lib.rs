@@ -64,6 +64,153 @@ pub struct DeviceWithState {
     pub state: RuntimeSnapshot,
 }
 
+#[derive(Clone, Serialize)]
+pub struct DeviceStreamEntry {
+    pub device_id: String,
+    pub device_name: String,
+    pub driver: String,
+    pub call_id: String,
+    pub channel_id: String,
+    pub stream_type: String,
+    pub protocol: String,
+    pub destination: String,
+    pub ssrc: String,
+    pub codec: String,
+    pub media_file: String,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub speed: f64,
+    pub paused: bool,
+    pub frames_sent: u64,
+    pub bytes_sent: u64,
+    pub started_at_ms: u64,
+    pub has_audio: bool,
+    pub fault_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+}
+
+pub fn extract_device_streams(device: &DeviceWithState) -> Vec<DeviceStreamEntry> {
+    let Some(arr) = device
+        .state
+        .details
+        .get("streams")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let call_id = obj.get("call_id")?.as_str()?.to_owned();
+            let destination = obj.get("destination")?.as_str()?.to_owned();
+            Some(DeviceStreamEntry {
+                device_id: device.id.clone(),
+                device_name: device.name.clone(),
+                driver: device.driver.clone(),
+                call_id,
+                channel_id: obj
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                stream_type: obj
+                    .get("stream_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Play")
+                    .to_owned(),
+                protocol: obj
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                destination,
+                ssrc: obj
+                    .get("ssrc")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                codec: obj
+                    .get("codec")
+                    .and_then(Value::as_str)
+                    .unwrap_or("H264")
+                    .to_owned(),
+                media_file: obj
+                    .get("media_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("builtin")
+                    .to_owned(),
+                fps: obj.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
+                bitrate_kbps: obj.get("bitrate_kbps").and_then(Value::as_u64).unwrap_or(0) as u32,
+                speed: obj.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+                paused: obj.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                frames_sent: obj.get("frames_sent").and_then(Value::as_u64).unwrap_or(0),
+                bytes_sent: obj.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0),
+                started_at_ms: obj
+                    .get("started_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                has_audio: obj
+                    .get("has_audio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                fault_active: obj
+                    .get("fault_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                start_time: obj
+                    .get("start_time")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                end_time: obj
+                    .get("end_time")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FaultActionInput {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub packet_loss_pct: Option<f32>,
+    #[serde(default)]
+    pub burst_loss_len: Option<u8>,
+    #[serde(default)]
+    pub delay_ms: Option<u32>,
+    #[serde(default)]
+    pub jitter_ms: Option<u32>,
+    #[serde(default)]
+    pub drop_keyframes: Option<bool>,
+    #[serde(default)]
+    pub corrupt_pct: Option<f32>,
+    #[serde(default)]
+    pub freeze_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchMediaInput {
+    #[serde(default)]
+    pub channel: Option<u16>,
+    #[serde(default)]
+    pub sub_stream: bool,
+    #[serde(default)]
+    pub media_file: Option<String>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub audio_mode: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PagedDevices {
     pub items: Vec<DeviceWithState>,

@@ -23,6 +23,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sim_engine::Engine;
+use sim_media::MediaLibrary;
+
+mod operations;
+use operations::*;
 use sim_sdk::{
     BatchDevicesRequest, BulkCreateDevicesRequest, BulkCreateResult, CreateDevice, DeviceSpec,
     DriverError, GbAlarmInput, McpSettings, UpdateDevice, empty_config,
@@ -113,6 +117,7 @@ fn redact_passwords(value: &mut Value) {
 #[derive(Clone)]
 struct Simulator {
     engine: Arc<Engine>,
+    media: Arc<MediaLibrary>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -315,9 +320,22 @@ struct StartAutoEventsMcpInput {
 }
 
 impl Simulator {
-    fn new(engine: Arc<Engine>) -> Self {
+    async fn run_action(&self, input: DeviceAction) -> Result<Value, sim_engine::Error> {
+        if input.action == "switch_media"
+            && let Some(obj) = input.params.as_object()
+        {
+            validate_media_field(obj, "media_file")?;
+            validate_media_field(obj, "sub_media_file")?;
+        }
+        self.engine
+            .action(&input.id, &input.action, input.params)
+            .await
+    }
+
+    fn new(engine: Arc<Engine>, media: Arc<MediaLibrary>) -> Self {
         Self {
             engine,
+            media,
             tool_router: Self::tool_router(),
         }
     }
@@ -344,7 +362,126 @@ impl Simulator {
     }
 
     #[tool(
-        description = "List all simulator devices with their configurations and live runtime states."
+        description = "Get config-free device totals by status and driver, active stream count, bitrate and media count."
+    )]
+    async fn get_overview(&self) -> CallToolResult {
+        result("get_overview", self.overview().await)
+    }
+
+    #[tool(
+        description = "Find devices by name/ID, driver and status. Returns paged summaries without configuration. Use get_device for details."
+    )]
+    async fn search_devices(&self, Parameters(input): Parameters<SearchDevices>) -> CallToolResult {
+        result(
+            "search_devices",
+            self.engine
+                .list_all_with_state()
+                .await
+                .map(|devices| input.select(devices)),
+        )
+    }
+
+    #[tool(
+        description = "Get configuration and action schemas for one driver by ID, e.g. rtsp, onvif, gb28181, itc_nettv, uniview or rtmp."
+    )]
+    fn get_driver_schema(&self, Parameters(input): Parameters<DriverInput>) -> CallToolResult {
+        let driver = self
+            .engine
+            .drivers()
+            .into_iter()
+            .find(|d| d.id == input.driver)
+            .ok_or_else(|| {
+                DriverError::Invalid("未知设备驱动，请用 list_protocol_drivers 查看可用驱动".into())
+                    .into()
+            });
+        result("get_driver_schema", driver)
+    }
+
+    #[tool(
+        description = "Check create_device input against MCP restrictions and driver validation without saving or starting a device. Does not reserve ports or check capacity."
+    )]
+    fn validate_device(&self, Parameters(input): Parameters<CreateDevice>) -> CallToolResult {
+        let check = validate_mcp_device_config(&input.driver, &input.config)
+            .and_then(|()| {
+                self.engine
+                    .validate_create_input(&input.name, &input.driver, &input.config)
+            })
+            .map(|name| json!({"valid":true, "name":name, "driver":input.driver}));
+        result("validate_device", check)
+    }
+
+    #[tool(
+        description = "List built-in and uploaded media IDs, codecs, audio, frame rates and sizes. Use the ID as media_file, never a filesystem path."
+    )]
+    fn list_media(&self) -> CallToolResult {
+        result("list_media", Ok(self.media_catalog()))
+    }
+
+    #[tool(
+        description = "List active streams newest first, optionally by device ID and driver. Returns paged stream identifiers and live counters."
+    )]
+    async fn list_streams(&self, Parameters(input): Parameters<ListStreams>) -> CallToolResult {
+        result("list_streams", self.streams(input).await)
+    }
+
+    #[tool(
+        description = "Stop one stream using device_id as id and call_id from list_streams, leaving the device running. May take its channel offline. stopped=false means no matching stream."
+    )]
+    async fn stop_stream(&self, Parameters(input): Parameters<StopStream>) -> CallToolResult {
+        result(
+            "stop_stream",
+            self.engine
+                .stop_stream(&input.id, &input.call_id)
+                .await
+                .map(|stopped| json!({"stopped":stopped})),
+        )
+    }
+
+    #[tool(
+        description = "Set one running device channel online or offline. Going offline disconnects its streams. The setting persists across restarts."
+    )]
+    async fn set_channel_online(
+        &self,
+        Parameters(input): Parameters<ChannelStatus>,
+    ) -> CallToolResult {
+        let params = json!({"channel": input.channel, "online":input.online});
+        result(
+            "set_channel_online",
+            self.engine
+                .action(&input.id, "toggle_channel_status", params)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Change a running device's media, fps (1–60), bitrate_kbps (0–16384) or audio_mode (auto/force_pcma/force_aac/disabled). Defaults to all channels, main stream. Runtime only."
+    )]
+    async fn switch_media(&self, Parameters(input): Parameters<SwitchMedia>) -> CallToolResult {
+        let action = DeviceAction {
+            id: input.id,
+            action: "switch_media".into(),
+            params: json!(input.params),
+        };
+        result("switch_media", self.run_action(action).await)
+    }
+
+    #[tool(
+        description = "Update a running device's fault simulation: packet_loss_pct 0–50, burst_loss_len 0–20, delay_ms 0–5000, jitter_ms 0–1000, corrupt_pct 0–20, drop_keyframes or freeze_ms 0–60000. Set enabled=false to disable."
+    )]
+    async fn set_fault_profile(
+        &self,
+        Parameters(input): Parameters<SetFaultProfile>,
+    ) -> CallToolResult {
+        result(
+            "set_fault_profile",
+            self.engine
+                .action(&input.id, "set_fault_profile", json!(input.params))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List all simulator devices with their configurations and live runtime states. Prefer search_devices for large fleets."
     )]
     async fn list_devices(&self) -> CallToolResult {
         let res = self.engine.list_all_with_state().await.map(|mut list| {
@@ -476,19 +613,7 @@ impl Simulator {
         &self,
         Parameters(input): Parameters<DeviceAction>,
     ) -> CallToolResult {
-        if input.action == "switch_media"
-            && let Some(obj) = input.params.as_object()
-            && let Err(err) = validate_media_field(obj, "media_file")
-                .and_then(|()| validate_media_field(obj, "sub_media_file"))
-        {
-            return result::<Value>("invoke_device_action", Err(err));
-        }
-        result(
-            "invoke_device_action",
-            self.engine
-                .action(&input.id, &input.action, input.params)
-                .await,
-        )
+        result("invoke_device_action", self.run_action(input).await)
     }
 
     #[tool(
@@ -763,10 +888,12 @@ fn server_info() -> ServerConfig {
     )
     .with_server_info(Implementation::new("VideoSim", env!("CARGO_PKG_VERSION")))
     .with_instructions(
-        "VideoSim device simulator MCP server. Use list_protocol_drivers to inspect drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use list_uniview_events, get_uniview_event_schema and simulate_uniview_event to send any Uniview LiteAPI 6.4 event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
+        "VideoSim device simulator MCP server. Start with get_overview and search_devices. Inspect get_driver_schema and list_media before validate_device (dry run). Use list_streams to find call IDs for stop_stream. For running devices use set_channel_online, switch_media and set_fault_profile. Use list_protocol_drivers to inspect all drivers, create_device / update_device / delete_device / start_device / stop_device / batch_devices to manage devices, list_sdk_events and get_sdk_event_schema to discover all 95 ItcNetTVSDK events and every struct field, and simulate_event (with `fields` and optional `*_image_base64` uploads) to trigger ItcNetTVSDK events. Use list_uniview_events, get_uniview_event_schema and simulate_uniview_event to send any Uniview LiteAPI 6.4 event from a Uniview device to its active subscribers. Use simulate_gb_alarm to send a GB/T 28181 alarm from a registered device to its configured SIP platform.",
     )
 }
 
+const OVERVIEW_URI: &str = "videosim://overview";
+const MEDIA_URI: &str = "videosim://media";
 const DEVICES_URI: &str = "videosim://devices";
 const DRIVERS_URI: &str = "videosim://drivers";
 const SDK_EVENTS_URI: &str = "videosim://sdk-events";
@@ -784,6 +911,8 @@ impl ServerHandler for Simulator {
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(OVERVIEW_URI, "Overview").with_mime_type("application/json"),
+            Resource::new(MEDIA_URI, "Media").with_mime_type("application/json"),
             Resource::new(DEVICES_URI, "Devices").with_mime_type("application/json"),
             Resource::new(DRIVERS_URI, "Drivers").with_mime_type("application/json"),
             Resource::new(SDK_EVENTS_URI, "ItcNetTVSDK Events (lib-msvc-new-1216)")
@@ -799,6 +928,11 @@ impl ServerHandler for Simulator {
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let body = match input.uri.as_str() {
+            OVERVIEW_URI => self
+                .overview()
+                .await
+                .map_err(|err| ErrorData::internal_error(err.to_string(), None))?,
+            MEDIA_URI => json!(self.media_catalog()),
             DEVICES_URI => {
                 let mut list = self
                     .engine
@@ -842,7 +976,23 @@ pub fn http_routes_dynamic(
     cancel: CancellationToken,
     host: &str,
 ) -> Router {
-    let handler = Simulator::new(engine);
+    http_routes_with_media(
+        engine,
+        Arc::new(MediaLibrary::in_memory()),
+        settings,
+        cancel,
+        host,
+    )
+}
+
+pub fn http_routes_with_media(
+    engine: Arc<Engine>,
+    media: Arc<MediaLibrary>,
+    settings: Arc<RwLock<McpSettings>>,
+    cancel: CancellationToken,
+    host: &str,
+) -> Router {
+    let handler = Simulator::new(engine, media);
     let allowed_hosts: Vec<String> = if host == "0.0.0.0" {
         Vec::new()
     } else if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {

@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sim_media::{AudioMode, MediaLibrary, NetFaultProfile, SharedFaultProfile, StreamProfile};
-use sim_sdk::{ActionDescriptor, DriverError};
+use sim_sdk::{ActionDescriptor, DriverError, FaultActionInput, SwitchMediaInput};
 
 use crate::config;
 
@@ -277,27 +277,6 @@ pub(crate) fn apply_fault_action(
     fault: &SharedFaultProfile,
     params: &Value,
 ) -> Result<Value, DriverError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct FaultActionInput {
-        #[serde(default)]
-        enabled: Option<bool>,
-        #[serde(default)]
-        packet_loss_pct: Option<f32>,
-        #[serde(default)]
-        burst_loss_len: Option<u8>,
-        #[serde(default)]
-        delay_ms: Option<u32>,
-        #[serde(default)]
-        jitter_ms: Option<u32>,
-        #[serde(default)]
-        drop_keyframes: Option<bool>,
-        #[serde(default)]
-        corrupt_pct: Option<f32>,
-        #[serde(default)]
-        freeze_ms: Option<u64>,
-    }
-
     let input = config::<FaultActionInput>(params)?;
     let mut next = fault.get();
     if let Some(v) = input.enabled {
@@ -370,24 +349,7 @@ pub(crate) fn apply_switch_media_action(
     router: &ChannelMediaRouter,
     params: &Value,
 ) -> Result<Value, DriverError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SwitchInput {
-        #[serde(default)]
-        channel: Option<u16>,
-        #[serde(default)]
-        sub_stream: bool,
-        #[serde(default)]
-        media_file: Option<String>,
-        #[serde(default)]
-        fps: Option<u32>,
-        #[serde(default)]
-        bitrate_kbps: Option<u32>,
-        #[serde(default)]
-        audio_mode: Option<String>,
-    }
-
-    let input = config::<SwitchInput>(params)?;
+    let input = config::<SwitchMediaInput>(params)?;
     let audio_mode = match input.audio_mode.as_deref() {
         Some(raw) => Some(parse_audio_mode(Some(raw))?),
         None => None,

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+sim-media = { path = "../sim-media" }
 sim-sdk = { path = "../sim-sdk" }
 sim-engine = { path = "../sim-engine" }
 sim-proto = { path = "../sim-proto" }

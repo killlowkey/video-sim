@@ -12,9 +12,10 @@ use sim_engine::{Engine, Error};
 use sim_media::MediaLibrary;
 use sim_sdk::{
     BatchDevicesRequest, BatchFailure, BatchResult, BulkCreateDevicesRequest, BulkCreateResult,
-    ConfigBundle, CreateDevice, DeviceSpec, DeviceWithState, DriverDescriptor, DriverError,
-    ExportDevice, GbSettings, ImportConfigRequest, ImportConfigResult, McpSettings, MediaFileInfo,
-    PlatformSettings, RuntimeSnapshot, TrafficMeter, UpdateDevice,
+    ConfigBundle, CreateDevice, DeviceSpec, DeviceStreamEntry, DeviceWithState, DriverDescriptor,
+    DriverError, ExportDevice, GbSettings, ImportConfigRequest, ImportConfigResult, McpSettings,
+    MediaFileInfo, PlatformSettings, RuntimeSnapshot, TrafficMeter, UpdateDevice,
+    extract_device_streams,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -552,19 +553,7 @@ async fn list_media(State(state): State<ApiState>) -> Json<Vec<MediaFileInfo>> {
         .media
         .list()
         .into_iter()
-        .map(|m| MediaFileInfo {
-            id: m.id,
-            name: m.name,
-            builtin: m.builtin,
-            size_bytes: m.size_bytes,
-            frames: m.frames,
-            native_fps: m.native_fps,
-            natural_bitrate_kbps: m.natural_bitrate_kbps,
-            video_codec: m.video_codec.as_str().to_owned(),
-            has_audio: m.has_audio,
-            audio_codec: m.audio_codec.map(|c| c.as_str().to_owned()),
-            audio_sample_rate: m.audio_sample_rate,
-        })
+        .map(MediaFileInfo::from)
         .collect();
     Json(items)
 }
@@ -643,23 +632,7 @@ async fn upload_media(
         }
     };
 
-    (
-        StatusCode::CREATED,
-        Json(MediaFileInfo {
-            id: saved.id,
-            name: saved.name,
-            builtin: saved.builtin,
-            size_bytes: saved.size_bytes,
-            frames: saved.frames,
-            native_fps: saved.native_fps,
-            natural_bitrate_kbps: saved.natural_bitrate_kbps,
-            video_codec: saved.video_codec.as_str().to_owned(),
-            has_audio: saved.has_audio,
-            audio_codec: saved.audio_codec.map(|c| c.as_str().to_owned()),
-            audio_sample_rate: saved.audio_sample_rate,
-        }),
-    )
-        .into_response()
+    (StatusCode::CREATED, Json(MediaFileInfo::from(saved))).into_response()
 }
 
 async fn delete_media(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
@@ -681,34 +654,6 @@ async fn delete_media(State(state): State<ApiState>, Path(id): Path<String>) -> 
 }
 
 #[derive(Clone, Serialize)]
-struct DeviceStreamEntry {
-    device_id: String,
-    device_name: String,
-    driver: String,
-    call_id: String,
-    channel_id: String,
-    stream_type: String,
-    protocol: String,
-    destination: String,
-    ssrc: String,
-    codec: String,
-    media_file: String,
-    fps: u32,
-    bitrate_kbps: u32,
-    speed: f64,
-    paused: bool,
-    frames_sent: u64,
-    bytes_sent: u64,
-    started_at_ms: u64,
-    has_audio: bool,
-    fault_active: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    start_time: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    end_time: Option<String>,
-}
-
-#[derive(Clone, Serialize)]
 struct DeviceChannelStream {
     device_id: String,
     device_name: String,
@@ -723,87 +668,6 @@ struct DeviceChannelStream {
     bitrate_kbps: u32,
     codec: String,
     active_count: usize,
-}
-
-fn extract_device_streams(device: &DeviceWithState) -> Vec<DeviceStreamEntry> {
-    let Some(arr) = device
-        .state
-        .details
-        .get("streams")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let obj = item.as_object()?;
-            let call_id = obj.get("call_id")?.as_str()?.to_owned();
-            let destination = obj.get("destination")?.as_str()?.to_owned();
-            Some(DeviceStreamEntry {
-                device_id: device.id.clone(),
-                device_name: device.name.clone(),
-                driver: device.driver.clone(),
-                call_id,
-                channel_id: obj
-                    .get("channel_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                stream_type: obj
-                    .get("stream_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Play")
-                    .to_owned(),
-                protocol: obj
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                destination,
-                ssrc: obj
-                    .get("ssrc")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                codec: obj
-                    .get("codec")
-                    .and_then(Value::as_str)
-                    .unwrap_or("H264")
-                    .to_owned(),
-                media_file: obj
-                    .get("media_file")
-                    .and_then(Value::as_str)
-                    .unwrap_or("builtin")
-                    .to_owned(),
-                fps: obj.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
-                bitrate_kbps: obj.get("bitrate_kbps").and_then(Value::as_u64).unwrap_or(0) as u32,
-                speed: obj.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
-                paused: obj.get("paused").and_then(Value::as_bool).unwrap_or(false),
-                frames_sent: obj.get("frames_sent").and_then(Value::as_u64).unwrap_or(0),
-                bytes_sent: obj.get("bytes_sent").and_then(Value::as_u64).unwrap_or(0),
-                started_at_ms: obj
-                    .get("started_at_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                has_audio: obj
-                    .get("has_audio")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                fault_active: obj
-                    .get("fault_active")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                start_time: obj
-                    .get("start_time")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                end_time: obj
-                    .get("end_time")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            })
-        })
-        .collect()
 }
 
 fn extract_device_channels(

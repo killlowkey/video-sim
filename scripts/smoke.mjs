@@ -122,6 +122,27 @@ async function testStdio(url, id) {
   const result = await rpc('tools/call', { name: 'invoke_device_action', arguments: { id, action: 'ptz_move', params: { pan: 0.5 } } })
   assert.equal(result.structuredContent?.data?.pan, 0.5, JSON.stringify(result))
   const tool = (name, args) => rpc('tools/call', { name, arguments: args })
+  const data = async (name, args = {}) => {
+    const reply = await tool(name, args)
+    assert.ok(reply.structuredContent?.data, `${name}: ${JSON.stringify(reply)}`)
+    return reply.structuredContent.data
+  }
+  assert.equal((await data('get_driver_schema', { driver: 'onvif' })).id, 'onvif')
+  assert.equal((await data('validate_device', { driver: 'onvif', name: 'Preview' })).valid, true)
+  assert.equal((await data('get_overview')).total, 1)
+  const devices = await data('search_devices', { driver: 'onvif', status: 'running', q: 'smoke' })
+  assert.equal(devices.items[0].id, id)
+  const media = await data('list_media')
+  assert.deepEqual(media, await (await call(url, '/api/v1/media')).json())
+  const switched = await data('switch_media', { id, params: { channel: 1, media_file: media[0].id, fps: 15 } })
+  assert.equal(switched.fps, 15)
+  assert.equal((await data('set_fault_profile', { id, params: { delay_ms: 50 } })).enabled, true)
+  assert.equal((await data('set_fault_profile', { id, params: { enabled: false } })).enabled, false)
+  await data('set_channel_online', { id, channel: 2, online: false })
+  assert.deepEqual((await data('get_device_state', { id })).details.channel_online, [true, false])
+  await data('set_channel_online', { id, channel: 2, online: true })
+  assert.equal((await data('list_streams', { id })).total, 0)
+  assert.equal((await data('stop_stream', { id, call_id: 'absent' })).stopped, false)
   const created = await tool('create_device', { driver: 'uniview', name: 'Uniview smoke' })
   const uniview = created.structuredContent?.data?.id
   assert.ok(uniview, JSON.stringify(created))

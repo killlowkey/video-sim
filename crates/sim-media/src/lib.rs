@@ -115,6 +115,24 @@ pub struct MediaEntry {
     pub audio_sample_rate: Option<u32>,
 }
 
+impl From<MediaEntry> for sim_core::MediaFileInfo {
+    fn from(m: MediaEntry) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            builtin: m.builtin,
+            size_bytes: m.size_bytes,
+            frames: m.frames,
+            native_fps: m.native_fps,
+            natural_bitrate_kbps: m.natural_bitrate_kbps,
+            video_codec: m.video_codec.as_str().to_owned(),
+            has_audio: m.has_audio,
+            audio_codec: m.audio_codec.map(|c| c.as_str().to_owned()),
+            audio_sample_rate: m.audio_sample_rate,
+        }
+    }
+}
+
 impl MediaEntry {
     fn from_clip(clip: &MediaClip, builtin: bool) -> Self {
         Self {
