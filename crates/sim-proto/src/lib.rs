@@ -2,6 +2,7 @@
 
 mod calendar;
 mod channel_media;
+mod event_images;
 mod gb28181;
 mod itc_events;
 mod itc_nettv;

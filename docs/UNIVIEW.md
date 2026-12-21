@@ -1,6 +1,6 @@
 # 宇视 Uniview 设备模拟器
 
-在 Web 控制台新建设备时选择「宇视 Uniview」，或用 MCP 的 `create_device` 指定 `driver: "uniview"`。启动后，从设备详情或 `get_device_state` 获取 `api_url` 和 RTSP 地址。
+在 Web 控制台新建设备时选择「宇视 Uniview」，或用 MCP 的 `create_device` 指定 `driver: "uniview"`。启动后，在设备详情「接入地址」复制「宇视 LiteAPI（HTTP）」地址，直接作为 Go 客户端的 `baseUrl`（形如 `http://主机:设备HTTP端口`，不附加 `/LAPI/V1.0`）。通过 MCP 的 `get_device_state` 也可以查询 `api_url`；跨机器访问时请使用模拟器主机的可达地址。
 
 ## 连接方式与账号密码
 
@@ -15,8 +15,9 @@
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/System/DeviceInfo` | 设备信息、验证 Digest 登录 |
-| GET | `/Channels/System/ChannelDetailInfos` | 通道、在线状态 |
+| GET | `/System/DeviceInfo` | 设备在线探测、验证 Digest 登录 |
+| GET | `/System/Time` | 当前时间：`TimeZone` 使用模拟器主机的本地时区偏移，`DeviceTime` 为 UTC Unix 秒 |
+| GET | `/Channels/System/ChannelDetailInfos` | 通道在线探测：`Status` 为 1 在线 / 0 离线，`OffReason` 为 1 在线 / 3 模拟网络不通 |
 | GET | `/Channels/System/DeviceInfos` | 所有通道的设备信息 |
 | GET | `/Channels/0/Media/Video/Streams/0/LiveStreamURL` | 返回首通道主流地址 `Response.Data.URL` |
 | GET | `/Channels/0/Media/Video/Streams/0/Records?Begin=…&End=…` | 查询录像，支持 `Limit`（最多 20）、`Offset`、`Types`（兼容 `RecordType`）、`RelationOfTypes` |
@@ -35,7 +36,7 @@ LiteAPI 6.4 的全部 23 类事件均已实现，按文档路径和字段生成�
 
 - 订阅 `Type` 按位过滤：告警/行为/周界事件用 bit1，结构化数据 bit5，人脸 bit4，火点/温度 bit12，人数统计 bit14，热度图 bit16；`Type` 省略或为 0 时全部推送。
 - 所有事件都会自动填充 `Reference`、`TimeStamp`、`Seq`、`SourceID`/`SrcID`、`SourceName`/`SrcName`、`RelatedID`、`DeviceID`/`DeviceCode` 等公共字段；`alarm_type` 字段可从 `list_uniview_events` 返回的 `alarm_types`（LiteAPI 7.3.1）中选择。
-- 通过 `fields` 覆盖任意字段，例如 `{"alarm_type":"ChefHatAlarm","source_name":"Kitchen","target_position":"10,10;20,20"}`；传 `image_base64`（JPEG，最大 3 MiB）会把抓拍图写入 `AlarmPicture.ImageList` / `ImageList`，否则图片数量为 0。
+- 通过 `fields` 覆盖任意字段，例如 `{"alarm_type":"ChefHatAlarm","source_name":"Kitchen","target_position":"10,10;20,20"}`；支持图片的事件默认自动附带对应场景的内置实拍 JPEG（`person_info` 区分全景大图与人脸小图，`structure` 附带全景与人脸/人体/车辆/车牌多角色小图并分配实际索引）。传 `image_base64`（JPEG，最大 3 MiB）可替换为自定义单图，传 `include_image: false` 则显式关闭附图（图片数量为 0）。
 - 回调以 HTTP POST 发送到文档中的 `/LAPI/V1.0/System/Event/Notification/<后缀>`（V1.1 事件为 multipart）；回调需返回 HTTP 200，且响应 JSON 内 `Response.ResponseCode` 和 `Response.StatusCode` 均为 0。
 
 回调 IP 默认须与订阅请求的来源 IP 相同。若经 NAT 或代理联调，可在服务进程设置 `VIDEOSIM_UNIVIEW_CALLBACK_TARGETS`，值为逗号分隔的明确 IPv4:端口。同机使用 lite-api 连 `127.0.0.1` 时，若该客户端自动填写网卡 IP 和默认端口 `18787`，请把该 `IPv4:18787` 加入允许列表。MCP 不接收回调地址，也不跟随重定向。

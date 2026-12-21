@@ -31,9 +31,10 @@ use crate::channel_media::{
     apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
     resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
 };
+use crate::event_images::{self, PixelRect};
 use crate::itc_events::{
     MAX_UPLOAD_IMAGE_BYTES, apply_alarm_overrides, build_classroom_head, resolve_custom_image,
-    resolve_event, scenario_events,
+    resolve_custom_image_with_dims, resolve_event, scenario_events,
 };
 use crate::rtsp::{RtspChannelStatus, RtspOptions, RtspServer, spawn_rtsp};
 use crate::{Worker, bind_tcp_v4, config, runtime};
@@ -54,24 +55,6 @@ const SESSION_TTL: Duration = Duration::from_secs(120);
 const NONCE_TTL: Duration = Duration::from_secs(300);
 const BOUNDARY: &str = "boundary";
 const DIGEST_REALM: &str = "ItcNetTV";
-
-// Valid 320x180 JPEG surveillance snapshot (3404 bytes)
-const SAMPLE_PANORAMA_JPG_LEN: usize = 3404;
-const SAMPLE_PANORAMA_JPG_B64: &str = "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";
-
-// Valid 96x96 JPEG target/face/plate crop (1731 bytes)
-const SAMPLE_CROP_JPG_LEN: usize = 1731;
-const SAMPLE_CROP_JPG_B64: &str = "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";
-
-pub(crate) fn sample_snapshot_jpeg() -> &'static [u8] {
-    static JPEG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    JPEG.get_or_init(|| {
-        use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD
-            .decode(SAMPLE_PANORAMA_JPG_B64)
-            .expect("built-in sample panorama JPEG must decode")
-    })
-}
 
 pub(crate) struct ItcNetTvDriver {
     pub(crate) media: Arc<MediaLibrary>,
@@ -681,13 +664,30 @@ impl ItcContext {
         let confidence = req.confidence.unwrap_or(0.95).clamp(0.0, 1.0);
         let object_type = req.object_type.unwrap_or(1);
         let stay_duration = req.stay_duration_sec.unwrap_or(0);
-        let left = req.left.unwrap_or(140);
-        let top = req.top.unwrap_or(110);
-        let right = req.right.unwrap_or(440);
-        let bottom = req.bottom.unwrap_or(520);
+        let scene = event_images::for_itc_command(cmd);
+        let default_rect = scene
+            .map(|s| {
+                if matches!(cmd, 0x3001 | 0x3002 | 0x3007 | 0x6102) {
+                    s.face_box()
+                } else {
+                    s.target_box
+                }
+            })
+            .unwrap_or(PixelRect {
+                left: 140,
+                top: 110,
+                right: 440,
+                bottom: 340,
+            });
+        let left = req.left.unwrap_or(default_rect.left as i32);
+        let top = req.top.unwrap_or(default_rect.top as i32);
+        let right = req.right.unwrap_or(default_rect.right as i32);
+        let bottom = req.bottom.unwrap_or(default_rect.bottom as i32);
 
-        let custom_panorama =
-            resolve_custom_image(req.panorama_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
+        let custom_panorama = resolve_custom_image_with_dims(
+            req.panorama_image_base64.as_deref(),
+            MAX_UPLOAD_IMAGE_BYTES,
+        )?;
         let custom_target =
             resolve_custom_image(req.target_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
         let custom_lib_face =
@@ -697,18 +697,13 @@ impl ItcContext {
         let custom_plate =
             resolve_custom_image(req.plate_image_base64.as_deref(), MAX_UPLOAD_IMAGE_BYTES)?;
 
-        let has_any_custom_image = custom_panorama.is_some()
-            || custom_target.is_some()
-            || custom_lib_face.is_some()
-            || custom_cap_face.is_some()
-            || custom_plate.is_some();
-        let include_image = req.include_image.unwrap_or(true) || has_any_custom_image;
+        let fallback_builtin = req.include_image.unwrap_or(true);
 
         let panorama_pair = |fallback: bool| -> Option<(&str, usize)> {
-            if let Some((ref b64, len)) = custom_panorama {
-                Some((b64.as_str(), len))
+            if let Some(ref img) = custom_panorama {
+                Some((img.base64.as_str(), img.len))
             } else if fallback {
-                Some((SAMPLE_PANORAMA_JPG_B64, SAMPLE_PANORAMA_JPG_LEN))
+                scene.map(|s| s.panorama.base64_and_len())
             } else {
                 None
             }
@@ -717,11 +712,45 @@ impl ItcContext {
             if let Some((ref b64, len)) = custom_target {
                 Some((b64.as_str(), len))
             } else if fallback {
-                Some((SAMPLE_CROP_JPG_B64, SAMPLE_CROP_JPG_LEN))
+                scene.map(|s| s.target.base64_and_len())
             } else {
                 None
             }
         };
+        let cap_face_pair = |fallback: bool| -> Option<(&str, usize)> {
+            if let Some((ref b64, len)) = custom_cap_face {
+                Some((b64.as_str(), len))
+            } else if let Some((ref b64, len)) = custom_target {
+                Some((b64.as_str(), len))
+            } else if fallback {
+                scene.map(|s| s.cap_face_or_target().base64_and_len())
+            } else {
+                None
+            }
+        };
+        let lib_face_pair = |fallback: bool| -> Option<(&str, usize)> {
+            if let Some((ref b64, len)) = custom_lib_face {
+                Some((b64.as_str(), len))
+            } else if let Some((ref b64, len)) = custom_target {
+                Some((b64.as_str(), len))
+            } else if fallback {
+                scene.map(|s| s.lib_face_or_target().base64_and_len())
+            } else {
+                None
+            }
+        };
+        let plate_pair = |fallback: bool| -> Option<(&str, usize)> {
+            if let Some((ref b64, len)) = custom_plate {
+                Some((b64.as_str(), len))
+            } else if let Some((ref b64, len)) = custom_target {
+                Some((b64.as_str(), len))
+            } else if fallback {
+                scene.map(|s| s.plate_or_target().base64_and_len())
+            } else {
+                None
+            }
+        };
+        let include_image = fallback_builtin;
 
         let mut detail_summary: Option<String> = None;
 
@@ -821,10 +850,10 @@ impl ItcContext {
                         "ObjectType": object_type,
                         "Confidence": confidence,
                         "StayDurationSec": stay_duration,
-                        "Left": req.left.unwrap_or(120),
-                        "Top": req.top.unwrap_or(100),
-                        "Right": req.right.unwrap_or(420),
-                        "Bottom": req.bottom.unwrap_or(480),
+                        "Left": left,
+                        "Top": top,
+                        "Right": right,
+                        "Bottom": bottom,
                         "TimestampMs": ts,
                     });
                     if let Some(m) = obj.as_object_mut() {
@@ -876,7 +905,12 @@ impl ItcContext {
                             m.insert("PanoramaImgLen".into(), json!(len));
                             m.insert("PanoramaImgBase64".into(), json!(b64));
                         }
-                        if let Some((b64, len)) = target_pair(include_image) {
+                        let detail_img = if matches!(cmd, 0x3001 | 0x3002) {
+                            cap_face_pair(include_image)
+                        } else {
+                            target_pair(include_image)
+                        };
+                        if let Some((b64, len)) = detail_img {
                             m.insert("ImgLen".into(), json!(len));
                             m.insert("ImgDataBase64".into(), json!(b64));
                         }
@@ -918,19 +952,11 @@ impl ItcContext {
                         "CapImagePath": format!("/faces/full/{seq}.jpg"),
                     });
                     if let Some(m) = obj.as_object_mut() {
-                        let lib_img = custom_lib_face
-                            .as_ref()
-                            .map(|(b, l)| (b.as_str(), *l))
-                            .or_else(|| target_pair(include_image));
-                        let cap_img = custom_cap_face
-                            .as_ref()
-                            .map(|(b, l)| (b.as_str(), *l))
-                            .or_else(|| target_pair(include_image));
-                        if let Some((b64, len)) = lib_img {
+                        if let Some((b64, len)) = lib_face_pair(include_image) {
                             m.insert("LibFaceImgLen".into(), json!(len));
                             m.insert("LibFaceImgBase64".into(), json!(b64));
                         }
-                        if let Some((b64, len)) = cap_img {
+                        if let Some((b64, len)) = cap_face_pair(include_image) {
                             m.insert("CapFaceImgLen".into(), json!(len));
                             m.insert("CapFaceImgBase64".into(), json!(b64));
                         }
@@ -1080,11 +1106,7 @@ impl ItcContext {
                         "TimestampMs": ts,
                     });
                     if let Some(m) = obj.as_object_mut() {
-                        let plate_img = custom_plate
-                            .as_ref()
-                            .map(|(b, l)| (b.as_str(), *l))
-                            .or_else(|| target_pair(include_image));
-                        if let Some((b64, len)) = plate_img {
+                        if let Some((b64, len)) = plate_pair(include_image) {
                             m.insert("PlateImgLen".into(), json!(len));
                             m.insert("PlateImgBase64".into(), json!(b64));
                         }
@@ -1164,6 +1186,12 @@ impl ItcContext {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("粤A88888");
+                    let (pano_w, pano_h) = custom_panorama
+                        .as_ref()
+                        .and_then(|img| img.dims)
+                        .or_else(|| scene.map(|s| (s.panorama.width, s.panorama.height)))
+                        .unwrap_or((512, 342));
+                    let (region_x, region_y) = default_rect.itc_region_pct(pano_w, pano_h);
                     let extra = match cmd {
                         0x6102 => {
                             detail_summary = Some("人脸抓拍 · 青年".into());
@@ -1175,7 +1203,7 @@ impl ItcContext {
                                 "Mask": 0,
                                 "EmotionLabel": 1,
                                 "FaceExpression": 1,
-                                "TargetRegion": { "PointCount": 4, "PointX": [20.0, 50.0, 50.0, 20.0], "PointY": [15.0, 15.0, 60.0, 60.0] },
+                                "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y },
                             })
                         }
                         0x6103 | 0x6104 => {
@@ -1185,7 +1213,7 @@ impl ItcContext {
                                 "VehicleColor": 1,
                                 "VehicleBrand": "ITC-Sim",
                                 "LicensePlateNumber": plate,
-                                "TargetRegion": { "PointCount": 4, "PointX": [15.0, 75.0, 75.0, 15.0], "PointY": [30.0, 30.0, 85.0, 85.0] },
+                                "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y },
                             })
                         }
                         _ => {
@@ -1196,16 +1224,21 @@ impl ItcContext {
                                 "Bag": 1,
                                 "TopColorLabel": 2,
                                 "BottomColorLabel": 1,
-                                "TargetRegion": { "PointCount": 4, "PointX": [25.0, 55.0, 55.0, 25.0], "PointY": [15.0, 15.0, 85.0, 85.0] },
+                                "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y },
                             })
                         }
                     };
-                    let crops = if let Some((b64, _)) = target_pair(include_image) {
+                    let capture_crop = if cmd == 0x6102 {
+                        cap_face_pair(include_image)
+                    } else {
+                        target_pair(include_image)
+                    };
+                    let crops = if let Some((b64, _)) = capture_crop {
                         json!([{
-                            "CropX": 140,
-                            "CropY": 90,
-                            "CropWidth": 96,
-                            "CropHeight": 96,
+                            "CropX": default_rect.left,
+                            "CropY": default_rect.top,
+                            "CropWidth": default_rect.width(),
+                            "CropHeight": default_rect.height(),
                             "TargetType": capture_type,
                             "Confidence": confidence,
                             "TrackID": seq as i32,
@@ -1220,8 +1253,8 @@ impl ItcContext {
                         "Channel": channel,
                         "CaptureType": capture_type,
                         "TimestampMs": ts,
-                        "PanoramaWidth": 1920,
-                        "PanoramaHeight": 1080,
+                        "PanoramaWidth": pano_w,
+                        "PanoramaHeight": pano_h,
                         "CropCount": crop_count,
                         "Crops": crops,
                         "ExtraInfo": extra,
@@ -1341,7 +1374,12 @@ impl ItcContext {
                             m.insert("PanoramaImgLen".into(), json!(len));
                             m.insert("PanoramaImgBase64".into(), json!(b64));
                         }
-                        if let Some((b64, len)) = target_pair(include_image) {
+                        let detail_img = if matches!(cmd, 0x3001 | 0x3002) {
+                            cap_face_pair(include_image)
+                        } else {
+                            target_pair(include_image)
+                        };
+                        if let Some((b64, len)) = detail_img {
                             m.insert("ImgLen".into(), json!(len));
                             m.insert("ImgDataBase64".into(), json!(b64));
                         }
@@ -1352,11 +1390,16 @@ impl ItcContext {
 
             if !merged_overrides.is_empty() {
                 apply_alarm_overrides(&mut alarm_info, &merged_overrides, ts)?;
-                // For capture events, if user edited Crops without ImgBase64, inject target crop image
+                // For capture events, if user edited Crops without ImgBase64, inject target/face crop image
+                let override_crop_img = if cmd == 0x6102 {
+                    cap_face_pair(include_image)
+                } else {
+                    target_pair(include_image)
+                };
                 if matches!(
                     payload_kind,
                     "capture_people" | "capture_face" | "capture_vehicle"
-                ) && let Some((b64, _)) = target_pair(include_image)
+                ) && let Some((b64, _)) = override_crop_img
                     && let Some(crops) = alarm_info.get_mut("Crops").and_then(Value::as_array_mut)
                 {
                     for crop in crops {
@@ -1403,12 +1446,33 @@ impl ItcContext {
             .get("AlarmInfo")
             .and_then(Value::as_object)
             .is_some_and(|m| {
-                m.contains_key("PanoramaImgBase64")
-                    || m.contains_key("TargetImgBase64")
-                    || m.contains_key("ImgDataBase64")
-                    || m.contains_key("LibFaceImgBase64")
-                    || m.contains_key("CapFaceImgBase64")
-                    || m.contains_key("PlateImgBase64")
+                let top_non_empty = |key: &str| {
+                    m.get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                };
+                top_non_empty("PanoramaImgBase64")
+                    || top_non_empty("TargetImgBase64")
+                    || top_non_empty("ImgDataBase64")
+                    || top_non_empty("LibFaceImgBase64")
+                    || top_non_empty("CapFaceImgBase64")
+                    || top_non_empty("PlateImgBase64")
+                    || m.get("Crops").and_then(Value::as_array).is_some_and(|arr| {
+                        arr.iter().any(|item| {
+                            item.get("ImgBase64")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
+                    || m.get("Targets")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter().any(|item| {
+                                item.get("ImgDataBase64")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            })
+                        })
             });
 
         let wire_json = serde_json::to_string(&payload).map_err(runtime)?;
@@ -3956,19 +4020,27 @@ mod tests {
 
         let session_id = digest_login(port, "admin", "secret").await;
 
-        // Connect AlarmListen and verify manually triggered event + JPEG snapshot is delivered
-        let mut alarm_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // Connect AlarmListen and verify manually triggered event + real JPEG snapshots are delivered
+        let alarm_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (alarm_r, mut alarm_w) = alarm_sock.into_split();
         let listen_req = format!(
             "GET /TVAPI/V1.0/Event/AlarmListen?session_id={session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         );
-        alarm_sock.write_all(listen_req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 8192];
-        let n = timeout(Duration::from_secs(2), alarm_sock.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let initial = String::from_utf8_lossy(&buf[..n]);
-        assert!(initial.contains("multipart/mixed; boundary=boundary"));
+        alarm_w.write_all(listen_req.as_bytes()).await.unwrap();
+        let mut alarm_reader = BufReader::new(alarm_r);
+        let mut resp_head = String::new();
+        loop {
+            let mut line = String::new();
+            timeout(Duration::from_secs(2), alarm_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            resp_head.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        assert!(resp_head.contains("multipart/mixed; boundary=boundary"));
 
         let res = inst
             .action(
@@ -3981,20 +4053,24 @@ mod tests {
         assert_eq!(res["delivered_listeners"], 1);
         assert_eq!(res["has_image"], true);
 
-        let mut received = String::new();
-        for _ in 0..8 {
-            let n = timeout(Duration::from_secs(2), alarm_sock.read(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
-            received.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if received.contains("PanoramaImgBase64") && received.contains("SmokeFire") {
-                break;
-            }
-        }
-        assert!(received.contains("SmokeFire"));
-        assert!(received.contains("PanoramaImgBase64"));
-        assert!(received.contains("\"Channel\":2"));
+        let frame = read_alarm_listen_json(&mut alarm_reader).await;
+        assert_eq!(frame["Event"], "SmokeFire");
+        assert_eq!(frame["AlarmInfo"]["Channel"], 2);
+        let pano_b64 = frame["AlarmInfo"]["PanoramaImgBase64"].as_str().unwrap();
+        let pano_bytes = crate::itc_events::base64_decode(pano_b64).unwrap();
+        assert_eq!(
+            frame["AlarmInfo"]["PanoramaImgLen"].as_u64().unwrap() as usize,
+            pano_bytes.len()
+        );
+        assert!(event_images::jpeg_dimensions(&pano_bytes).is_some());
+        let crop_b64 = frame["AlarmInfo"]["ImgDataBase64"].as_str().unwrap();
+        let crop_bytes = crate::itc_events::base64_decode(crop_b64).unwrap();
+        assert_eq!(
+            frame["AlarmInfo"]["ImgLen"].as_u64().unwrap() as usize,
+            crop_bytes.len()
+        );
+        assert!(event_images::jpeg_dimensions(&crop_bytes).is_some());
+        assert_ne!(pano_bytes, crop_bytes);
 
         // Verify Replay/GetRecordList, Record/QueryFiles, Replay/Control, and Download
         let rec_list = http_json_call(
@@ -4466,6 +4542,238 @@ mod tests {
         sleep(Duration::from_millis(100)).await;
         assert_eq!(inst.snapshot().await.details["auto_event"]["enabled"], true);
         inst.action("stop_auto_events", json!({})).await.unwrap();
+
+        inst.stop().await.unwrap();
+    }
+
+    async fn read_alarm_listen_json(reader: &mut BufReader<OwnedReadHalf>) -> Value {
+        let mut stream_buf = Vec::new();
+        let boundary_bytes = format!("--{BOUNDARY}").into_bytes();
+        loop {
+            let mut size_line = String::new();
+            timeout(Duration::from_secs(3), reader.read_line(&mut size_line))
+                .await
+                .unwrap()
+                .unwrap();
+            let trimmed = size_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let chunk_len = usize::from_str_radix(trimmed.split(';').next().unwrap_or(""), 16)
+                .expect("valid HTTP chunk hex length");
+            let mut chunk = vec![0u8; chunk_len];
+            timeout(Duration::from_secs(3), reader.read_exact(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut crlf = [0u8; 2];
+            timeout(Duration::from_secs(3), reader.read_exact(&mut crlf))
+                .await
+                .unwrap()
+                .unwrap();
+            stream_buf.extend_from_slice(&chunk);
+
+            // Check if a complete multipart JSON part has arrived (delimited by the next `--boundary`).
+            while let Some(hdr_end) = stream_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body_start = hdr_end + 4;
+                if let Some(rel_next) = stream_buf[body_start..]
+                    .windows(boundary_bytes.len())
+                    .position(|w| w == boundary_bytes.as_slice())
+                {
+                    let body_slice = &stream_buf[body_start..body_start + rel_next];
+                    let body_str = std::str::from_utf8(body_slice).unwrap().trim();
+                    let parsed = serde_json::from_str::<Value>(body_str).ok();
+                    stream_buf.drain(..body_start + rel_next);
+                    if let Some(val) = parsed
+                        && val.get("Command").is_some()
+                    {
+                        return val;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn itc_event_real_photos_roles_overrides_and_limits() {
+        let driver = ItcNetTvDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let inst = driver
+            .start(DeviceSpec {
+                id: "itc-photos-test".into(),
+                name: "SimITCPhotos".into(),
+                driver: "itc_nettv".into(),
+                config: json!({
+                    "port": 0,
+                    "rtsp_port": 0,
+                    "username": "admin",
+                    "password": "secret",
+                    "channels": 2
+                }),
+            })
+            .await
+            .unwrap();
+        let port = inst.snapshot().await.details["sdk_port"].as_u64().unwrap() as u16;
+        let session_id = digest_login(port, "admin", "secret").await;
+        let alarm_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (alarm_r, mut alarm_w) = alarm_sock.into_split();
+        alarm_w
+            .write_all(
+                format!(
+                    "GET /TVAPI/V1.0/Event/AlarmListen?session_id={session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(alarm_r);
+        loop {
+            let mut line = String::new();
+            timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+
+        // 1. face_compare: distinct real panorama, cap face, and lib face.
+        let rec = inst
+            .action("trigger_event", json!({ "event_type": "face_compare" }))
+            .await
+            .unwrap();
+        assert_eq!(rec["has_image"], true);
+        let fc = read_alarm_listen_json(&mut reader).await;
+        let fc_pano = crate::itc_events::base64_decode(
+            fc["AlarmInfo"]["PanoramaImgBase64"].as_str().unwrap(),
+        )
+        .unwrap();
+        let fc_cap =
+            crate::itc_events::base64_decode(fc["AlarmInfo"]["CapFaceImgBase64"].as_str().unwrap())
+                .unwrap();
+        let fc_lib =
+            crate::itc_events::base64_decode(fc["AlarmInfo"]["LibFaceImgBase64"].as_str().unwrap())
+                .unwrap();
+        assert!(event_images::jpeg_dimensions(&fc_pano).is_some());
+        assert!(event_images::jpeg_dimensions(&fc_cap).is_some());
+        assert!(event_images::jpeg_dimensions(&fc_lib).is_some());
+        assert_ne!(fc_pano, fc_cap);
+        assert_ne!(fc_cap, fc_lib);
+
+        // Dedicated upload overrides cap_face while target_image_base64 overrides lib_face.
+        let tiny_jpeg_a = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+        let custom_b = event_images::onvif_snapshot_jpeg();
+        let custom_b_b64 = crate::itc_events::base64_encode(custom_b);
+        inst.action(
+            "trigger_event",
+            json!({
+                "event_type": "face_compare",
+                "target_image_base64": custom_b_b64,
+                "cap_face_image_base64": tiny_jpeg_a
+            }),
+        )
+        .await
+        .unwrap();
+        let fc_custom = read_alarm_listen_json(&mut reader).await;
+        assert_eq!(fc_custom["AlarmInfo"]["CapFaceImgBase64"], tiny_jpeg_a);
+        assert_eq!(fc_custom["AlarmInfo"]["LibFaceImgBase64"], custom_b_b64);
+
+        // 2. plate_recognition: Chinese label and hex command map to identical real scene.
+        inst.action("trigger_event", json!({ "event_type": "车牌识别" }))
+            .await
+            .unwrap();
+        let plate_zh = read_alarm_listen_json(&mut reader).await;
+        inst.action("trigger_event", json!({ "event_type": "0x4001" }))
+            .await
+            .unwrap();
+        let plate_hex = read_alarm_listen_json(&mut reader).await;
+        assert_eq!(
+            plate_zh["AlarmInfo"]["PanoramaImgBase64"],
+            plate_hex["AlarmInfo"]["PanoramaImgBase64"]
+        );
+        assert_eq!(
+            plate_zh["AlarmInfo"]["PlateImgBase64"],
+            plate_hex["AlarmInfo"]["PlateImgBase64"]
+        );
+        assert_ne!(
+            plate_zh["AlarmInfo"]["PanoramaImgBase64"],
+            plate_zh["AlarmInfo"]["PlateImgBase64"]
+        );
+
+        // 3. capture_face: PanoramaWidth/Height match real JPEG & Crops override inherits crop photo.
+        inst.action(
+            "trigger_event",
+            json!({
+                "event_type": "capture_face",
+                "fields": {
+                    "Crops": [{ "CropX": 10, "CropY": 10, "CropWidth": 80, "CropHeight": 80, "TargetType": 2, "Confidence": 0.9, "TrackID": 7 }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let cf = read_alarm_listen_json(&mut reader).await;
+        let cf_pano = crate::itc_events::base64_decode(
+            cf["AlarmInfo"]["PanoramaImgBase64"].as_str().unwrap(),
+        )
+        .unwrap();
+        let (pw, ph) = event_images::jpeg_dimensions(&cf_pano).unwrap();
+        assert_eq!(cf["AlarmInfo"]["PanoramaWidth"], pw);
+        assert_eq!(cf["AlarmInfo"]["PanoramaHeight"], ph);
+        assert_eq!(cf["AlarmInfo"]["CropCount"], 1);
+        let cf_crop_b64 = cf["AlarmInfo"]["Crops"][0]["ImgBase64"].as_str().unwrap();
+        assert!(
+            event_images::jpeg_dimensions(&crate::itc_events::base64_decode(cf_crop_b64).unwrap())
+                .is_some()
+        );
+
+        // 4. Unknown custom command attaches no unrelated built-in photo, only explicit upload.
+        let unk = inst
+            .action("trigger_event", json!({ "event_type": "0x30FF" }))
+            .await
+            .unwrap();
+        assert_eq!(unk["has_image"], false);
+        let unk_frame = read_alarm_listen_json(&mut reader).await;
+        assert!(unk_frame["AlarmInfo"].get("PanoramaImgBase64").is_none());
+
+        let unk_up = inst
+            .action(
+                "trigger_event",
+                json!({ "event_type": "0x30FF", "panorama_image_base64": tiny_jpeg_a }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unk_up["has_image"], true);
+        let unk_up_frame = read_alarm_listen_json(&mut reader).await;
+        assert_eq!(unk_up_frame["AlarmInfo"]["PanoramaImgBase64"], tiny_jpeg_a);
+
+        // 5. include_image: false omits built-in images; oversized upload is rejected.
+        let no_img = inst
+            .action(
+                "trigger_event",
+                json!({ "event_type": "smoke_fire", "include_image": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_img["has_image"], false);
+        let no_img_frame = read_alarm_listen_json(&mut reader).await;
+        assert!(no_img_frame["AlarmInfo"].get("PanoramaImgBase64").is_none());
+
+        let too_big = crate::itc_events::base64_encode(&vec![0u8; MAX_UPLOAD_IMAGE_BYTES + 1]);
+        assert!(
+            inst.action(
+                "trigger_event",
+                json!({ "event_type": "smoke_fire", "panorama_image_base64": too_big })
+            )
+            .await
+            .is_err()
+        );
 
         inst.stop().await.unwrap();
     }

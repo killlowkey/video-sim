@@ -139,6 +139,7 @@ jobs:
           install -m 755 scripts/start.sh "package/$ASSET/$launcher"
           install -m 755 scripts/update.sh "package/$ASSET/update.sh"
           cp README.md LICENSE "package/$ASSET/"
+          cp crates/sim-proto/assets/events/ATTRIBUTION.md "package/$ASSET/EVENT_ASSETS_ATTRIBUTION.md"
           tar -C package -czf "dist/$ASSET.tar.gz" "$ASSET"
 
       - name: Package for Windows
@@ -148,6 +149,7 @@ jobs:
           $package = "package/$env:ASSET"
           New-Item -ItemType Directory -Path $package, dist -Force | Out-Null
           Copy-Item "target/$env:TARGET/release/videosim.exe", scripts/start.cmd, README.md, LICENSE -Destination $package
+          Copy-Item "crates/sim-proto/assets/events/ATTRIBUTION.md" -Destination (Join-Path $package "EVENT_ASSETS_ATTRIBUTION.md")
           Compress-Archive -LiteralPath $package -DestinationPath "dist/$env:ASSET.zip"
 
       - uses: actions/upload-artifact@v6

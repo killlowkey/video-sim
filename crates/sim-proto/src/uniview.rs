@@ -166,6 +166,7 @@ impl ProtocolDriver for UniviewDriver {
                             "events":{"type":"array", "items":{"type":"string"}, "title":"自定义事件列表"},
                             "interval_ms":{"type":"integer", "title":"推送间隔（ms）", "minimum":500, "maximum":300000, "default":3000},
                             "channel":{"type":"integer", "title":"通道号（0 为全通道轮询）", "minimum":0, "maximum":MAX_CHANNELS, "default":0},
+                            "include_image":{"type":"boolean", "title":"附带实拍抓拍图", "default":true},
                             "max_count":{"type":"integer", "title":"发送上限（0 为持续）", "minimum":0, "default":0}
                         }
                     }),

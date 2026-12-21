@@ -757,11 +757,53 @@ async fn lapi_event_catalog_and_payload_consistency() {
         "100,200;300,400"
     );
 
-    // structure with image -> *AttachIndex == 1; without image -> *AttachIndex == 0.
-    let st_no_img = device
+    // structure: default attaches 5 real photos (panorama + face/person/vehicle/plate crops);
+    // explicit include_image=false sets all *AttachIndex == 0; explicit image_base64 keeps single-image index 1.
+    let st_default = device
         .action(TRIGGER_EVENT, json!({"event_type": "structure"}))
         .await
         .unwrap();
+    assert_eq!(st_default["payload"]["StructureInfo"]["ImageNum"], 5);
+    assert_eq!(
+        st_default["payload"]["StructureInfo"]["ObjInfo"]["FaceInfoList"][0]["LargePicAttachIndex"],
+        1
+    );
+    assert_eq!(
+        st_default["payload"]["StructureInfo"]["ObjInfo"]["FaceInfoList"][0]["SmallPicAttachIndex"],
+        2
+    );
+    assert_eq!(
+        st_default["payload"]["StructureInfo"]["ObjInfo"]["PersonInfoList"][0]["SmallPicAttachIndex"],
+        3
+    );
+    assert_eq!(
+        st_default["payload"]["StructureInfo"]["ObjInfo"]["VehicleInfoList"][0]["SmallPicAttachIndex"],
+        4
+    );
+    assert_eq!(
+        st_default["payload"]["StructureInfo"]["ObjInfo"]["VehicleInfoList"][0]["PlateAttributeInfo"]
+            ["PlatePicAttachIndex"],
+        5
+    );
+    for img in st_default["payload"]["StructureInfo"]["ImageInfoList"]
+        .as_array()
+        .unwrap()
+    {
+        let raw = crate::itc_events::base64_decode(img["Data"].as_str().unwrap()).unwrap();
+        assert_eq!(img["Size"].as_u64().unwrap() as usize, raw.len());
+        let (w, h) = crate::event_images::jpeg_dimensions(&raw).unwrap();
+        assert_eq!(img["Width"].as_u64().unwrap(), u64::from(w));
+        assert_eq!(img["Height"].as_u64().unwrap(), u64::from(h));
+    }
+
+    let st_no_img = device
+        .action(
+            TRIGGER_EVENT,
+            json!({"event_type": "structure", "include_image": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_no_img["payload"]["StructureInfo"]["ImageNum"], 0);
     assert_eq!(
         st_no_img["payload"]["StructureInfo"]["ObjInfo"]["FaceInfoList"][0]["SmallPicAttachIndex"],
         0
@@ -779,6 +821,7 @@ async fn lapi_event_catalog_and_payload_consistency() {
         )
         .await
         .unwrap();
+    assert_eq!(st_img["payload"]["StructureInfo"]["ImageNum"], 1);
     assert_eq!(
         st_img["payload"]["StructureInfo"]["ObjInfo"]["FaceInfoList"][0]["SmallPicAttachIndex"],
         1
@@ -792,14 +835,27 @@ async fn lapi_event_catalog_and_payload_consistency() {
         1
     );
 
-    // person_info with image -> recent_events[0].has_image == true; without -> false.
-    let _ = device
+    // person_info: default attaches distinct real panorama (BigImage) and cropped face (SmallImage).
+    let pi_default = device
         .action(TRIGGER_EVENT, json!({"event_type": "person_info"}))
         .await
         .unwrap();
+    let pi_snap = &pi_default["payload"]["PersonEventInfo"]["FaceInfoList"][0]["CompareInfo"]["SnapshotImage"];
+    let big_b64 = pi_snap["BigImage"]["Data"].as_str().unwrap();
+    let small_b64 = pi_snap["SmallImage"]["Data"].as_str().unwrap();
+    assert!(!big_b64.is_empty() && !small_b64.is_empty());
+    assert_ne!(big_b64, small_b64);
+    assert!(
+        crate::event_images::jpeg_dimensions(&crate::itc_events::base64_decode(big_b64).unwrap())
+            .is_some()
+    );
+    assert!(
+        crate::event_images::jpeg_dimensions(&crate::itc_events::base64_decode(small_b64).unwrap())
+            .is_some()
+    );
     let snap1 = device.snapshot().await.details;
     assert_eq!(snap1["recent_events"][0]["event_type"], "person_info");
-    assert_eq!(snap1["recent_events"][0]["has_image"], false);
+    assert_eq!(snap1["recent_events"][0]["has_image"], true);
 
     let _ = device
         .action(
@@ -812,7 +868,7 @@ async fn lapi_event_catalog_and_payload_consistency() {
     assert_eq!(snap2["recent_events"][0]["event_type"], "person_info");
     assert_eq!(snap2["recent_events"][0]["has_image"], true);
 
-    // include_image: false ignores provided base64.
+    // include_image: false omits built-in images and ignores provided base64.
     let _ = device
         .action(
             TRIGGER_EVENT,
@@ -823,6 +879,28 @@ async fn lapi_event_catalog_and_payload_consistency() {
     let snap3 = device.snapshot().await.details;
     assert_eq!(snap3["recent_events"][0]["has_image"], false);
     assert_eq!(snap3["recent_events"][0]["source"], "manual");
+
+    // reflective_clothes (V1.1) and conflagration default to real photos; oversized image is rejected.
+    let rc = device
+        .action(TRIGGER_EVENT, json!({"event_type": "reflective_clothes"}))
+        .await
+        .unwrap();
+    assert_eq!(rc["payload"]["ImageNum"], 1);
+    let rc_raw =
+        crate::itc_events::base64_decode(rc["payload"]["ImageList"][0]["Data"].as_str().unwrap())
+            .unwrap();
+    assert!(crate::event_images::jpeg_dimensions(&rc_raw).is_some());
+
+    let too_big = crate::itc_events::base64_encode(&vec![0u8; 3 * 1024 * 1024 + 1]);
+    assert!(
+        device
+            .action(
+                TRIGGER_EVENT,
+                json!({"event_type": "conflagration", "image_base64": too_big})
+            )
+            .await
+            .is_err()
+    );
 
     // Burst fire records source="burst" and returns burst_count.
     let burst = device
@@ -855,15 +933,16 @@ async fn lapi_event_catalog_and_payload_consistency() {
     assert!(scenarios.iter().any(|s| s["id"] == "security"));
     assert!(scenarios.iter().any(|s| s["id"] == "all"));
 
-    // Auto events start, emit at least one record with source="auto", and stop cleanly.
+    // Auto events respect include_image=true by default and include_image=false when disabled.
     let auto_st = device
         .action(
             START_AUTO_EVENTS,
-            json!({"scenario": "security", "interval_ms": 500, "max_count": 2}),
+            json!({"events": ["conflagration"], "interval_ms": 500, "max_count": 1}),
         )
         .await
         .unwrap();
     assert_eq!(auto_st["enabled"], true);
+    assert_eq!(auto_st["include_image"], true);
     tokio::time::sleep(Duration::from_millis(650)).await;
     let stop_st = device.action(STOP_AUTO_EVENTS, json!({})).await.unwrap();
     assert_eq!(stop_st["enabled"], false);
@@ -871,6 +950,21 @@ async fn lapi_event_catalog_and_payload_consistency() {
     let snap4 = device.snapshot().await.details;
     assert_eq!(snap4["auto_event"]["enabled"], false);
     assert_eq!(snap4["recent_events"][0]["source"], "auto");
+    assert_eq!(snap4["recent_events"][0]["has_image"], true);
+
+    let auto_no_img = device
+        .action(
+            START_AUTO_EVENTS,
+            json!({"events": ["conflagration"], "interval_ms": 500, "include_image": false, "max_count": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_no_img["include_image"], false);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let _ = device.action(STOP_AUTO_EVENTS, json!({})).await.unwrap();
+    let snap5 = device.snapshot().await.details;
+    assert_eq!(snap5["recent_events"][0]["source"], "auto");
+    assert_eq!(snap5["recent_events"][0]["has_image"], false);
 
     device.stop().await.unwrap();
 }

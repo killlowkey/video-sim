@@ -4,6 +4,8 @@
 use serde_json::{Map, Value, json};
 use sim_sdk::DriverError;
 
+use crate::event_images::{self, PixelRect};
+
 pub(crate) const MAX_UPLOAD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const CLASSROOM_STATS_MAGIC: u32 = 0x3154_5343; // "CST1"
 
@@ -1017,6 +1019,33 @@ fn image_slot(
 }
 
 pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
+    let sample_cmd = KNOWN_EVENTS
+        .iter()
+        .find(|def| def.payload_kind == kind)
+        .map(|def| def.command);
+    payload_schema_for_event(kind, sample_cmd)
+}
+
+fn payload_schema_for_event(kind: &str, command: Option<u32>) -> Value {
+    let scene = command.and_then(event_images::for_itc_command);
+    let rect = scene
+        .map(|s| {
+            if matches!(command, Some(0x3001 | 0x3002 | 0x3007 | 0x6102)) {
+                s.face_box()
+            } else {
+                s.target_box
+            }
+        })
+        .unwrap_or(PixelRect {
+            left: 140,
+            top: 110,
+            right: 440,
+            bottom: 340,
+        });
+    let (pano_w, pano_h) = scene
+        .map(|s| (s.panorama.width, s.panorama.height))
+        .unwrap_or((512, 342));
+    let (region_x, region_y) = rect.itc_region_pct(pano_w, pano_h);
     let struct_name = struct_name_for_kind(kind);
     let (fields, image_slots) = match kind {
         "basic" => (
@@ -1122,22 +1151,28 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                     "Left",
                     "目标框 Left",
                     "integer",
-                    json!(120),
+                    json!(rect.left),
                     "识别框左上角 X",
                 ),
-                field_spec("Top", "目标框 Top", "integer", json!(100), "识别框左上角 Y"),
+                field_spec(
+                    "Top",
+                    "目标框 Top",
+                    "integer",
+                    json!(rect.top),
+                    "识别框左上角 Y",
+                ),
                 field_spec(
                     "Right",
                     "目标框 Right",
                     "integer",
-                    json!(420),
+                    json!(rect.right),
                     "识别框右下角 X",
                 ),
                 field_spec(
                     "Bottom",
                     "目标框 Bottom",
                     "integer",
-                    json!(480),
+                    json!(rect.bottom),
                     "识别框右下角 Y",
                 ),
                 field_spec(
@@ -1190,20 +1225,32 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                     json!("sim-obj-1"),
                     "目标标识字符串",
                 ),
-                field_spec("Left", "目标框 Left", "integer", json!(140), "识别框 Left"),
-                field_spec("Top", "目标框 Top", "integer", json!(110), "识别框 Top"),
+                field_spec(
+                    "Left",
+                    "目标框 Left",
+                    "integer",
+                    json!(rect.left),
+                    "识别框 Left",
+                ),
+                field_spec(
+                    "Top",
+                    "目标框 Top",
+                    "integer",
+                    json!(rect.top),
+                    "识别框 Top",
+                ),
                 field_spec(
                     "Right",
                     "目标框 Right",
                     "integer",
-                    json!(440),
+                    json!(rect.right),
                     "识别框 Right",
                 ),
                 field_spec(
                     "Bottom",
                     "目标框 Bottom",
                     "integer",
-                    json!(520),
+                    json!(rect.bottom),
                     "识别框 Bottom",
                 ),
                 field_spec(
@@ -1550,20 +1597,32 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                     json!(0),
                     "滞留/徘徊类事件时长秒数",
                 ),
-                field_spec("Left", "目标框 Left", "integer", json!(140), "识别框 Left"),
-                field_spec("Top", "目标框 Top", "integer", json!(110), "识别框 Top"),
+                field_spec(
+                    "Left",
+                    "目标框 Left",
+                    "integer",
+                    json!(rect.left),
+                    "识别框 Left",
+                ),
+                field_spec(
+                    "Top",
+                    "目标框 Top",
+                    "integer",
+                    json!(rect.top),
+                    "识别框 Top",
+                ),
                 field_spec(
                     "Right",
                     "目标框 Right",
                     "integer",
-                    json!(440),
+                    json!(rect.right),
                     "识别框 Right",
                 ),
                 field_spec(
                     "Bottom",
                     "目标框 Bottom",
                     "integer",
-                    json!(520),
+                    json!(rect.bottom),
                     "识别框 Bottom",
                 ),
                 field_spec(
@@ -1738,10 +1797,10 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                         "TrackID": 1,
                         "RuleID": 1,
                         "SnapshotType": 1,
-                        "Left": 140,
-                        "Top": 100,
-                        "Right": 320,
-                        "Bottom": 460,
+                        "Left": rect.left,
+                        "Top": rect.top,
+                        "Right": rect.right,
+                        "Bottom": rect.bottom,
                         "Direction": 1,
                         "Confidence": 0.95
                     }]),
@@ -1784,14 +1843,14 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                     "Mask": 0,
                     "EmotionLabel": 1,
                     "FaceExpression": 1,
-                    "TargetRegion": { "PointCount": 4, "PointX": [20.0, 50.0, 50.0, 20.0], "PointY": [15.0, 15.0, 60.0, 60.0] }
+                    "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y }
                 }),
                 "capture_vehicle" => json!({
                     "VehicleType": 1,
                     "VehicleColor": 1,
                     "VehicleBrand": "ITC-Sim",
                     "LicensePlateNumber": "粤A88888",
-                    "TargetRegion": { "PointCount": 4, "PointX": [15.0, 75.0, 75.0, 15.0], "PointY": [30.0, 30.0, 85.0, 85.0] }
+                    "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y }
                 }),
                 _ => json!({
                     "Male": 1,
@@ -1799,7 +1858,7 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                     "Bag": 1,
                     "TopColorLabel": 2,
                     "BottomColorLabel": 1,
-                    "TargetRegion": { "PointCount": 4, "PointX": [25.0, 55.0, 55.0, 25.0], "PointY": [15.0, 15.0, 85.0, 85.0] }
+                    "TargetRegion": { "PointCount": 4, "PointX": region_x, "PointY": region_y }
                 }),
             };
             (
@@ -1821,14 +1880,14 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                         "PanoramaWidth",
                         "全景图宽度",
                         "integer",
-                        json!(1920),
+                        json!(pano_w),
                         "全景图像素宽度",
                     ),
                     field_spec(
                         "PanoramaHeight",
                         "全景图高度",
                         "integer",
-                        json!(1080),
+                        json!(pano_h),
                         "全景图像素高度",
                     ),
                     field_spec(
@@ -1836,10 +1895,10 @@ pub(crate) fn payload_schema_for_kind(kind: &str) -> Value {
                         "裁剪小图列表 (Crops)",
                         "json",
                         json!([{
-                            "CropX": 140,
-                            "CropY": 90,
-                            "CropWidth": 96,
-                            "CropHeight": 96,
+                            "CropX": rect.left,
+                            "CropY": rect.top,
+                            "CropWidth": rect.width(),
+                            "CropHeight": rect.height(),
                             "TargetType": 1,
                             "Confidence": 0.95,
                             "TrackID": 1
@@ -2244,7 +2303,7 @@ pub fn itc_sdk_event_schema(event_type: &str) -> Result<Value, DriverError> {
         "command_hex": format!("0x{cmd:04X}"),
         "event_name": event_name,
         "label": label,
-        "schema": payload_schema_for_kind(kind),
+        "schema": payload_schema_for_event(kind, Some(cmd)),
     }))
 }
 
@@ -2325,12 +2384,16 @@ pub(crate) fn base64_decode(raw: &str) -> Result<Vec<u8>, DriverError> {
     Ok(out)
 }
 
-/// Resolve an optional uploaded base64 image or data URI
-/// into `(clean_base64, byte_len)`.
-pub(crate) fn resolve_custom_image(
+pub(crate) struct ResolvedCustomImage {
+    pub(crate) base64: String,
+    pub(crate) len: usize,
+    pub(crate) dims: Option<(u32, u32)>,
+}
+
+pub(crate) fn resolve_custom_image_with_dims(
     b64_opt: Option<&str>,
     max_bytes: usize,
-) -> Result<Option<(String, usize)>, DriverError> {
+) -> Result<Option<ResolvedCustomImage>, DriverError> {
     if let Some(raw_b64) = b64_opt.map(str::trim).filter(|s| !s.is_empty()) {
         let decoded = base64_decode(raw_b64)?;
         if decoded.is_empty() {
@@ -2343,9 +2406,23 @@ pub(crate) fn resolve_custom_image(
                 max_bytes
             )));
         }
-        return Ok(Some((base64_encode(&decoded), decoded.len())));
+        let dims = event_images::jpeg_dimensions(&decoded);
+        return Ok(Some(ResolvedCustomImage {
+            base64: base64_encode(&decoded),
+            len: decoded.len(),
+            dims,
+        }));
     }
     Ok(None)
+}
+
+/// Resolve an optional uploaded base64 image or data URI
+/// into `(clean_base64, byte_len)`.
+pub(crate) fn resolve_custom_image(
+    b64_opt: Option<&str>,
+    max_bytes: usize,
+) -> Result<Option<(String, usize)>, DriverError> {
+    Ok(resolve_custom_image_with_dims(b64_opt, max_bytes)?.map(|img| (img.base64, img.len)))
 }
 
 /// Deep-merge user-provided field overrides into a generated AlarmInfo JSON object,

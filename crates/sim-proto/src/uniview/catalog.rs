@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 use sim_sdk::DriverError;
 
 use crate::calendar::civil_from_days;
+use crate::event_images::{self, PhotoAsset, SceneBundle};
 
 pub(crate) const CATALOG_VERSION: &str = "LiteAPI V5.11";
 pub(crate) const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
@@ -350,7 +351,7 @@ fn field(name: &str, label: &str, ty: &str, default: Value, description: &str) -
     })
 }
 
-fn supports_image(def: &EventDef) -> bool {
+pub(crate) fn supports_image(def: &EventDef) -> bool {
     !matches!(
         def.key,
         "alarm" | "heatmap" | "people_count_area" | "people_count_line"
@@ -412,18 +413,26 @@ pub(crate) fn schema_for(def: &EventDef) -> Value {
                 json!(20.66),
                 "PTPosition.Latitude",
             ));
+            let (default_fx, default_fy) = event_images::for_uniview_event(def.key)
+                .map(|s| {
+                    let (x1, y1, _, _) = s
+                        .target_box
+                        .normalized_10000(s.panorama.width, s.panorama.height);
+                    (x1, y1)
+                })
+                .unwrap_or((5000, 5000));
             fields.push(field(
                 "fire_x",
                 "火点 X 坐标",
                 "integer",
-                json!(5000),
+                json!(default_fx),
                 "万分比 0–9999",
             ));
             fields.push(field(
                 "fire_y",
                 "火点 Y 坐标",
                 "integer",
-                json!(5000),
+                json!(default_fy),
                 "万分比 0–9999",
             ));
         }
@@ -676,11 +685,17 @@ pub(crate) fn schema_for(def: &EventDef) -> Value {
                     | "telephoning"
                     | "falling_objects"
             ) {
+                let default_pos = event_images::for_uniview_event(def.key)
+                    .map(|s| {
+                        s.target_box
+                            .uniview_position(s.panorama.width, s.panorama.height)
+                    })
+                    .unwrap_or_else(|| "138,315;282,684".into());
                 fields.push(field(
                     "target_position",
                     "目标位置",
                     "string",
-                    json!("138,315;282,684"),
+                    json!(default_pos),
                     "万分比矩形 左上;右下",
                 ));
             }
@@ -809,16 +824,48 @@ pub(crate) fn event_schema(raw: &str) -> Result<Value, DriverError> {
     Ok(schema_for(def))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ImageAttachment<'a> {
+    pub(crate) b64: &'a str,
+    pub(crate) len: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl ImageAttachment<'static> {
+    pub(crate) fn from_asset(asset: &'static PhotoAsset) -> Self {
+        let (b64, len) = asset.base64_and_len();
+        Self {
+            b64,
+            len,
+            width: asset.width,
+            height: asset.height,
+        }
+    }
+}
+
 pub(crate) struct BuildCtx<'a> {
     pub(crate) channel: u16,
     pub(crate) device_id: &'a str,
     pub(crate) now: u64,
     pub(crate) seq: u64,
     pub(crate) related_id: String,
-    pub(crate) image: Option<(&'a str, usize)>,
+    pub(crate) include_image: bool,
+    pub(crate) custom_image: Option<ImageAttachment<'a>>,
+    pub(crate) scene: Option<&'static SceneBundle>,
 }
 
-impl BuildCtx<'_> {
+impl<'a> BuildCtx<'a> {
+    fn primary_image(&self) -> Option<ImageAttachment<'a>> {
+        if !self.include_image {
+            return None;
+        }
+        if let Some(img) = self.custom_image {
+            return Some(img);
+        }
+        self.scene.map(|s| ImageAttachment::from_asset(s.panorama))
+    }
+
     fn source_name(&self) -> String {
         format!("CH{:02}", self.channel)
     }
@@ -851,37 +898,25 @@ impl BuildCtx<'_> {
     }
 }
 
-fn image_entry(ctx: &BuildCtx, index: u32, image_type: u32) -> Value {
-    match ctx.image {
-        Some((b64, len)) => json!({
-            "Index": index,
-            "Type": image_type,
-            "Format": 0,
-            "Width": 320,
-            "Height": 180,
-            "CaptureTime": ctx.now,
-            "CaptureTimeStr": ctx.iso_ms(),
-            "Size": len,
-            "Data": b64,
-        }),
-        None => json!({
-            "Index": index,
-            "Type": image_type,
-            "Format": 0,
-            "Width": 320,
-            "Height": 180,
-            "CaptureTime": ctx.now,
-            "Size": 0,
-            "Data": "",
-        }),
-    }
+fn image_entry(ctx: &BuildCtx, img: ImageAttachment<'_>, index: u32, image_type: u32) -> Value {
+    json!({
+        "Index": index,
+        "Type": image_type,
+        "Format": 0,
+        "Width": img.width,
+        "Height": img.height,
+        "CaptureTime": ctx.now,
+        "CaptureTimeStr": ctx.iso_ms(),
+        "Size": img.len,
+        "Data": img.b64,
+    })
 }
 
 fn alarm_picture(ctx: &BuildCtx) -> Value {
-    if ctx.image.is_none() {
+    let Some(img) = ctx.primary_image() else {
         return json!({"ImageNum": 0, "ImageList": []});
-    }
-    json!({"ImageNum": 1, "ImageList": [image_entry(ctx, 0, 1)]})
+    };
+    json!({"ImageNum": 1, "ImageList": [image_entry(ctx, img, 0, 1)]})
 }
 
 fn targets_info(position: &str) -> Value {
@@ -996,7 +1031,15 @@ fn simple_alarm(
     overrides: &Map<String, Value>,
 ) -> Map<String, Value> {
     let mut payload = alarm_fields_base(def, ctx, overrides);
-    let position = ov_str(overrides, "target_position").unwrap_or_else(|| "138,315;282,684".into());
+    let default_pos = ctx
+        .scene
+        .map(|s| {
+            s.target_box
+                .uniview_position(s.panorama.width, s.panorama.height)
+        })
+        .unwrap_or_else(|| "138,315;282,684".into());
+    let position = ov_str(overrides, "target_position").unwrap_or(default_pos);
+    let has_primary = ctx.primary_image().is_some();
     if matches!(
         def.key,
         "loitering"
@@ -1018,7 +1061,7 @@ fn simple_alarm(
         payload.remove("SourceID");
         payload.remove("SourceName");
         payload.remove("DeviceID");
-        if ctx.image.is_some() {
+        if has_primary {
             payload.insert("AlarmPicture".into(), alarm_picture(ctx));
         }
     } else if matches!(def.key, "people_gathering" | "object_left_behind") {
@@ -1026,7 +1069,7 @@ fn simple_alarm(
         payload.remove("SourceID");
         payload.remove("SourceName");
         payload.insert("DeviceCode".into(), json!(ctx.device_id()));
-        if ctx.image.is_some() {
+        if has_primary {
             let mut pic = alarm_picture(ctx);
             if let Some(list) = pic.get_mut("ImageList").and_then(Value::as_array_mut) {
                 for item in list {
@@ -1082,8 +1125,17 @@ pub(crate) fn build(
         "conflagration" => {
             let mut base = alarm_fields_base(def, ctx, overrides);
             base.insert("AlarmType".into(), json!(alarm_type));
-            let fx = ov_i64(overrides, "fire_x", 5000).clamp(0, 9999);
-            let fy = ov_i64(overrides, "fire_y", 5000).clamp(0, 9999);
+            let (def_x1, def_y1, def_x2, def_y2) = ctx
+                .scene
+                .map(|s| {
+                    s.target_box
+                        .normalized_10000(s.panorama.width, s.panorama.height)
+                })
+                .unwrap_or((5000, 5000, 5585, 5729));
+            let fx = ov_i64(overrides, "fire_x", i64::from(def_x1)).clamp(0, 9999);
+            let fy = ov_i64(overrides, "fire_y", i64::from(def_y1)).clamp(0, 9999);
+            let fw = i64::from(def_x2.saturating_sub(def_x1).max(200));
+            let fh = i64::from(def_y2.saturating_sub(def_y1).max(200));
             let mut pic = alarm_picture(ctx);
             if let Some(list) = pic.get_mut("ImageList").and_then(Value::as_array_mut) {
                 for item in list {
@@ -1109,9 +1161,9 @@ pub(crate) fn build(
                             "Num": 4,
                             "PointList": [
                                 {"X": fx, "Y": fy},
-                                {"X": (fx + 585).min(9999), "Y": fy},
-                                {"X": (fx + 585).min(9999), "Y": (fy + 729).min(9999)},
-                                {"X": fx, "Y": (fy + 729).min(9999)},
+                                {"X": (fx + fw).min(9999), "Y": fy},
+                                {"X": (fx + fw).min(9999), "Y": (fy + fh).min(9999)},
+                                {"X": fx, "Y": (fy + fh).min(9999)},
                             ],
                         }],
                         "AlarmPicture": pic,
@@ -1203,26 +1255,78 @@ pub(crate) fn build(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ctx.source_name());
             let plate_no = ov_str(overrides, "plate_no").unwrap_or_else(|| "浙A00000".into());
-            let mut pic = alarm_picture(ctx);
-            if let Some(list) = pic.get_mut("ImageList").and_then(Value::as_array_mut) {
-                for item in list {
-                    if let Some(obj) = item.as_object_mut() {
+            let push_struct_image =
+                |list: &mut Vec<Value>, img: ImageAttachment<'_>, index: u32, image_type: u32| {
+                    let mut entry = image_entry(ctx, img, index, image_type);
+                    if let Some(obj) = entry.as_object_mut() {
                         obj.insert("ChannelID".into(), json!(ctx.channel));
                         obj.remove("CaptureTimeStr");
                     }
+                    list.push(entry);
+                };
+            let mut image_list: Vec<Value> = Vec::new();
+            let (large_idx, face_idx, person_idx, vehicle_idx, plate_idx) = if !ctx.include_image {
+                (0u32, 0u32, 0u32, 0u32, 0u32)
+            } else if let Some(custom) = ctx.custom_image {
+                push_struct_image(&mut image_list, custom, 1, 1);
+                (1, 1, 1, 1, 1)
+            } else if let Some(scene) = ctx.scene {
+                if let Some(st) = scene.structure {
+                    push_struct_image(
+                        &mut image_list,
+                        ImageAttachment::from_asset(scene.panorama),
+                        1,
+                        1,
+                    );
+                    push_struct_image(&mut image_list, ImageAttachment::from_asset(st.face), 2, 2);
+                    push_struct_image(
+                        &mut image_list,
+                        ImageAttachment::from_asset(st.person),
+                        3,
+                        2,
+                    );
+                    push_struct_image(
+                        &mut image_list,
+                        ImageAttachment::from_asset(st.vehicle),
+                        4,
+                        2,
+                    );
+                    push_struct_image(&mut image_list, ImageAttachment::from_asset(st.plate), 5, 2);
+                    (1, 2, 3, 4, 5)
+                } else {
+                    push_struct_image(
+                        &mut image_list,
+                        ImageAttachment::from_asset(scene.panorama),
+                        1,
+                        1,
+                    );
+                    (1, 1, 1, 1, 1)
                 }
-            }
-            let mut image_list = pic
-                .get("ImageList")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for (i, item) in image_list.iter_mut().enumerate() {
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("Index".into(), json!(i + 1));
+            } else {
+                (0, 0, 0, 0, 0)
+            };
+            let (face_pos, person_pos, vehicle_pos, plate_pos) = match ctx.scene {
+                Some(scene) => {
+                    let (pw, ph) = (scene.panorama.width, scene.panorama.height);
+                    if let Some(st) = scene.structure {
+                        (
+                            st.face_box.uniview_position(pw, ph),
+                            st.person_box.uniview_position(pw, ph),
+                            st.vehicle_box.uniview_position(pw, ph),
+                            st.plate_box.uniview_position(pw, ph),
+                        )
+                    } else {
+                        let pos = scene.target_box.uniview_position(pw, ph);
+                        (pos.clone(), pos.clone(), pos.clone(), pos)
+                    }
                 }
-            }
-            let attach_index: u32 = if image_list.is_empty() { 0 } else { 1 };
+                None => (
+                    "138,315;282,684".into(),
+                    "138,315;282,684".into(),
+                    "2500,3000;6200,7200".into(),
+                    "3200,5800;5200,6400".into(),
+                ),
+            };
             payload.insert("AlarmType".into(), json!(alarm_type));
             payload.insert("TimeStamp".into(), json!(ctx.now));
             payload.insert("Seq".into(), json!(ctx.seq));
@@ -1245,9 +1349,9 @@ pub(crate) fn build(
                         "FaceNum": 1,
                         "FaceInfoList": [{
                             "FaceID": 1,
-                            "Position": "138,315;282,684",
-                            "SmallPicAttachIndex": attach_index,
-                            "LargePicAttachIndex": attach_index,
+                            "Position": face_pos,
+                            "SmallPicAttachIndex": face_idx,
+                            "LargePicAttachIndex": large_idx,
                             "AttributeInfo": {
                                 "Gender": 1,
                                 "AgeRange": 3,
@@ -1260,9 +1364,9 @@ pub(crate) fn build(
                         "PersonInfoList": [{
                             "PersonID": 1,
                             "FaceIDForPersonID": "1",
-                            "Position": "138,315;282,684",
-                            "SmallPicAttachIndex": attach_index,
-                            "LargePicAttachIndex": attach_index,
+                            "Position": person_pos,
+                            "SmallPicAttachIndex": person_idx,
+                            "LargePicAttachIndex": large_idx,
                             "AttributeInfo": {
                                 "Gender": 1,
                                 "AgeRange": 3,
@@ -1282,9 +1386,9 @@ pub(crate) fn build(
                         "VehicleNum": 1,
                         "VehicleInfoList": [{
                             "ID": 1,
-                            "Position": "2500,3000;6200,7200",
-                            "SmallPicAttachIndex": attach_index,
-                            "LargePicAttachIndex": attach_index,
+                            "Position": vehicle_pos,
+                            "SmallPicAttachIndex": vehicle_idx,
+                            "LargePicAttachIndex": large_idx,
                             "VehicleAttributeInfo": {
                                 "Type": 1,
                                 "Color": 1,
@@ -1293,9 +1397,9 @@ pub(crate) fn build(
                                 "ImageDirection": 0,
                             },
                             "PlateAttributeInfo": {
-                                "PlatePicAttachIndex": attach_index,
+                                "PlatePicAttachIndex": plate_idx,
                                 "PlateNo": plate_no,
-                                "Position": "3200,5800;5200,6400",
+                                "Position": plate_pos,
                                 "Color": 1,
                                 "Type": "02",
                                 "PlateStatus": 0,
@@ -1316,12 +1420,31 @@ pub(crate) fn build(
             let channel_name = ov_str(overrides, "channel_name")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ctx.source_name());
-            let small = match ctx.image {
-                Some((b64, len)) => {
-                    json!({"Size": len, "Data": b64, "Type": 0, "LastChange": ctx.now})
+            let (big_img, small_img) = if !ctx.include_image {
+                (None, None)
+            } else if let Some(custom) = ctx.custom_image {
+                (Some(custom), Some(custom))
+            } else if let Some(scene) = ctx.scene {
+                (
+                    Some(ImageAttachment::from_asset(scene.panorama)),
+                    Some(ImageAttachment::from_asset(scene.cap_face_or_target())),
+                )
+            } else {
+                (None, None)
+            };
+            let to_snap = |opt: Option<ImageAttachment<'_>>| match opt {
+                Some(img) => {
+                    json!({"Size": img.len, "Data": img.b64, "Type": 0, "LastChange": ctx.now})
                 }
                 None => json!({"Size": 0, "Data": "", "Type": 0, "LastChange": ctx.now}),
             };
+            let (ax1, ay1, ax2, ay2) = ctx
+                .scene
+                .map(|s| {
+                    s.face_box()
+                        .normalized_10000(s.panorama.width, s.panorama.height)
+                })
+                .unwrap_or((138, 315, 282, 684));
             payload.insert("DeviceID".into(), json!(ctx.device_id()));
             payload.insert(
                 "PersonEventInfo".into(),
@@ -1345,10 +1468,10 @@ pub(crate) fn build(
                                 "Temperature": ov_f64(overrides, "temperature", 36.5),
                             },
                             "SnapshotImage": {
-                                "BigImage": small.clone(),
-                                "SmallImage": small,
+                                "BigImage": to_snap(big_img),
+                                "SmallImage": to_snap(small_img),
                             },
-                            "Area": {"left": 138, "top": 315, "right": 282, "bottom": 684},
+                            "Area": {"left": ax1, "top": ay1, "right": ax2, "bottom": ay2},
                         },
                     }],
                 }),
@@ -1375,6 +1498,13 @@ pub(crate) fn build(
                     }
                 }
             }
+            let (sx1, sy1, sx2, sy2) = ctx
+                .scene
+                .map(|s| {
+                    s.target_box
+                        .normalized_10000(s.panorama.width, s.panorama.height)
+                })
+                .unwrap_or((4220, 5261, 4805, 5990));
             base.insert(
                 "SmokingDetection".into(),
                 json!({
@@ -1386,10 +1516,10 @@ pub(crate) fn build(
                             "ID": 1,
                             "Num": 4,
                             "PointList": [
-                                {"X": 4220, "Y": 5261},
-                                {"X": 4805, "Y": 5261},
-                                {"X": 4805, "Y": 5990},
-                                {"X": 4220, "Y": 5990},
+                                {"X": sx1, "Y": sy1},
+                                {"X": sx2, "Y": sy1},
+                                {"X": sx2, "Y": sy2},
+                                {"X": sx1, "Y": sy2},
                             ],
                         }],
                         "AlarmPicture": pic,
@@ -1405,19 +1535,19 @@ pub(crate) fn build(
             let related_id = ov_str(overrides, "related_id")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ctx.related_id.clone());
-            let image_list: Vec<Value> = match ctx.image {
-                Some((b64, len)) => vec![json!({
+            let image_list: Vec<Value> = match ctx.primary_image() {
+                Some(img) => vec![json!({
                     "Index": 0,
                     "Type": 1,
                     "ChannelID": ctx.channel,
                     "Format": 0,
-                    "Width": 320,
-                    "Height": 180,
+                    "Width": img.width,
+                    "Height": img.height,
                     "CaptureTime": ctx.now,
                     "CaptureTimeStr": ctx.iso_ms(),
                     "DataType": 0,
-                    "Size": len,
-                    "Data": b64,
+                    "Size": img.len,
+                    "Data": img.b64,
                 })],
                 None => vec![],
             };

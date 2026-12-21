@@ -26,7 +26,7 @@ use crate::channel_media::{
     apply_switch_media_action, audio_mode_schema, fault_action_descriptor, parse_audio_mode,
     resolve_fault_profile, switch_media_action_descriptor, validate_channel_overrides,
 };
-use crate::itc_nettv::sample_snapshot_jpeg;
+use crate::event_images::onvif_snapshot_jpeg;
 use crate::rtsp::{
     RtspChannelStatus, RtspOptions, RtspServer, TOGGLE_CHANNEL_STATUS, channel_status_action,
     spawn_rtsp,
@@ -850,7 +850,7 @@ async fn handle_http(
                 .await;
             }
             ctx.record_soap_peer(peer_addr, "GET /snapshot");
-            return write_http_bytes(&mut stream, "200 OK", "image/jpeg", sample_snapshot_jpeg())
+            return write_http_bytes(&mut stream, "200 OK", "image/jpeg", onvif_snapshot_jpeg())
                 .await;
         }
         ctx.record_soap_peer(peer_addr, "GET");

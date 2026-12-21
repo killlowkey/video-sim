@@ -78,7 +78,9 @@ export function ItcEventSimulator({
 
   const [fieldValues, setFieldValues] = useState<Record<string, string | boolean>>({})
   const [alarmerValues, setAlarmerValues] = useState<Record<string, string>>({})
-  const [uploadedImages, setUploadedImages] = useState<Record<string, UploadedImage>>({})
+  const [uploadedImagesByEvent, setUploadedImagesByEvent] = useState<
+    Record<string, Record<string, UploadedImage>>
+  >({})
   const [customCode, setCustomCode] = useState('')
   const [customJson, setCustomJson] = useState('')
   const [firingKey, setFiringKey] = useState('')
@@ -137,6 +139,10 @@ export function ItcEventSimulator({
     () => events.find(e => e.key === selectedKey) ?? events[0],
     [events, selectedKey],
   )
+  const uploadedImages = useMemo(
+    () => (selectedEvent ? uploadedImagesByEvent[selectedEvent.key] ?? {} : {}),
+    [uploadedImagesByEvent, selectedEvent],
+  )
 
   const selectedSchema = useMemo(
     () => (selectedEvent && catalog ? catalog.schemas[selectedEvent.payload_kind] : undefined),
@@ -174,11 +180,15 @@ export function ItcEventSimulator({
   }
 
   async function handleImagePicked(slot: ItcEventImageSlot, file: File | undefined) {
-    if (!file) return
+    if (!file || !selectedEvent) return
+    const eventKey = selectedEvent.key
     setUploadingSlot(slot.key)
     try {
       const prepared = await prepareEventJpeg(file, slot.max_bytes)
-      setUploadedImages(prev => ({ ...prev, [slot.key]: prepared }))
+      setUploadedImagesByEvent(prev => ({
+        ...prev,
+        [eventKey]: { ...(prev[eventKey] ?? {}), [slot.key]: prepared },
+      }))
       setIncludeImage(true)
       onNotify(`已加载${slot.label} (${formatBytes(prepared.bytes)})`)
     } catch (err) {
@@ -189,10 +199,14 @@ export function ItcEventSimulator({
   }
 
   function clearImageSlot(slotKey: string) {
-    setUploadedImages(prev => {
-      const next = { ...prev }
-      delete next[slotKey]
-      return next
+    if (!selectedEvent) return
+    const eventKey = selectedEvent.key
+    setUploadedImagesByEvent(prev => {
+      const current = prev[eventKey]
+      if (!current) return prev
+      const nextEvent = { ...current }
+      delete nextEvent[slotKey]
+      return { ...prev, [eventKey]: nextEvent }
     })
     const input = fileInputs.current[slotKey]
     if (input) input.value = ''
@@ -290,23 +304,24 @@ export function ItcEventSimulator({
         }
       }
 
-      // Attach locally uploaded photos only when includeImage is enabled.
-      // When firing from the editor, strictly follow the selected event's image slots.
+      // Attach locally uploaded photos scoped strictly to the target event so
+      // quick-firing another event uses that event's own built-in real photos.
       if (includeImage) {
+        const eventUploads = uploadedImagesByEvent[eventType] ?? {}
         if (useEditorFields) {
           const slots = selectedSchema?.image_slots ?? []
           for (const slot of slots) {
-            const img = uploadedImages[slot.key]
+            const img = eventUploads[slot.key]
             if (img) {
               payload[slot.param_base64] = img.base64
             }
           }
         } else {
-          if (uploadedImages.panorama) payload.panorama_image_base64 = uploadedImages.panorama.base64
-          if (uploadedImages.target) payload.target_image_base64 = uploadedImages.target.base64
-          if (uploadedImages.lib_face) payload.lib_face_image_base64 = uploadedImages.lib_face.base64
-          if (uploadedImages.cap_face) payload.cap_face_image_base64 = uploadedImages.cap_face.base64
-          if (uploadedImages.plate) payload.plate_image_base64 = uploadedImages.plate.base64
+          if (eventUploads.panorama) payload.panorama_image_base64 = eventUploads.panorama.base64
+          if (eventUploads.target) payload.target_image_base64 = eventUploads.target.base64
+          if (eventUploads.lib_face) payload.lib_face_image_base64 = eventUploads.lib_face.base64
+          if (eventUploads.cap_face) payload.cap_face_image_base64 = eventUploads.cap_face.base64
+          if (eventUploads.plate) payload.plate_image_base64 = eventUploads.plate.base64
         }
       }
 
@@ -680,7 +695,7 @@ export function ItcEventSimulator({
                 {imageSlots.length > 0 && (
                   <div className="event-image-section">
                     <div className="event-group-title">
-                      本地照片上传（自动转为符合 SDK 规格的 JPEG，留空则使用内置示例图）
+                      本地照片上传（自动转为符合 SDK 规格的 JPEG，留空则使用该事件对应的内置实拍照片）
                     </div>
                     <div className="event-image-slots">
                       {imageSlots.map(slot => {
@@ -724,7 +739,7 @@ export function ItcEventSimulator({
                                   <button
                                     type="button"
                                     className="btn ghost xs"
-                                    title="清除并恢复默认示例图"
+                                    title="清除并恢复默认实拍图"
                                     onClick={() => clearImageSlot(slot.key)}
                                   >
                                     <X size={12} />

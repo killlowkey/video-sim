@@ -81,7 +81,7 @@ export function UniviewEventSimulator({
 
   const [eventDrafts, setEventDrafts] = useState<Record<string, Record<string, string>>>({})
   const [extraJsonDrafts, setExtraJsonDrafts] = useState<Record<string, string>>({})
-  const [uploaded, setUploaded] = useState<UploadedEventImage | null>(null)
+  const [uploadedByEvent, setUploadedByEvent] = useState<Record<string, UploadedEventImage>>({})
   const [uploading, setUploading] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [firingKey, setFiringKey] = useState('')
@@ -164,6 +164,7 @@ export function UniviewEventSimulator({
   const schemaFields = selectedSchema?.fields ?? []
   const fieldValues = selectedEvent ? eventDrafts[selectedEvent.key] ?? {} : {}
   const customJson = selectedEvent ? extraJsonDrafts[selectedEvent.key] ?? '' : ''
+  const uploaded = selectedEvent ? uploadedByEvent[selectedEvent.key] ?? null : null
   const hasDraft = Object.keys(fieldValues).length > 0 || customJson.trim().length > 0
   const selectedChannel = channel <= channels ? channel : 1
   const supportsImage = Boolean(selectedSchema?.supports_image)
@@ -198,12 +199,13 @@ export function UniviewEventSimulator({
   }
 
   async function handleImagePicked(file: File | undefined) {
-    if (!file) return
+    if (!file || !selectedEvent) return
+    const eventKey = selectedEvent.key
     setUploading(true)
     clearError()
     try {
       const prepared = await prepareEventJpeg(file, MAX_IMAGE_BYTES)
-      setUploaded(prepared)
+      setUploadedByEvent(prev => ({ ...prev, [eventKey]: prepared }))
       setIncludeImage(true)
       onNotify(`已加载抓拍图 (${formatBytes(prepared.bytes)})`)
     } catch (err) {
@@ -211,6 +213,18 @@ export function UniviewEventSimulator({
     } finally {
       setUploading(false)
     }
+  }
+
+  function clearUploadedImage() {
+    if (!selectedEvent) return
+    const eventKey = selectedEvent.key
+    setUploadedByEvent(prev => {
+      if (!(eventKey in prev)) return prev
+      const next = { ...prev }
+      delete next[eventKey]
+      return next
+    })
+    if (fileInput.current) fileInput.current.value = ''
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {
@@ -287,8 +301,9 @@ export function UniviewEventSimulator({
         }
         if (fields) payload.fields = fields
       }
-      if (includeImage && canAttachImage && uploaded) {
-        payload.image_base64 = uploaded.base64
+      const eventUpload = uploadedByEvent[eventType]
+      if (includeImage && canAttachImage && eventUpload) {
+        payload.image_base64 = eventUpload.base64
       }
 
       const res = await api.action(deviceId, 'trigger_uniview_event', payload)
@@ -326,6 +341,7 @@ export function UniviewEventSimulator({
           scenario: autoScenario,
           interval_ms: Math.max(500, autoIntervalSec * 1000),
           channel: autoChannel,
+          include_image: includeImage,
           max_count: autoMaxCount,
         })
         onNotify('已开启自动事件模拟')
@@ -737,7 +753,7 @@ export function UniviewEventSimulator({
                       <div>
                         <div className="event-image-slot-title">抓拍图上传</div>
                         <div className="event-image-slot-key">
-                          支持点击或拖拽上传，自动转码为 JPEG（≤ 3 MB），留空则不附图
+                          支持点击或拖拽上传，自动转码为 JPEG（≤ 3 MB），留空则使用该事件对应的内置实拍照片
                         </div>
                       </div>
                       <div className="row-actions">
@@ -765,9 +781,9 @@ export function UniviewEventSimulator({
                           <button
                             type="button"
                             className="btn ghost xs"
-                            title="移除抓拍图"
-                            aria-label="移除抓拍图"
-                            onClick={() => setUploaded(null)}
+                            title="移除并恢复默认实拍图"
+                            aria-label="移除并恢复默认实拍图"
+                            onClick={clearUploadedImage}
                           >
                             <X size={12} />
                           </button>

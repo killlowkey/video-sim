@@ -172,9 +172,12 @@ struct UniviewEventInput {
     /// Event field overrides (see get_uniview_event_schema), e.g. {"alarm_type":"ChefHatAlarm","source_name":"Kitchen"}.
     #[serde(default)]
     fields: Option<Map<String, Value>>,
-    /// Optional base64 JPEG snapshot attached to AlarmPicture / ImageList (up to 3 MiB decoded).
+    /// Optional base64 JPEG snapshot attached to AlarmPicture / ImageList (up to 3 MiB decoded); omit to use the built-in real scene photo.
     #[serde(default)]
     image_base64: Option<String>,
+    /// Attach real scene snapshot images when supported (default true; set false to omit images).
+    #[serde(default)]
+    include_image: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -819,6 +822,10 @@ impl Simulator {
             ("channel", input.channel.map(|value| json!(value))),
             ("fields", input.fields.map(Value::Object)),
             ("image_base64", input.image_base64.map(Value::String)),
+            (
+                "include_image",
+                input.include_image.map(|value| json!(value)),
+            ),
         ] {
             if let Some(value) = value {
                 params.insert(key.into(), value);
@@ -833,7 +840,7 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Start scheduled automatic event simulation on a running itc_nettv device."
+        description = "Start scheduled automatic event simulation on a running itc_nettv or uniview device."
     )]
     async fn start_auto_events(
         &self,
@@ -867,7 +874,7 @@ impl Simulator {
     }
 
     #[tool(
-        description = "Stop scheduled automatic event simulation on a running itc_nettv device."
+        description = "Stop scheduled automatic event simulation on a running itc_nettv or uniview device."
     )]
     async fn stop_auto_events(&self, Parameters(input): Parameters<DeviceId>) -> CallToolResult {
         result(

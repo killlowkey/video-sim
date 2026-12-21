@@ -249,9 +249,75 @@ async fn mcp_simulates_itc_events_with_custom_fields_and_local_photo() -> anyhow
         91
     );
 
-    // Delete device via MCP
+    // Delete ITC device via MCP
     assert_ne!(
         call("delete_device", json!({"id": id})).await?.is_error,
+        Some(true)
+    );
+
+    // Verify Uniview simulate_uniview_event default real photos, include_image=false, and auto events.
+    let uv_created = call(
+        "create_device",
+        json!({
+            "name": "MCP宇视设备",
+            "driver": "uniview",
+            "config": { "port": 0, "rtsp_port": 0, "channels": 1 }
+        }),
+    )
+    .await?;
+    assert_ne!(uv_created.is_error, Some(true), "{uv_created:?}");
+    let uv_id = uv_created.structured_content.unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        call("start_device", json!({"id": uv_id})).await?.is_error,
+        Some(true)
+    );
+
+    let uv_struct = call(
+        "simulate_uniview_event",
+        json!({"id": uv_id, "event_type": "structure"}),
+    )
+    .await?;
+    assert_ne!(uv_struct.is_error, Some(true), "{uv_struct:?}");
+    let uv_struct_data = uv_struct.structured_content.unwrap()["data"].clone();
+    assert_eq!(uv_struct_data["payload"]["StructureInfo"]["ImageNum"], 5);
+
+    let uv_no_img = call(
+        "simulate_uniview_event",
+        json!({"id": uv_id, "event_type": "structure", "include_image": false}),
+    )
+    .await?;
+    assert_ne!(uv_no_img.is_error, Some(true), "{uv_no_img:?}");
+    let uv_no_img_data = uv_no_img.structured_content.unwrap()["data"].clone();
+    assert_eq!(uv_no_img_data["payload"]["StructureInfo"]["ImageNum"], 0);
+
+    let uv_auto = call(
+        "start_auto_events",
+        json!({
+            "id": uv_id,
+            "events": ["conflagration"],
+            "interval_ms": 500,
+            "include_image": false,
+            "max_count": 1
+        }),
+    )
+    .await?;
+    assert_ne!(uv_auto.is_error, Some(true), "{uv_auto:?}");
+    assert_eq!(
+        uv_auto.structured_content.unwrap()["data"]["include_image"],
+        false
+    );
+    assert_ne!(
+        call("stop_auto_events", json!({"id": uv_id}))
+            .await?
+            .is_error,
+        Some(true)
+    );
+
+    assert_ne!(
+        call("delete_device", json!({"id": uv_id})).await?.is_error,
         Some(true)
     );
     assert!(engine.list().await?.is_empty());

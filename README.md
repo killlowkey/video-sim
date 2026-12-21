@@ -49,7 +49,7 @@ cargo run --locked -p videosim
 
 用 `list_streams` 查询活跃流，可按 `id`、`driver` 筛选。它和 `search_devices` 都返回 `items`、`total`、`page`、`page_size`、`total_pages`，从第 1 页开始，默认每页 20 条，最多 200 条。将同一行的 `device_id` 和 `call_id` 传给 `stop_stream`：`{"id":"<device_id>","call_id":"<call_id>"}`。设备保持运行，RTMP 对应通道会离线，可用 `set_channel_online` 恢复。
 
-MCP 支持新增、编辑、删除和批量管理设备。用 `list_sdk_events` 查看 `lib-msvc-new-1216` 的 95 种事件，用 `get_sdk_event_schema` 查询单个事件的字段和图片参数，再用 `simulate_event` 推送事件。`fields` 可覆盖事件字段，`custom_alarmer` 可覆盖报警设备信息。上传本地照片时，由客户端读取 JPEG 并把 Base64 内容传给对应的 `*_image_base64` 参数（单图最大 4 MiB，例如 `panorama_image_base64`）；Web 设备详情的事件模拟面板可直接选图，也可编辑同一套事件字段。
+MCP 支持新增、编辑、删除和批量管理设备。用 `list_sdk_events` 查看 `lib-msvc-new-1216` 的 95 种事件，用 `get_sdk_event_schema` 查询单个事件的字段和图片参数，再用 `simulate_event` 推送事件；宇视设备对应 `list_uniview_events`、`get_uniview_event_schema` 与 `simulate_uniview_event`。`fields` 可覆盖事件字段，`custom_alarmer` 可覆盖报警设备信息。支持图片的事件默认附带按事件场景匹配的内置公有领域实拍照片（全景、目标、人脸、车牌等，素材来源清单见 `crates/sim-proto/assets/events/ATTRIBUTION.md`），也可传 `include_image: false` 关闭附图；上传本地照片时，由客户端读取 JPEG 并把 Base64 内容传给对应的 `*_image_base64` / `image_base64` 参数（ITC 单图最大 4 MiB，宇视单图最大 3 MiB），Web 设备详情的事件模拟面板可直接选图并编辑同一套事件字段。
 
 国标报警使用 `simulate_gb_alarm`，例如 `{"id":"<模拟器设备 ID>","alarm":{"event_type":"motion_detection","channel":1,"priority":2,"description":"门口移动侦测"}}`。工具返回已发送的流水号 `sn`；调用 `get_device_state` 查看 `details.gb_alarms` 里的 `sip_status` 和 `platform_result`。部分平台只回 SIP 状态码。
 

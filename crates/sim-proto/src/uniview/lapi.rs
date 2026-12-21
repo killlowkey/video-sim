@@ -22,9 +22,10 @@ use serde_json::{Map, Value, json};
 use sim_sdk::{DriverError, PlatformSettings};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::interval};
 
-use super::catalog::{self, BuildCtx, Built, EventDef};
+use super::catalog::{self, BuildCtx, Built, EventDef, ImageAttachment};
 use super::events::{Events, Renew, Subscribe};
 use crate::calendar::{days_from_civil, days_in_month};
+use crate::event_images;
 use crate::itc_events::{base64_decode, base64_encode};
 use crate::rtsp::{RtspChannelStatus, md5_hex};
 use crate::{now_unix_ms, runtime};
@@ -94,6 +95,7 @@ pub(super) struct AutoEventStatus {
     pub(super) events: Vec<String>,
     pub(super) interval_ms: u64,
     pub(super) channel: u16,
+    pub(super) include_image: bool,
     pub(super) max_count: u64,
     pub(super) sent_count: u64,
 }
@@ -106,6 +108,7 @@ impl Default for AutoEventStatus {
             events: Vec::new(),
             interval_ms: 3000,
             channel: 0,
+            include_image: true,
             max_count: 0,
             sent_count: 0,
         }
@@ -805,6 +808,7 @@ impl Lapi {
             return Err(DriverError::Invalid("事件列表不能为空".into()));
         }
         let max_count = input.max_count.unwrap_or(0);
+        let include_image = input.include_image.unwrap_or(true);
 
         let mut worker_slot = self.auto_event_worker.lock().unwrap();
         let generation = self.auto_event_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -818,6 +822,7 @@ impl Lapi {
             events: events.clone(),
             interval_ms,
             channel,
+            include_image,
             max_count,
             sent_count: 0,
         };
@@ -845,6 +850,7 @@ impl Lapi {
                         let params = json!({
                             "event_type": ev_key,
                             "channel": ch,
+                            "include_image": include_image,
                         });
                         if let Ok(built) = state.trigger_event(&params) {
                             let _ = state.send_built_with_source(&built, ch, "auto").await;
@@ -908,8 +914,9 @@ impl Lapi {
                 ));
             }
         };
-        let include_image = input.include_image.unwrap_or(true);
-        let image = if include_image {
+        let supports_image = catalog::supports_image(def);
+        let include_image = input.include_image.unwrap_or(true) && supports_image;
+        let custom_image = if include_image {
             match input
                 .image_base64
                 .as_deref()
@@ -925,10 +932,17 @@ impl Lapi {
                             catalog::MAX_IMAGE_BYTES
                         )));
                     }
-                    Some((base64_encode(&decoded), decoded.len()))
+                    let (width, height) =
+                        event_images::jpeg_dimensions(&decoded).unwrap_or((320, 180));
+                    Some((base64_encode(&decoded), decoded.len(), width, height))
                 }
                 None => None,
             }
+        } else {
+            None
+        };
+        let scene = if supports_image {
+            event_images::for_uniview_event(def.key)
         } else {
             None
         };
@@ -945,7 +959,16 @@ impl Lapi {
             now,
             seq,
             related_id,
-            image: image.as_ref().map(|(b64, len)| (b64.as_str(), *len)),
+            include_image,
+            custom_image: custom_image
+                .as_ref()
+                .map(|(b64, len, width, height)| ImageAttachment {
+                    b64: b64.as_str(),
+                    len: *len,
+                    width: *width,
+                    height: *height,
+                }),
+            scene,
         };
         Ok(catalog::build(def, &ctx, &overrides))
     }
@@ -1152,6 +1175,7 @@ pub(super) struct StartAutoEventsInput {
     events: Option<Vec<String>>,
     interval_ms: Option<u64>,
     channel: Option<u16>,
+    include_image: Option<bool>,
     max_count: Option<u64>,
 }
 
