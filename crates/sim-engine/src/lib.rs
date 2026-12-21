@@ -5,12 +5,14 @@ use sim_sdk::{
     CreateDevice, DeviceInstance, DeviceSpec, DeviceWithState, DriverDescriptor, DriverError,
     DriverRegistry, PagedDevices, RuntimeSnapshot, UpdateDevice,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 const MAX_RUNNING: usize = 256;
 pub const MAX_DEVICES: usize = 2000;
+const BATCH_START_CONCURRENCY: usize = 64;
 const RUNNING_DEVICES_KEY: &str = "running_devices";
 const CHANNEL_ONLINE_KEY: &str = "channel_online";
 
@@ -47,6 +49,9 @@ pub struct Engine {
     registry: DriverRegistry,
     repo: Repository,
     lifecycle: Mutex<Lifecycle>,
+    /// Tracks devices currently starting/stopping outside the `lifecycle` lock.
+    /// Guarded by a sync mutex that is never held across `.await` so Drop cleans up on cancellation.
+    transitions: Arc<std::sync::Mutex<Transitions>>,
 }
 
 #[derive(Default)]
@@ -54,6 +59,79 @@ struct Lifecycle {
     closing: bool,
     running: Instances,
     channel_online: Option<BTreeMap<String, Vec<bool>>>,
+}
+
+#[derive(Default)]
+struct Transitions {
+    starting: HashSet<String>,
+    stopping: HashSet<String>,
+}
+
+impl Transitions {
+    fn is_busy(&self, id: &str) -> bool {
+        self.starting.contains(id) || self.stopping.contains(id)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TransitionKind {
+    Starting,
+    Stopping,
+}
+
+struct TransitionGuard {
+    state: Arc<std::sync::Mutex<Transitions>>,
+    kind: TransitionKind,
+    ids: HashSet<String>,
+}
+
+impl TransitionGuard {
+    fn new(state: &Arc<std::sync::Mutex<Transitions>>, kind: TransitionKind) -> Self {
+        Self {
+            state: Arc::clone(state),
+            kind,
+            ids: HashSet::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, id: &str) -> bool {
+        let mut t = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if t.is_busy(id) {
+            return false;
+        }
+        match self.kind {
+            TransitionKind::Starting => t.starting.insert(id.to_owned()),
+            TransitionKind::Stopping => t.stopping.insert(id.to_owned()),
+        };
+        self.ids.insert(id.to_owned());
+        true
+    }
+
+    fn release(&mut self, id: &str) {
+        if self.ids.remove(id) {
+            let mut t = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match self.kind {
+                TransitionKind::Starting => t.starting.remove(id),
+                TransitionKind::Stopping => t.stopping.remove(id),
+            };
+        }
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut t = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let set = match self.kind {
+            TransitionKind::Starting => &mut t.starting,
+            TransitionKind::Stopping => &mut t.stopping,
+        };
+        for id in self.ids.drain() {
+            set.remove(&id);
+        }
+    }
 }
 
 fn normalized_status(raw: &str) -> &'static str {
@@ -70,7 +148,23 @@ impl Engine {
             registry,
             repo,
             lifecycle: Mutex::new(Lifecycle::default()),
+            transitions: Arc::new(std::sync::Mutex::new(Transitions::default())),
         }
+    }
+
+    fn is_transitioning(&self, id: &str) -> bool {
+        self.transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_busy(id)
+    }
+
+    fn starting_count(&self) -> usize {
+        self.transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .starting
+            .len()
     }
 
     pub fn drivers(&self) -> Vec<DriverDescriptor> {
@@ -292,14 +386,19 @@ impl Engine {
                 .collect()
         };
 
+        if action == "start" {
+            return Ok(self.start_many(targets).await);
+        }
+        if action == "stop" {
+            return Ok(self.stop_many(targets).await);
+        }
+
         let mut succeeded = 0usize;
         let mut failed = Vec::new();
         let fault_params = req.params.unwrap_or_else(|| json!({}));
 
         for dev in targets {
             let outcome = match action.as_str() {
-                "start" => self.start(&dev.id).await.map(|_| ()),
-                "stop" => self.stop(&dev.id).await.map(|_| ()),
                 "delete" => self.delete(&dev.id).await,
                 "set_fault_profile" => self
                     .action(&dev.id, "set_fault_profile", fault_params.clone())
@@ -318,6 +417,346 @@ impl Engine {
         }
 
         Ok(BatchResult { succeeded, failed })
+    }
+
+    async fn stop_many(&self, targets: Vec<DeviceSpec>) -> BatchResult {
+        let mut succeeded = 0usize;
+        let mut failed = Vec::new();
+        let mut to_stop: Vec<(DeviceSpec, Arc<dyn DeviceInstance>)> = Vec::new();
+        let mut guard = TransitionGuard::new(&self.transitions, TransitionKind::Stopping);
+
+        {
+            let mut lifecycle = self.lifecycle.lock().await;
+            for dev in targets {
+                if self.is_transitioning(&dev.id) {
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("设备正在启停中，请稍候").to_string(),
+                    });
+                    continue;
+                }
+                if let Some(instance) = lifecycle.running.remove(&dev.id) {
+                    guard.try_acquire(&dev.id);
+                    to_stop.push((dev, instance));
+                } else {
+                    succeeded += 1;
+                }
+            }
+            if !to_stop.is_empty() {
+                self.persist_running_ids(&lifecycle.running).await;
+            }
+        }
+
+        if to_stop.is_empty() {
+            return BatchResult { succeeded, failed };
+        }
+
+        let mut set = JoinSet::new();
+        for (dev, instance) in to_stop {
+            set.spawn(async move {
+                let snap = instance.snapshot().await;
+                let online = extract_channel_online(&snap);
+                let res = instance.stop().await;
+                (dev, online, res)
+            });
+        }
+
+        let mut online_updates = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((dev, online, res)) => {
+                    guard.release(&dev.id);
+                    if let Some(states) = online {
+                        online_updates.push((dev.id.clone(), states));
+                    }
+                    match res {
+                        Ok(()) => succeeded += 1,
+                        Err(err) => failed.push(BatchFailure {
+                            id: dev.id,
+                            name: dev.name,
+                            error: err.to_string(),
+                        }),
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "batch stop task panicked or was cancelled");
+                }
+            }
+        }
+
+        if !online_updates.is_empty() {
+            let mut lifecycle = self.lifecycle.lock().await;
+            self.apply_channel_online_updates(&mut lifecycle, online_updates)
+                .await;
+        }
+
+        BatchResult { succeeded, failed }
+    }
+
+    async fn start_many(&self, targets: Vec<DeviceSpec>) -> BatchResult {
+        let mut succeeded = 0usize;
+        let mut failed = Vec::new();
+        let mut already_present: Vec<(DeviceSpec, Arc<dyn DeviceInstance>)> = Vec::new();
+        let mut candidates: Vec<DeviceSpec> = Vec::new();
+
+        {
+            let lifecycle = self.lifecycle.lock().await;
+            if lifecycle.closing {
+                for dev in targets {
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("服务正在停止").to_string(),
+                    });
+                }
+                return BatchResult { succeeded, failed };
+            }
+            for dev in targets {
+                if self.is_transitioning(&dev.id) {
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("设备正在启停中，请稍候").to_string(),
+                    });
+                    continue;
+                }
+                if let Some(instance) = lifecycle.running.get(&dev.id) {
+                    already_present.push((dev, Arc::clone(instance)));
+                } else {
+                    candidates.push(dev);
+                }
+            }
+        }
+
+        let mut zombies = Vec::new();
+        if !already_present.is_empty() {
+            let mut snap_set = JoinSet::new();
+            for (dev, instance) in already_present {
+                snap_set.spawn(async move {
+                    let snap = instance.snapshot().await;
+                    (dev, instance, snap)
+                });
+            }
+            while let Some(joined) = snap_set.join_next().await {
+                if let Ok((dev, instance, snap)) = joined {
+                    if normalized_status(&snap.status) != "stopped" {
+                        succeeded += 1;
+                    } else {
+                        zombies.push((dev, instance, extract_channel_online(&snap)));
+                    }
+                }
+            }
+        }
+
+        let mut running_dirty = false;
+        if !zombies.is_empty() {
+            let mut zombie_guard =
+                TransitionGuard::new(&self.transitions, TransitionKind::Stopping);
+            let mut stale_to_stop = Vec::new();
+            let mut zombie_online = Vec::new();
+            {
+                let mut lifecycle = self.lifecycle.lock().await;
+                for (dev, instance, online) in zombies {
+                    if self.is_transitioning(&dev.id) {
+                        failed.push(BatchFailure {
+                            id: dev.id,
+                            name: dev.name,
+                            error: Error::Conflict("设备正在启停中，请稍候").to_string(),
+                        });
+                        continue;
+                    }
+                    let removed = if lifecycle
+                        .running
+                        .get(&dev.id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &instance))
+                    {
+                        lifecycle.running.remove(&dev.id)
+                    } else {
+                        None
+                    };
+                    if let Some(stale) = removed {
+                        zombie_guard.try_acquire(&dev.id);
+                        running_dirty = true;
+                        if let Some(states) = online {
+                            zombie_online.push((dev.id.clone(), states));
+                        }
+                        stale_to_stop.push((dev, stale));
+                    } else {
+                        candidates.push(dev);
+                    }
+                }
+                if !zombie_online.is_empty() {
+                    self.apply_channel_online_updates(&mut lifecycle, zombie_online)
+                        .await;
+                }
+            }
+
+            let mut stop_set = JoinSet::new();
+            for (dev, stale) in stale_to_stop {
+                stop_set.spawn(async move {
+                    if let Err(err) = stale.stop().await {
+                        tracing::warn!(id = %dev.id, %err, "failed to clean up stopped zombie instance before restart");
+                    }
+                    dev
+                });
+            }
+            while let Some(joined) = stop_set.join_next().await {
+                if let Ok(dev) = joined {
+                    zombie_guard.release(&dev.id);
+                    candidates.push(dev);
+                }
+            }
+        }
+
+        let mut start_guard = TransitionGuard::new(&self.transitions, TransitionKind::Starting);
+        let mut to_start = Vec::new();
+        {
+            let mut lifecycle = self.lifecycle.lock().await;
+            if lifecycle.closing {
+                for dev in candidates {
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("服务正在停止").to_string(),
+                    });
+                }
+                if running_dirty {
+                    self.persist_running_ids(&lifecycle.running).await;
+                }
+                return BatchResult { succeeded, failed };
+            }
+            let online_map = self.channel_online_map(&mut lifecycle).await.ok().cloned();
+            for dev in candidates {
+                if lifecycle.running.contains_key(&dev.id) {
+                    succeeded += 1;
+                    continue;
+                }
+                if !start_guard.try_acquire(&dev.id) {
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("设备正在启停中，请稍候").to_string(),
+                    });
+                    continue;
+                }
+                if lifecycle.running.len() + self.starting_count() > MAX_RUNNING {
+                    start_guard.release(&dev.id);
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: Error::Conflict("已达到运行设备数量上限").to_string(),
+                    });
+                    continue;
+                }
+                let Some(driver) = self.registry.get(&dev.driver) else {
+                    start_guard.release(&dev.id);
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: DriverError::Unsupported("设备驱动当前不可用".into()).to_string(),
+                    });
+                    continue;
+                };
+                let saved_online = online_map
+                    .as_ref()
+                    .and_then(|map| map.get(&dev.id).cloned());
+                to_start.push((dev, Arc::clone(driver), saved_online));
+            }
+        }
+
+        let sem = Arc::new(Semaphore::new(BATCH_START_CONCURRENCY));
+        let mut start_set = JoinSet::new();
+        for (dev, driver, saved_online) in to_start {
+            let sem = Arc::clone(&sem);
+            start_set.spawn(async move {
+                let Ok(permit) = sem.acquire_owned().await else {
+                    return (dev, Err(DriverError::Runtime("启动任务已取消".into())));
+                };
+                let started = driver
+                    .start_with_channel_online(dev.clone(), saved_online.as_deref())
+                    .await;
+                let outcome = match started {
+                    Ok(instance) => {
+                        let pinned =
+                            merge_pinned_config(&dev.config, instance.resolved_config_patch());
+                        let snap = instance.snapshot().await;
+                        let instance: Arc<dyn DeviceInstance> = Arc::from(instance);
+                        Ok((instance, snap, pinned))
+                    }
+                    Err(err) => Err(err),
+                };
+                drop(permit);
+                (dev, outcome)
+            });
+        }
+
+        let mut pinned_updates = Vec::new();
+        let mut online_updates = Vec::new();
+        while let Some(joined) = start_set.join_next().await {
+            let Ok((dev, outcome)) = joined else {
+                tracing::warn!("batch start task panicked or was cancelled");
+                continue;
+            };
+            match outcome {
+                Ok((instance, snap, pinned)) => {
+                    let closing = {
+                        let mut lifecycle = self.lifecycle.lock().await;
+                        if lifecycle.closing {
+                            true
+                        } else {
+                            if let Some(states) = extract_channel_online(&snap) {
+                                online_updates.push((dev.id.clone(), states));
+                            }
+                            lifecycle
+                                .running
+                                .insert(dev.id.clone(), Arc::clone(&instance));
+                            running_dirty = true;
+                            false
+                        }
+                    };
+                    start_guard.release(&dev.id);
+                    if closing {
+                        let _ = instance.stop().await;
+                        failed.push(BatchFailure {
+                            id: dev.id,
+                            name: dev.name,
+                            error: Error::Conflict("服务正在停止").to_string(),
+                        });
+                    } else {
+                        if let Some(pinned_cfg) = pinned {
+                            pinned_updates.push((dev.id, dev.name, pinned_cfg));
+                        }
+                        succeeded += 1;
+                    }
+                }
+                Err(err) => {
+                    start_guard.release(&dev.id);
+                    failed.push(BatchFailure {
+                        id: dev.id,
+                        name: dev.name,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        for (id, name, pinned_cfg) in pinned_updates {
+            let _ = self.repo.update(&id, name, pinned_cfg).await;
+        }
+
+        if running_dirty || !online_updates.is_empty() {
+            let mut lifecycle = self.lifecycle.lock().await;
+            if !online_updates.is_empty() {
+                self.apply_channel_online_updates(&mut lifecycle, online_updates)
+                    .await;
+            }
+            if running_dirty {
+                self.persist_running_ids(&lifecycle.running).await;
+            }
+        }
+
+        BatchResult { succeeded, failed }
     }
 
     pub fn validate_create_input(
@@ -510,20 +949,12 @@ impl Engine {
             }
         }
 
-        let mut started = 0usize;
-        let mut failed = Vec::new();
-        if req.auto_start {
-            for dev in &created {
-                match self.start(&dev.id).await {
-                    Ok(_) => started += 1,
-                    Err(err) => failed.push(BatchFailure {
-                        id: dev.id.clone(),
-                        name: dev.name.clone(),
-                        error: err.to_string(),
-                    }),
-                }
-            }
-        }
+        let (started, failed) = if req.auto_start {
+            let res = self.start_many(created.clone()).await;
+            (res.succeeded, res.failed)
+        } else {
+            (0, Vec::new())
+        };
 
         Ok(BulkCreateResult {
             created,
@@ -553,6 +984,9 @@ impl Engine {
         let mut lifecycle = self.lifecycle.lock().await;
         if lifecycle.closing {
             return Err(Error::Conflict("服务正在停止"));
+        }
+        if self.is_transitioning(id) {
+            return Err(Error::Conflict("设备正在启停中，请稍候"));
         }
         let existing = self.repo.get(id).await?.ok_or(Error::Missing)?;
         let next_name = match input.name {
@@ -617,6 +1051,9 @@ impl Engine {
         if lifecycle.closing {
             return Err(Error::Conflict("服务正在停止"));
         }
+        if self.is_transitioning(id) {
+            return Err(Error::Conflict("设备正在启停中，请稍候"));
+        }
         if let Some(instance) = lifecycle.running.get(id) {
             let snap = instance.snapshot().await;
             if normalized_status(&snap.status) != "stopped" {
@@ -632,7 +1069,7 @@ impl Engine {
                 self.persist_running_ids(&lifecycle.running).await;
             }
         }
-        if lifecycle.running.len() >= MAX_RUNNING {
+        if lifecycle.running.len() + self.starting_count() >= MAX_RUNNING {
             return Err(Error::Conflict("已达到运行设备数量上限"));
         }
         let spec = self.repo.get(id).await?.ok_or(Error::Missing)?;
@@ -669,19 +1106,30 @@ impl Engine {
             return (0, 0);
         }
         let total = saved.len();
-        let mut restored = 0usize;
+        let all_devices = match self.repo.list().await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(%err, "failed to list devices during startup restore");
+                return (0, 0);
+            }
+        };
+        let by_id: HashMap<String, DeviceSpec> = all_devices
+            .into_iter()
+            .map(|dev| (dev.id.clone(), dev))
+            .collect();
+        let mut targets = Vec::with_capacity(saved.len());
         for id in &saved {
-            match self.start_inner(id, false).await {
-                Ok(_) => restored += 1,
-                Err(Error::Missing) => {
-                    tracing::debug!(%id, "skipping deleted device during startup restore");
-                }
-                Err(err) => {
-                    tracing::warn!(%id, %err, "failed to restore previously running device");
-                }
+            match by_id.get(id) {
+                Some(spec) => targets.push(spec.clone()),
+                None => tracing::debug!(%id, "skipping deleted device during startup restore"),
             }
         }
-        {
+        let batch = self.start_many(targets).await;
+        for failure in &batch.failed {
+            tracing::warn!(id = %failure.id, err = %failure.error, "failed to restore previously running device");
+        }
+        let restored = batch.succeeded;
+        if restored != total {
             let lifecycle = self.lifecycle.lock().await;
             self.persist_running_ids(&lifecycle.running).await;
         }
@@ -727,6 +1175,35 @@ impl Engine {
         }
     }
 
+    async fn apply_channel_online_updates(
+        &self,
+        lifecycle: &mut Lifecycle,
+        updates: Vec<(String, Vec<bool>)>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let map = match self.channel_online_map(lifecycle).await {
+            Ok(map) => map,
+            Err(err) => {
+                tracing::warn!(%err, "failed to read saved channel online states; skipping sync");
+                return;
+            }
+        };
+        let mut changed = false;
+        for (id, states) in updates {
+            if states.iter().all(|&online| online) {
+                changed |= map.remove(&id).is_some();
+            } else if map.get(&id) != Some(&states) {
+                map.insert(id, states);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_channel_online_map(map).await;
+        }
+    }
+
     async fn sync_channel_online(
         &self,
         lifecycle: &mut Lifecycle,
@@ -736,24 +1213,8 @@ impl Engine {
         let Some(states) = extract_channel_online(snapshot) else {
             return;
         };
-        let map = match self.channel_online_map(lifecycle).await {
-            Ok(map) => map,
-            Err(err) => {
-                tracing::warn!(%err, "failed to read saved channel online states; skipping sync");
-                return;
-            }
-        };
-        let changed = if states.iter().all(|&online| online) {
-            map.remove(id).is_some()
-        } else if map.get(id) != Some(&states) {
-            map.insert(id.to_owned(), states);
-            true
-        } else {
-            false
-        };
-        if changed {
-            self.persist_channel_online_map(map).await;
-        }
+        self.apply_channel_online_updates(lifecycle, vec![(id.to_owned(), states)])
+            .await;
     }
 
     async fn remove_channel_online(&self, lifecycle: &mut Lifecycle, id: &str) {
@@ -783,6 +1244,9 @@ impl Engine {
 
     pub async fn stop(&self, id: &str) -> Result<RuntimeSnapshot, Error> {
         let mut lifecycle = self.lifecycle.lock().await;
+        if self.is_transitioning(id) {
+            return Err(Error::Conflict("设备正在启停中，请稍候"));
+        }
         self.repo.get(id).await?.ok_or(Error::Missing)?;
         if let Some(instance) = lifecycle.running.get(id) {
             let snap = instance.snapshot().await;
@@ -825,6 +1289,9 @@ impl Engine {
 
     pub async fn delete(&self, id: &str) -> Result<(), Error> {
         let mut lifecycle = self.lifecycle.lock().await;
+        if self.is_transitioning(id) {
+            return Err(Error::Conflict("设备正在启停中，请稍候"));
+        }
         let was_running = lifecycle.running.contains_key(id);
         let stop_res = stop_instance(&mut lifecycle.running, id).await;
         if was_running {
@@ -881,38 +1348,39 @@ impl Engine {
     pub async fn shutdown(&self) {
         let mut lifecycle = self.lifecycle.lock().await;
         lifecycle.closing = true;
-        let mut snapshots = Vec::with_capacity(lifecycle.running.len());
-        for (id, instance) in &lifecycle.running {
-            if let Some(states) = extract_channel_online(&instance.snapshot().await) {
-                snapshots.push((id.clone(), states));
+        let drained: Vec<(String, Arc<dyn DeviceInstance>)> = lifecycle.running.drain().collect();
+        drop(lifecycle);
+
+        let mut snapshots = Vec::with_capacity(drained.len());
+        let mut snap_set = JoinSet::new();
+        for (id, instance) in &drained {
+            let id = id.clone();
+            let instance = Arc::clone(instance);
+            snap_set.spawn(async move {
+                let online = extract_channel_online(&instance.snapshot().await);
+                (id, online)
+            });
+        }
+        while let Some(joined) = snap_set.join_next().await {
+            if let Ok((id, Some(states))) = joined {
+                snapshots.push((id, states));
             }
         }
         if !snapshots.is_empty() {
-            match self.channel_online_map(&mut lifecycle).await {
-                Ok(map) => {
-                    let mut changed = false;
-                    for (id, states) in snapshots {
-                        if states.iter().all(|&online| online) {
-                            changed |= map.remove(&id).is_some();
-                        } else if map.get(&id) != Some(&states) {
-                            map.insert(id, states);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.persist_channel_online_map(map).await;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "failed to read saved channel online states during shutdown");
-                }
-            }
+            let mut lifecycle = self.lifecycle.lock().await;
+            self.apply_channel_online_updates(&mut lifecycle, snapshots)
+                .await;
         }
-        for (id, instance) in lifecycle.running.drain() {
-            if let Err(err) = instance.stop().await {
-                tracing::warn!(%id, %err, "device shutdown failed");
-            }
+
+        let mut stop_set = JoinSet::new();
+        for (id, instance) in drained {
+            stop_set.spawn(async move {
+                if let Err(err) = instance.stop().await {
+                    tracing::warn!(%id, %err, "device shutdown failed");
+                }
+            });
         }
+        while stop_set.join_next().await.is_some() {}
     }
 }
 
@@ -1495,5 +1963,223 @@ mod tests {
         assert_eq!(del.succeeded, 205);
         assert!(del.failed.is_empty());
         assert_eq!(engine.list().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn batch_start_and_stop_run_concurrently_without_blocking_snapshots() {
+        use sim_sdk::{ProtocolDriver, async_trait};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use tokio::sync::Notify;
+
+        struct SlowDriver {
+            delay: Duration,
+            stop_entered: Arc<Notify>,
+            stop_release: Arc<Notify>,
+            gate_stop: Arc<AtomicBool>,
+        }
+
+        struct SlowInstance {
+            delay: Duration,
+            stop_entered: Arc<Notify>,
+            stop_release: Arc<Notify>,
+            gate_stop: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl ProtocolDriver for SlowDriver {
+            fn descriptor(&self) -> DriverDescriptor {
+                DriverDescriptor {
+                    id: "slow_batch".into(),
+                    name: "SlowBatch".into(),
+                    description: "test".into(),
+                    config_schema: json!({"type": "object"}),
+                    actions: vec![],
+                }
+            }
+
+            fn validate(&self, _config: &Value) -> Result<(), DriverError> {
+                Ok(())
+            }
+
+            async fn start(
+                &self,
+                _spec: DeviceSpec,
+            ) -> Result<Box<dyn DeviceInstance>, DriverError> {
+                tokio::time::sleep(self.delay).await;
+                Ok(Box::new(SlowInstance {
+                    delay: self.delay,
+                    stop_entered: Arc::clone(&self.stop_entered),
+                    stop_release: Arc::clone(&self.stop_release),
+                    gate_stop: Arc::clone(&self.gate_stop),
+                }))
+            }
+        }
+
+        #[async_trait]
+        impl DeviceInstance for SlowInstance {
+            async fn snapshot(&self) -> RuntimeSnapshot {
+                RuntimeSnapshot {
+                    status: "running".into(),
+                    details: json!({"channel_online": [true, false]}),
+                }
+            }
+
+            async fn action(&self, _action: &str, _params: Value) -> Result<Value, DriverError> {
+                Ok(json!({}))
+            }
+
+            async fn stop(&self) -> Result<(), DriverError> {
+                if self.gate_stop.load(Ordering::SeqCst) {
+                    self.stop_entered.notify_one();
+                    self.stop_release.notified().await;
+                } else {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(())
+            }
+        }
+
+        let delay = Duration::from_millis(120);
+        let stop_entered = Arc::new(Notify::new());
+        let stop_release = Arc::new(Notify::new());
+        let gate_stop = Arc::new(AtomicBool::new(false));
+        let mut registry = DriverRegistry::default();
+        registry
+            .register(Arc::new(SlowDriver {
+                delay,
+                stop_entered: Arc::clone(&stop_entered),
+                stop_release: Arc::clone(&stop_release),
+                gate_stop: Arc::clone(&gate_stop),
+            }))
+            .unwrap();
+        let repo = Repository::in_memory().await.unwrap();
+        let engine = Arc::new(Engine::new(registry, repo.clone()));
+
+        let created = engine
+            .bulk_create(BulkCreateDevicesRequest {
+                name_prefix: "slow".into(),
+                driver: "slow_batch".into(),
+                count: 8,
+                start_index: 1,
+                port_step: 0,
+                auto_start: false,
+                config: json!({}),
+            })
+            .await
+            .unwrap()
+            .created;
+        let ids: Vec<String> = created.iter().map(|d| d.id.clone()).collect();
+
+        // 8 * 120ms = 960ms if sequential; concurrent must finish far below 600ms.
+        let t0 = Instant::now();
+        let start_res = engine
+            .batch(BatchDevicesRequest {
+                action: "start".into(),
+                ids: ids.clone(),
+                all: false,
+                driver: None,
+                status: None,
+                q: None,
+                params: None,
+            })
+            .await
+            .unwrap();
+        let start_elapsed = t0.elapsed();
+        assert_eq!(start_res.succeeded, 8);
+        assert!(start_res.failed.is_empty());
+        assert!(
+            start_elapsed < Duration::from_millis(600),
+            "batch start took {start_elapsed:?}, expected concurrent execution"
+        );
+
+        let saved_running: Vec<String> = serde_json::from_value(
+            repo.get_setting(RUNNING_DEVICES_KEY)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_running.len(), 8);
+
+        let saved_online: BTreeMap<String, Vec<bool>> =
+            serde_json::from_value(repo.get_setting(CHANNEL_ONLINE_KEY).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(saved_online.len(), 8);
+
+        // Concurrent batch stop
+        let t1 = Instant::now();
+        let stop_res = engine
+            .batch(BatchDevicesRequest {
+                action: "stop".into(),
+                ids: ids.clone(),
+                all: false,
+                driver: None,
+                status: None,
+                q: None,
+                params: None,
+            })
+            .await
+            .unwrap();
+        let stop_elapsed = t1.elapsed();
+        assert_eq!(stop_res.succeeded, 8);
+        assert!(stop_res.failed.is_empty());
+        assert!(
+            stop_elapsed < Duration::from_millis(600),
+            "batch stop took {stop_elapsed:?}, expected concurrent execution"
+        );
+
+        let saved_running: Vec<String> = serde_json::from_value(
+            repo.get_setting(RUNNING_DEVICES_KEY)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(saved_running.is_empty());
+
+        // Start one device and verify snapshot/list stay responsive and conflicting start is rejected during stop.
+        let one_id = ids[0].clone();
+        engine.start(&one_id).await.unwrap();
+        gate_stop.store(true, Ordering::SeqCst);
+
+        let stop_engine = Arc::clone(&engine);
+        let stop_id = one_id.clone();
+        let stop_task = tokio::spawn(async move {
+            stop_engine
+                .batch(BatchDevicesRequest {
+                    action: "stop".into(),
+                    ids: vec![stop_id],
+                    all: false,
+                    driver: None,
+                    status: None,
+                    q: None,
+                    params: None,
+                })
+                .await
+        });
+
+        stop_entered.notified().await;
+
+        let snap = tokio::time::timeout(Duration::from_secs(2), engine.snapshot(&one_id))
+            .await
+            .expect("snapshot must not block while batch stop is running")
+            .unwrap();
+        assert_eq!(snap.status, "stopped");
+
+        assert!(matches!(
+            engine.start(&one_id).await,
+            Err(Error::Conflict(_))
+        ));
+
+        stop_release.notify_one();
+        let res = stop_task.await.unwrap().unwrap();
+        assert_eq!(res.succeeded, 1);
+        assert!(res.failed.is_empty());
+
+        // Restarting after stop completes must succeed.
+        assert_eq!(engine.start(&one_id).await.unwrap().status, "running");
+        gate_stop.store(false, Ordering::SeqCst);
+        engine.shutdown().await;
     }
 }
