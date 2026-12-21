@@ -301,6 +301,7 @@ export interface UniviewEventCatalog {
   catalog_version: string
   total_events: number
   categories: Array<{ id: string; label: string }>
+  scenarios?: Array<{ id: string; label: string }>
   events: UniviewEventDef[]
   schemas: Record<string, UniviewPayloadSchema>
   alarm_types: string[]
@@ -317,6 +318,7 @@ export interface UniviewEventRecord {
   failed: number
   timestamp_ms: number
   has_image: boolean
+  source?: 'manual' | 'burst' | 'auto' | string
   payload_preview?: unknown
 }
 

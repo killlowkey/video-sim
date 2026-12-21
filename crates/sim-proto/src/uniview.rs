@@ -30,6 +30,9 @@ use crate::{Worker, bind_tcp_v4, config, runtime};
 
 const MAX_CHANNELS: u16 = 64;
 const TRIGGER_EVENT: &str = "trigger_uniview_event";
+const START_AUTO_EVENTS: &str = "start_auto_events";
+const STOP_AUTO_EVENTS: &str = "stop_auto_events";
+const CLEAR_EVENT_HISTORY: &str = "clear_event_history";
 
 /// LiteAPI 6.4 event catalog for Web UI, REST API and MCP tools.
 pub fn uniview_event_catalog() -> Value {
@@ -146,8 +149,41 @@ impl ProtocolDriver for UniviewDriver {
                                 "description":"事件 key、通知路径或 AlarmType，如 alarm / hat_detection / cross_line / people_count_area"},
                             "channel":{"type":"integer", "minimum":1, "maximum":MAX_CHANNELS, "default":1},
                             "fields":{"type":"object", "title":"事件字段（JSON 对象）"},
-                            "image_base64":{"type":"string", "title":"抓拍图 Base64（可选）"}
+                            "image_base64":{"type":"string", "title":"抓拍图 Base64（可选）"},
+                            "include_image":{"type":"boolean", "title":"附带抓拍图", "default":true},
+                            "count":{"type":"integer", "title":"连发次数", "minimum":1, "maximum":50, "default":1},
+                            "interval_ms":{"type":"integer", "title":"连发间隔（ms）", "minimum":0, "maximum":5000, "default":0}
                         }
+                    }),
+                },
+                ActionDescriptor {
+                    id: START_AUTO_EVENTS.into(),
+                    description: "启动后台定时自动事件模拟（支持场景剧本、自定义事件池、单/多通道轮询与间隔控制）。".into(),
+                    input_schema: json!({
+                        "type":"object", "additionalProperties":false,
+                        "properties": {
+                            "scenario":{"type":"string", "title":"场景剧本", "default":"security"},
+                            "events":{"type":"array", "items":{"type":"string"}, "title":"自定义事件列表"},
+                            "interval_ms":{"type":"integer", "title":"推送间隔（ms）", "minimum":500, "maximum":300000, "default":3000},
+                            "channel":{"type":"integer", "title":"通道号（0 为全通道轮询）", "minimum":0, "maximum":MAX_CHANNELS, "default":0},
+                            "max_count":{"type":"integer", "title":"发送上限（0 为持续）", "minimum":0, "default":0}
+                        }
+                    }),
+                },
+                ActionDescriptor {
+                    id: STOP_AUTO_EVENTS.into(),
+                    description: "停止后台定时自动事件模拟。".into(),
+                    input_schema: json!({
+                        "type":"object", "additionalProperties":false,
+                        "properties": {}
+                    }),
+                },
+                ActionDescriptor {
+                    id: CLEAR_EVENT_HISTORY.into(),
+                    description: "清空当前设备的模拟事件历史记录。".into(),
+                    input_schema: json!({
+                        "type":"object", "additionalProperties":false,
+                        "properties": {}
                     }),
                 },
             ],
@@ -292,6 +328,7 @@ impl DeviceInstance for UniviewInstance {
                 "username": self.username,
                 "event_subscriptions": subscribers.len(),
                 "events_sent": self.state.events_sent.load(Ordering::Relaxed),
+                "auto_event": if stopped { json!({"enabled": false}) } else { json!(self.state.auto_event_status()) },
                 "recent_events": if stopped { vec![] } else { self.state.recent_events() },
                 "streaming": !streams.is_empty(), "active_streams": streams.len(), "streams": streams,
                 "connection_count": connections.len(), "connections": connections
@@ -304,15 +341,58 @@ impl DeviceInstance for UniviewInstance {
             TOGGLE_CHANNEL_STATUS => self.rtsp.toggle_channel_status(&params),
             "switch_media" => apply_switch_media_action(&self.rtsp.router, &params),
             TRIGGER_EVENT => {
-                let built = self.state.trigger_event(&params)?;
+                let count = params
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 50) as usize;
+                let interval_ms = params
+                    .get("interval_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(5000);
+                let source = if count > 1 { "burst" } else { "manual" };
                 let channel = params.get("channel").and_then(Value::as_u64).unwrap_or(1) as u16;
-                self.state.send_built(&built, channel).await
+                let mut total_delivered = 0u64;
+                let mut total_failed = 0u64;
+                let mut last_result = Value::Null;
+                for i in 0..count {
+                    if i > 0 && interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+                    }
+                    let built = self.state.trigger_event(&params)?;
+                    let res = self
+                        .state
+                        .send_built_with_source(&built, channel, source)
+                        .await?;
+                    total_delivered += res["delivered"].as_u64().unwrap_or(0);
+                    total_failed += res["failed"].as_u64().unwrap_or(0);
+                    last_result = res;
+                }
+                if count > 1
+                    && let Some(obj) = last_result.as_object_mut()
+                {
+                    obj.insert("burst_count".into(), json!(count));
+                    obj.insert("total_delivered".into(), json!(total_delivered));
+                    obj.insert("total_failed".into(), json!(total_failed));
+                }
+                Ok(last_result)
+            }
+            START_AUTO_EVENTS => {
+                let input: lapi::StartAutoEventsInput = config(&params)?;
+                Ok(json!(self.state.start_auto_events(input)?))
+            }
+            STOP_AUTO_EVENTS => Ok(json!(self.state.stop_auto_events())),
+            CLEAR_EVENT_HISTORY => {
+                self.state.clear_event_history();
+                Ok(json!({ "cleared": true }))
             }
             _ => Err(DriverError::Unsupported(action.into())),
         }
     }
 
     async fn stop(&self) -> Result<(), DriverError> {
+        self.state.stop_auto_events();
         let (http, rtsp) = tokio::join!(self.worker.stop(), self.rtsp.stop());
         http.and(rtsp)
     }
@@ -323,5 +403,11 @@ impl DeviceInstance for UniviewInstance {
 
     fn resolved_config_patch(&self) -> Option<Value> {
         Some(json!({"port": self.state.port, "rtsp_port": self.rtsp.port}))
+    }
+}
+
+impl Drop for UniviewInstance {
+    fn drop(&mut self) {
+        self.state.stop_auto_events();
     }
 }

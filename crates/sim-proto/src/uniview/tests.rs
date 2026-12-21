@@ -812,5 +812,65 @@ async fn lapi_event_catalog_and_payload_consistency() {
     assert_eq!(snap2["recent_events"][0]["event_type"], "person_info");
     assert_eq!(snap2["recent_events"][0]["has_image"], true);
 
+    // include_image: false ignores provided base64.
+    let _ = device
+        .action(
+            TRIGGER_EVENT,
+            json!({"event_type": "person_info", "image_base64": tiny_jpeg_b64, "include_image": false}),
+        )
+        .await
+        .unwrap();
+    let snap3 = device.snapshot().await.details;
+    assert_eq!(snap3["recent_events"][0]["has_image"], false);
+    assert_eq!(snap3["recent_events"][0]["source"], "manual");
+
+    // Burst fire records source="burst" and returns burst_count.
+    let burst = device
+        .action(
+            TRIGGER_EVENT,
+            json!({"event_type": "alarm", "count": 3, "interval_ms": 0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(burst["burst_count"], 3);
+    assert_eq!(burst["source"], "burst");
+    assert_eq!(
+        device.snapshot().await.details["recent_events"][0]["source"],
+        "burst"
+    );
+
+    // Clear history removes recent events.
+    let cleared = device.action(CLEAR_EVENT_HISTORY, json!({})).await.unwrap();
+    assert_eq!(cleared["cleared"], true);
+    assert_eq!(
+        device.snapshot().await.details["recent_events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Catalog advertises scenarios for the auto-event scheduler.
+    let scenarios = cat["scenarios"].as_array().unwrap();
+    assert!(scenarios.iter().any(|s| s["id"] == "security"));
+    assert!(scenarios.iter().any(|s| s["id"] == "all"));
+
+    // Auto events start, emit at least one record with source="auto", and stop cleanly.
+    let auto_st = device
+        .action(
+            START_AUTO_EVENTS,
+            json!({"scenario": "security", "interval_ms": 500, "max_count": 2}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_st["enabled"], true);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let stop_st = device.action(STOP_AUTO_EVENTS, json!({})).await.unwrap();
+    assert_eq!(stop_st["enabled"], false);
+    assert!(stop_st["sent_count"].as_u64().unwrap() >= 1);
+    let snap4 = device.snapshot().await.details;
+    assert_eq!(snap4["auto_event"]["enabled"], false);
+    assert_eq!(snap4["recent_events"][0]["source"], "auto");
+
     device.stop().await.unwrap();
 }

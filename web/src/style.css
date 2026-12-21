@@ -1949,6 +1949,10 @@ tr:hover .row-chevron {
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
+.custom-json-area.input-invalid {
+  border-color: var(--red);
+}
+
 .event-history-card {
   position: sticky;
   top: 0;
@@ -2007,7 +2011,7 @@ tr:hover .row-chevron {
 }
 
 .event-payload-preview {
-  margin: 0 0 10px;
+  margin: 0;
   padding: 10px 12px;
   border-radius: 9px;
   background: var(--bg-subtle);
@@ -2017,6 +2021,86 @@ tr:hover .row-chevron {
   color: var(--ink-secondary);
   max-height: 220px;
   overflow: auto;
+}
+
+.event-inline-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--ink-tertiary);
+}
+
+.event-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+}
+
+.event-meta-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.event-empty-filter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line);
+  font-size: 13px;
+  color: var(--ink-tertiary);
+}
+
+.event-history-chevron {
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+  transition: transform 0.16s var(--ease-apple);
+}
+
+.event-history-chevron.open {
+  transform: rotate(180deg);
+}
+
+.event-history-detail {
+  padding: 0 4px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.event-history-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.event-history-path {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  word-break: break-all;
+}
+
+.event-history-meta.ok {
+  color: var(--green-ink);
+}
+
+.event-history-meta.failed {
+  color: var(--red);
+}
+
+.event-image-section.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .detail-grid {
@@ -2716,7 +2800,9 @@ tr:hover .row-chevron {
 }
 
 .field input.input-invalid,
-.field select.input-invalid {
+.field select.input-invalid,
+.event-param input.input-invalid,
+.event-param select.input-invalid {
   border-color: var(--red);
 }
 
@@ -3181,6 +3267,22 @@ dialog.modal::backdrop {
   }
   .auto-event-bar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .auto-event-action {
+    grid-column: 1 / -1;
+  }
+  .auto-event-action .btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+
+@media (max-width: 600px) {
+  .auto-event-bar {
+    grid-template-columns: 1fr;
+  }
+  .event-filter-row .search-field.compact {
+    width: 100%;
   }
 }
 

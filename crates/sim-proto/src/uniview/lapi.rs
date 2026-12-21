@@ -20,7 +20,7 @@ use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sim_sdk::{DriverError, PlatformSettings};
-use tokio::{net::TcpListener, sync::oneshot};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::interval};
 
 use super::catalog::{self, BuildCtx, Built, EventDef};
 use super::events::{Events, Renew, Subscribe};
@@ -62,6 +62,54 @@ pub(super) struct Lapi {
     pub(super) events_sent: AtomicU64,
     pub(super) event_seq: AtomicU64,
     pub(super) recent_events: Mutex<Vec<RecentEvent>>,
+    pub(super) auto_event_status: Mutex<AutoEventStatus>,
+    pub(super) auto_event_generation: AtomicU64,
+    pub(super) auto_event_worker: Mutex<Option<AutoEventWorker>>,
+}
+
+pub(super) struct AutoEventWorker {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl AutoEventWorker {
+    fn stop_now(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
+}
+
+impl Drop for AutoEventWorker {
+    fn drop(&mut self) {
+        self.stop_now();
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct AutoEventStatus {
+    pub(super) enabled: bool,
+    pub(super) scenario: String,
+    pub(super) events: Vec<String>,
+    pub(super) interval_ms: u64,
+    pub(super) channel: u16,
+    pub(super) max_count: u64,
+    pub(super) sent_count: u64,
+}
+
+impl Default for AutoEventStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scenario: "security".into(),
+            events: Vec::new(),
+            interval_ms: 3000,
+            channel: 0,
+            max_count: 0,
+            sent_count: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +130,7 @@ pub(super) struct RecentEvent {
     pub(super) failed: usize,
     pub(super) timestamp_ms: u64,
     pub(super) has_image: bool,
+    pub(super) source: String,
     pub(super) payload_preview: Value,
 }
 
@@ -143,6 +192,9 @@ impl Lapi {
             events_sent: AtomicU64::new(0),
             event_seq: AtomicU64::new(1),
             recent_events: Mutex::new(Vec::new()),
+            auto_event_status: Mutex::new(AutoEventStatus::default()),
+            auto_event_generation: AtomicU64::new(0),
+            auto_event_worker: Mutex::new(None),
         })
     }
 
@@ -697,6 +749,140 @@ impl Lapi {
         self.recent_events.lock().unwrap().clone()
     }
 
+    pub(super) fn auto_event_status(&self) -> AutoEventStatus {
+        self.auto_event_status.lock().unwrap().clone()
+    }
+
+    pub(super) fn clear_event_history(&self) {
+        self.recent_events.lock().unwrap().clear();
+    }
+
+    pub(super) fn stop_auto_events(&self) -> AutoEventStatus {
+        let mut worker_slot = self.auto_event_worker.lock().unwrap();
+        self.auto_event_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut worker) = worker_slot.take() {
+            worker.stop_now();
+        }
+        let mut st = self.auto_event_status.lock().unwrap();
+        st.enabled = false;
+        st.clone()
+    }
+
+    pub(super) fn start_auto_events(
+        self: &Arc<Self>,
+        input: StartAutoEventsInput,
+    ) -> Result<AutoEventStatus, DriverError> {
+        let interval_ms = input.interval_ms.unwrap_or(3000).clamp(500, 300_000);
+        let channel = input.channel.unwrap_or(0);
+        if channel > self.channels {
+            return Err(DriverError::Invalid(format!(
+                "通道号须在 0–{} 之间（0 表示全通道轮询）",
+                self.channels
+            )));
+        }
+        let scenario = input
+            .scenario
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("security")
+            .to_owned();
+        let events: Vec<String> = if let Some(list) = input.events
+            && !list.is_empty()
+        {
+            for ev in &list {
+                catalog::resolve(ev)
+                    .ok_or_else(|| DriverError::Invalid(format!("未知的宇视事件类型: {ev}")))?;
+            }
+            list
+        } else {
+            catalog::scenario_events(&scenario)
+                .into_iter()
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        if events.is_empty() {
+            return Err(DriverError::Invalid("事件列表不能为空".into()));
+        }
+        let max_count = input.max_count.unwrap_or(0);
+
+        let mut worker_slot = self.auto_event_worker.lock().unwrap();
+        let generation = self.auto_event_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(mut old_worker) = worker_slot.take() {
+            old_worker.stop_now();
+        }
+
+        let status = AutoEventStatus {
+            enabled: true,
+            scenario,
+            events: events.clone(),
+            interval_ms,
+            channel,
+            max_count,
+            sent_count: 0,
+        };
+        *self.auto_event_status.lock().unwrap() = status.clone();
+
+        let state = Arc::clone(self);
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_millis(interval_ms));
+            let mut idx: usize = 0;
+            let total_channels = state.channels.max(1);
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        if state.auto_event_generation.load(Ordering::SeqCst) != generation {
+                            break;
+                        }
+                        let ev_key = &events[idx % events.len()];
+                        let ch = if channel == 0 {
+                            ((idx as u16) % total_channels) + 1
+                        } else {
+                            channel
+                        };
+                        let params = json!({
+                            "event_type": ev_key,
+                            "channel": ch,
+                        });
+                        if let Ok(built) = state.trigger_event(&params) {
+                            let _ = state.send_built_with_source(&built, ch, "auto").await;
+                        }
+                        idx = idx.wrapping_add(1);
+                        let done = {
+                            let mut st = state.auto_event_status.lock().unwrap();
+                            if state.auto_event_generation.load(Ordering::SeqCst) != generation {
+                                true
+                            } else {
+                                st.sent_count = st.sent_count.saturating_add(1);
+                                if max_count > 0 && st.sent_count >= max_count {
+                                    st.enabled = false;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut st = state.auto_event_status.lock().unwrap();
+            if state.auto_event_generation.load(Ordering::SeqCst) == generation {
+                st.enabled = false;
+            }
+        });
+
+        *worker_slot = Some(AutoEventWorker {
+            stop: Some(stop_tx),
+            task,
+        });
+        Ok(status)
+    }
+
     pub(super) fn trigger_event(&self, params: &Value) -> Result<Built, DriverError> {
         let input: TriggerInput = crate::config(params)?;
         let raw = input.event_type.trim();
@@ -722,24 +908,29 @@ impl Lapi {
                 ));
             }
         };
-        let image = match input
-            .image_base64
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                let decoded = base64_decode(raw)
-                    .map_err(|_| DriverError::Invalid("抓拍图 Base64 数据格式无效".into()))?;
-                if decoded.len() > catalog::MAX_IMAGE_BYTES {
-                    return Err(DriverError::Invalid(format!(
-                        "抓拍图超过上限 ({} 字节)",
-                        catalog::MAX_IMAGE_BYTES
-                    )));
+        let include_image = input.include_image.unwrap_or(true);
+        let image = if include_image {
+            match input
+                .image_base64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let decoded = base64_decode(raw)
+                        .map_err(|_| DriverError::Invalid("抓拍图 Base64 数据格式无效".into()))?;
+                    if decoded.len() > catalog::MAX_IMAGE_BYTES {
+                        return Err(DriverError::Invalid(format!(
+                            "抓拍图超过上限 ({} 字节)",
+                            catalog::MAX_IMAGE_BYTES
+                        )));
+                    }
+                    Some((base64_encode(&decoded), decoded.len()))
                 }
-                Some((base64_encode(&decoded), decoded.len()))
+                None => None,
             }
-            None => None,
+        } else {
+            None
         };
         let now = now_secs();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
@@ -759,10 +950,11 @@ impl Lapi {
         Ok(catalog::build(def, &ctx, &overrides))
     }
 
-    pub(super) async fn send_built(
+    pub(super) async fn send_built_with_source(
         &self,
         built: &Built,
         channel: u16,
+        source: &str,
     ) -> Result<Value, DriverError> {
         let payload = Value::Object(built.payload.clone());
         let path = catalog::notification_path_by_key(built.key);
@@ -786,6 +978,7 @@ impl Lapi {
             failed,
             timestamp_ms: now_unix_ms(),
             has_image,
+            source: source.to_owned(),
             payload_preview: preview_payload(&payload),
         };
         {
@@ -802,6 +995,7 @@ impl Lapi {
             "attempted": deliveries.len(),
             "delivered": delivered,
             "failed": failed,
+            "source": source,
             "deliveries": deliveries,
             "payload": payload,
         }))
@@ -941,6 +1135,24 @@ struct TriggerInput {
     payload: Option<Map<String, Value>>,
     #[serde(default)]
     image_base64: Option<String>,
+    #[serde(default)]
+    include_image: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    count: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    interval_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct StartAutoEventsInput {
+    scenario: Option<String>,
+    events: Option<Vec<String>>,
+    interval_ms: Option<u64>,
+    channel: Option<u16>,
+    max_count: Option<u64>,
 }
 
 #[derive(Deserialize)]

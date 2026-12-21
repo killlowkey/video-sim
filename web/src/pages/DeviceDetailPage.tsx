@@ -388,6 +388,7 @@ export function DeviceDetailPage({
   const itcListeners = typeof detailObj?.alarm_listeners === 'number' ? detailObj.alarm_listeners : 0
   const univiewEvents = parseUniviewEvents(details)
   const univiewSubscribers = typeof detailObj?.event_subscriptions === 'number' ? detailObj.event_subscriptions : 0
+  const univiewAutoEvent = isUniview ? parseItcAutoEvent(details) : undefined
   const itcChannels = typeof detailObj?.channels === 'number'
     ? detailObj.channels
     : typeof device.config?.channels === 'number'
@@ -400,7 +401,9 @@ export function DeviceDetailPage({
   const configEntries = formatConfigEntries(device.config)
   const controlActions = allActions.filter(a => ![CHANNEL_STATUS_ACTION, FAULT_ACTION, 'trigger_gb_alarm'].includes(a.id) && (
     device.driver !== 'itc_nettv' || !['trigger_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
-  ) && (device.driver !== 'uniview' || a.id !== 'trigger_uniview_event'))
+  ) && (
+    device.driver !== 'uniview' || !['trigger_uniview_event', 'start_auto_events', 'stop_auto_events', 'clear_event_history'].includes(a.id)
+  ))
   const hasControlTab = canControlFault || controlActions.length > 0 || (device.driver === 'gb28181' && gbPresets.length > 0)
 
   const tabs: Array<{ id: DetailTab; label: string; icon: ReactNode; badge?: string | number; badgeLive?: boolean }> = [
@@ -420,12 +423,12 @@ export function DeviceDetailPage({
           id: 'events' as const,
           label: '事件模拟',
           icon: <BellRing size={14} />,
-          badge: itcAutoEvent?.enabled
+          badge: itcAutoEvent?.enabled || univiewAutoEvent?.enabled
             ? '自动'
             : device.driver === 'uniview'
               ? univiewSubscribers > 0 ? univiewSubscribers : undefined
               : itcListeners > 0 ? itcListeners : undefined,
-          badgeLive: Boolean(itcAutoEvent?.enabled || itcListeners > 0 || univiewSubscribers > 0),
+          badgeLive: Boolean(itcAutoEvent?.enabled || univiewAutoEvent?.enabled || itcListeners > 0 || univiewSubscribers > 0),
         }]
       : []),
     ...(hasControlTab
@@ -933,6 +936,7 @@ export function DeviceDetailPage({
           running={rawStatus === 'running'}
           channels={itcChannels}
           subscribers={univiewSubscribers}
+          autoEvent={univiewAutoEvent}
           recentEvents={univiewEvents}
           onNotify={onNotify}
           onTriggered={() => loadDevice(true)}

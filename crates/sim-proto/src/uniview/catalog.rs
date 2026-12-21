@@ -707,6 +707,61 @@ pub(crate) fn notification_path(def: &EventDef) -> String {
     }
 }
 
+pub(crate) fn scenarios() -> Value {
+    json!([
+        { "id": "security", "label": "周界安防巡检" },
+        { "id": "safety", "label": "安全生产合规" },
+        { "id": "behavior", "label": "人员行为分析" },
+        { "id": "crowd", "label": "客流与热度统计" },
+        { "id": "fire", "label": "消防与测温" },
+        { "id": "structure", "label": "人脸与结构化" },
+        { "id": "all", "label": "全事件轮询" },
+    ])
+}
+
+pub(crate) fn scenario_events(id: &str) -> Vec<&'static str> {
+    match id {
+        "security" => vec![
+            "cross_line",
+            "intrusion",
+            "loitering",
+            "fast_moving",
+            "alarm",
+        ],
+        "safety" => vec![
+            "hat_detection",
+            "work_clothes",
+            "reflective_clothes",
+            "smoking",
+            "telephoning",
+        ],
+        "behavior" => vec![
+            "sleeping",
+            "off_duty",
+            "climbing",
+            "fight",
+            "fallover",
+            "falling_objects",
+        ],
+        "crowd" => vec![
+            "people_gathering",
+            "people_count_area",
+            "people_count_line",
+            "heatmap",
+        ],
+        "fire" => vec!["conflagration", "temperature"],
+        "structure" => vec!["person_info", "structure", "object_left_behind"],
+        "all" => EVENTS.iter().map(|def| def.key).collect(),
+        _ => vec![
+            "cross_line",
+            "intrusion",
+            "loitering",
+            "fast_moving",
+            "alarm",
+        ],
+    }
+}
+
 pub(crate) fn catalog() -> Value {
     let categories = json!([
         { "id": "all", "label": "全部" },
@@ -741,6 +796,7 @@ pub(crate) fn catalog() -> Value {
         "catalog_version": CATALOG_VERSION,
         "total_events": events.len(),
         "categories": categories,
+        "scenarios": scenarios(),
         "events": events,
         "schemas": schemas,
         "alarm_types": ALARM_TYPES,
