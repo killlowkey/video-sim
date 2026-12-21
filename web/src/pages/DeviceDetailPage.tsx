@@ -100,10 +100,19 @@ export function DeviceDetailPage({
   const [editErrors, setEditErrors] = useState<FormErrors>({})
   const [saveError, setSaveError] = useState('')
   const ctrl = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
   const panelRef = useRef<HTMLDivElement>(null)
 
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      ctrl.current?.abort()
+    }
+  }, [])
+
   const loadDevice = useCallback((silent = false) => {
-    if (!id || (silent && ctrl.current?.signal.aborted)) return
+    if (!id || !mountedRef.current) return
     ctrl.current?.abort()
     const current = new AbortController()
     ctrl.current = current
@@ -111,10 +120,12 @@ export function DeviceDetailPage({
     return api
       .device(id, current.signal)
       .then(data => {
-        if (!current.signal.aborted) setReadout({ data })
+        if (!current.signal.aborted && mountedRef.current) setReadout({ data })
       })
       .catch(err => {
-        if (!current.signal.aborted) setReadout({ error: errorMessage(err) })
+        if (!current.signal.aborted && mountedRef.current) {
+          setReadout(prev => (silent && prev?.data ? prev : { error: errorMessage(err) }))
+        }
       })
   }, [id])
 
@@ -148,19 +159,28 @@ export function DeviceDetailPage({
   const rawStatus = (device?.state?.status || '').toLowerCase()
   const isRunningOrStarting = rawStatus === 'running' || rawStatus === 'starting'
 
+  const hasDevice = Boolean(device)
+
   useEffect(() => {
-    if (!device || (editing && activeTab === 'config') || busy) return
+    if (!hasDevice || (editing && activeTab === 'config') || busy) return
     const ms = rawStatus === 'starting' || rawStatus === 'stopping'
       ? 2000
       : rawStatus === 'running'
         ? 2500
         : 0
     if (!ms) return
-    const timer = window.setTimeout(() => {
-      if (!document.hidden) loadDevice(true)
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadDevice(true)
     }, ms)
-    return () => window.clearTimeout(timer)
-  }, [device, rawStatus, editing, activeTab, busy, loadDevice])
+    const onVisibilityChange = () => {
+      if (!document.hidden) void loadDevice(true)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [hasDevice, rawStatus, editing, activeTab, busy, loadDevice])
 
   async function handleStart() {
     if (!device || busy) return
@@ -207,10 +227,9 @@ export function DeviceDetailPage({
     if (!device || busy || !isRunningOrStarting || !mediaFile) return
     setBusy(`media-${channel}`)
     try {
-      await api.action(device.id, SWITCH_MEDIA_ACTION, {
-        channel,
-        media_file: mediaFile,
-      })
+      const params: Record<string, unknown> = { media_file: mediaFile }
+      if (channel > 0) params.channel = channel
+      await api.action(device.id, SWITCH_MEDIA_ACTION, params)
       const targetName = mediaFiles.find(m => m.id === mediaFile)?.name || mediaFile
       onNotify(channel === 0 ? `全部通道已切换媒体源：${targetName}` : `CH${String(channel).padStart(2, '0')} 已切换媒体源：${targetName}`)
       await loadDevice(true)

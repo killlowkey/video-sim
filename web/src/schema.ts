@@ -14,7 +14,7 @@ import {
   type UniviewEventRecord,
 } from './api'
 
-export type FieldKind = 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'object' | 'media'
+export type FieldKind = 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'object' | 'array' | 'media'
 
 export interface SchemaField {
   key: string
@@ -155,6 +155,13 @@ const FIELD_META: Record<string, FieldMeta> = {
   },
   audio_mode: {
     label: '音频模式',
+    section: 'media',
+  },
+  channel_media: {
+    label: '按通道媒体覆盖 (JSON)',
+    placeholder: '[{"channel": 1, "media_file": "builtin", "fps": 25}]',
+    hint: '可选 JSON 数组，按通道覆盖推流文件、帧率、码率或音频模式；留空沿用上方默认配置',
+    mono: true,
     section: 'media',
   },
   sub_media_file: {
@@ -362,13 +369,15 @@ export function parseSchemaFields(
       kind = 'number'
     } else if (rawType === 'boolean') {
       kind = 'boolean'
+    } else if (rawType === 'array') {
+      kind = 'array'
     } else if (rawType === 'object' && isObject(prop.properties)) {
       kind = 'object'
     }
 
     const title = typeof prop.title === 'string' && prop.title.trim() ? prop.title.trim() : undefined
     const secret = meta?.secret ?? /pass|secret|token/i.test(key)
-    const mono = meta?.mono ?? (kind === 'integer' || kind === 'number' || /(^|_)(id|port|ip|host|url|addr|uri)$/i.test(key))
+    const mono = meta?.mono ?? (kind === 'integer' || kind === 'number' || kind === 'array' || /(^|_)(id|port|ip|host|url|addr|uri)$/i.test(key))
 
     let section = meta?.section ?? 'primary'
     if (driverId === 'gb28181' && key === 'password') {
@@ -376,11 +385,13 @@ export function parseSchemaFields(
     }
 
     let placeholder = meta?.placeholder ?? (prop.default !== undefined ? String(prop.default) : undefined)
+    if (driverId === 'gb28181') {
+      if (key === 'upstream_port') placeholder = String(gbGlobal?.upstream_port || DEFAULT_GB_PORT)
+      if (key === 'platform_id') placeholder = gbGlobal?.platform_id || DEFAULT_GB_PLATFORM_ID
+    }
     if (driverId === 'gb28181' && gbGlobal) {
       if (key === 'upstream_host' && gbGlobal.upstream_host) placeholder = `跟随全局 (${gbGlobal.upstream_host})`
-      if (key === 'upstream_port' && gbGlobal.upstream_port) placeholder = String(gbGlobal.upstream_port)
       if (key === 'upstream' && gbGlobal.upstream) placeholder = `跟随全局 (${gbGlobal.upstream})`
-      if (key === 'platform_id' && gbGlobal.platform_id) placeholder = `默认 (${gbGlobal.platform_id})`
       if (key === 'domain' && gbGlobal.domain) placeholder = `跟随全局 (${gbGlobal.domain})`
       if (key === 'password' && gbGlobal.password) placeholder = '跟随全局'
     }
@@ -406,7 +417,7 @@ export function parseSchemaFields(
       kind,
       required: requiredSet.has(key),
       placeholder,
-      hint: undefined,
+      hint: meta?.hint,
       defaultValue: prop.default,
       enumValues,
       minimum: typeof prop.minimum === 'number' ? prop.minimum : undefined,
@@ -451,12 +462,14 @@ export function initialFormValues(
         : field.required && field.enumValues?.[0]
           ? field.enumValues[0]
           : ''
+    } else if (field.kind === 'array') {
+      values[field.key] = Array.isArray(field.defaultValue) && field.defaultValue.length > 0
+        ? JSON.stringify(field.defaultValue, null, 2)
+        : ''
     } else if (field.key === 'device_id' && field.pattern === '^[0-9]{20}$') {
       values[field.key] = generateGbDeviceId(existingGbIds)
-    } else if (field.key === 'platform_id') {
-      values[field.key] = gbGlobal?.platform_id || (typeof field.defaultValue === 'string' ? field.defaultValue : DEFAULT_GB_PLATFORM_ID)
-    } else if (field.key === 'upstream_port') {
-      values[field.key] = String(gbGlobal?.upstream_port || field.defaultValue || DEFAULT_GB_PORT)
+    } else if (field.key === 'platform_id' || field.key === 'upstream_port') {
+      values[field.key] = ''
     } else if ((field.key === 'port' || field.key === 'rtsp_port' || field.key === 'local_port') && field.defaultValue === 0) {
       values[field.key] = ''
     } else if (field.defaultValue !== undefined) {
@@ -484,10 +497,20 @@ export function formValuesFromConfig(fields: SchemaField[], config: JsonObject, 
     if (val === undefined || val === null) continue
     if (field.kind === 'boolean') {
       values[field.key] = Boolean(val)
-    } else if ((field.key === 'port' || field.key === 'rtsp_port' || field.key === 'local_port') && val === 0) {
+    } else if ((field.key === 'port' || field.key === 'rtsp_port' || field.key === 'local_port' || field.key === 'upstream_port') && val === 0) {
       values[field.key] = ''
     } else if (field.kind === 'object' && field.children && isObject(val)) {
       values[field.key] = formValuesFromConfig(field.children, val, gbGlobal)
+    } else if (field.kind === 'array') {
+      if (Array.isArray(val)) {
+        values[field.key] = val.length > 0 ? JSON.stringify(val, null, 2) : ''
+      } else if (typeof val === 'string') {
+        values[field.key] = val
+      } else {
+        values[field.key] = JSON.stringify(val, null, 2)
+      }
+    } else if (typeof val === 'object') {
+      values[field.key] = JSON.stringify(val, null, 2)
     } else {
       values[field.key] = String(val)
     }
@@ -526,6 +549,20 @@ export function buildSchemaPayload(
     if (!text) {
       if (field.required) {
         errors[path] = `请填写${field.label}`
+      }
+      continue
+    }
+
+    if (field.kind === 'array') {
+      try {
+        const parsed: unknown = JSON.parse(text)
+        if (!Array.isArray(parsed)) {
+          errors[path] = `${field.label}必须是合法的 JSON 数组`
+          continue
+        }
+        payload[field.key] = parsed
+      } catch {
+        errors[path] = `${field.label} JSON 格式无效`
       }
       continue
     }

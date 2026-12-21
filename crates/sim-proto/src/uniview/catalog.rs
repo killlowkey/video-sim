@@ -350,6 +350,13 @@ fn field(name: &str, label: &str, ty: &str, default: Value, description: &str) -
     })
 }
 
+fn supports_image(def: &EventDef) -> bool {
+    !matches!(
+        def.key,
+        "alarm" | "heatmap" | "people_count_area" | "people_count_line"
+    )
+}
+
 pub(crate) fn schema_for(def: &EventDef) -> Value {
     let mut fields = Vec::new();
     match def.key {
@@ -688,7 +695,7 @@ pub(crate) fn schema_for(def: &EventDef) -> Value {
         "category_bit": def.bit,
         "default_alarm_type": def.alarm_type,
         "fields": fields,
-        "supports_image": true,
+        "supports_image": supports_image(def),
     })
 }
 
@@ -722,7 +729,7 @@ pub(crate) fn catalog() -> Value {
                 "notification": notification_path(def),
                 "category_bit": def.bit,
                 "default_alarm_type": def.alarm_type,
-                "supports_image": true,
+                "supports_image": supports_image(def),
             })
         })
         .collect();
@@ -946,6 +953,7 @@ fn simple_alarm(
             | "fight"
             | "fallover"
             | "work_clothes"
+            | "falling_objects"
     ) {
         payload.insert("AlarmPicture".into(), alarm_picture(ctx));
         payload.insert("TargetsInfo".into(), targets_info(&position));
@@ -1158,6 +1166,7 @@ pub(crate) fn build(
                     obj.insert("Index".into(), json!(i + 1));
                 }
             }
+            let attach_index: u32 = if image_list.is_empty() { 0 } else { 1 };
             payload.insert("AlarmType".into(), json!(alarm_type));
             payload.insert("TimeStamp".into(), json!(ctx.now));
             payload.insert("Seq".into(), json!(ctx.seq));
@@ -1181,8 +1190,8 @@ pub(crate) fn build(
                         "FaceInfoList": [{
                             "FaceID": 1,
                             "Position": "138,315;282,684",
-                            "SmallPicAttachIndex": 0,
-                            "LargePicAttachIndex": 0,
+                            "SmallPicAttachIndex": attach_index,
+                            "LargePicAttachIndex": attach_index,
                             "AttributeInfo": {
                                 "Gender": 1,
                                 "AgeRange": 3,
@@ -1196,8 +1205,8 @@ pub(crate) fn build(
                             "PersonID": 1,
                             "FaceIDForPersonID": "1",
                             "Position": "138,315;282,684",
-                            "SmallPicAttachIndex": 0,
-                            "LargePicAttachIndex": 0,
+                            "SmallPicAttachIndex": attach_index,
+                            "LargePicAttachIndex": attach_index,
                             "AttributeInfo": {
                                 "Gender": 1,
                                 "AgeRange": 3,
@@ -1218,8 +1227,8 @@ pub(crate) fn build(
                         "VehicleInfoList": [{
                             "ID": 1,
                             "Position": "2500,3000;6200,7200",
-                            "SmallPicAttachIndex": 0,
-                            "LargePicAttachIndex": 0,
+                            "SmallPicAttachIndex": attach_index,
+                            "LargePicAttachIndex": attach_index,
                             "VehicleAttributeInfo": {
                                 "Type": 1,
                                 "Color": 1,
@@ -1228,7 +1237,7 @@ pub(crate) fn build(
                                 "ImageDirection": 0,
                             },
                             "PlateAttributeInfo": {
-                                "PlatePicAttachIndex": 0,
+                                "PlatePicAttachIndex": attach_index,
                                 "PlateNo": plate_no,
                                 "Position": "3200,5800;5200,6400",
                                 "Color": 1,

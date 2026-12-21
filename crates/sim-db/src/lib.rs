@@ -226,19 +226,17 @@ impl Repository {
     }
 
     pub async fn set_setting(&self, key: &str, value: sea_orm::JsonValue) -> Result<(), DbErr> {
-        if let Some(existing) = setting::Entity::find_by_id(key).one(&self.0).await? {
-            let mut active: setting::ActiveModel = existing.into();
-            active.value = Set(value);
-            active.update(&self.0).await?;
-        } else {
-            setting::Model {
-                key: key.to_owned(),
-                value,
-            }
-            .into_active_model()
-            .insert(&self.0)
-            .await?;
-        }
+        setting::Entity::insert(setting::ActiveModel {
+            key: Set(key.to_owned()),
+            value: Set(value),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(setting::Column::Key)
+                .update_column(setting::Column::Value)
+                .to_owned(),
+        )
+        .exec(&self.0)
+        .await?;
         Ok(())
     }
 }

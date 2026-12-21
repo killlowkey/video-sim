@@ -82,7 +82,7 @@ impl Default for Config {
 
 impl Config {
     fn parse(value: &Value) -> Result<Self, DriverError> {
-        let cfg: Self = config(value)?;
+        let mut cfg: Self = config(value)?;
         let username = cfg.username.trim().to_owned();
         if !(1..=64).contains(&username.len())
             || !username
@@ -106,6 +106,7 @@ impl Config {
                     .into(),
             ));
         }
+        cfg.username = username;
         Ok(cfg)
     }
 }
@@ -181,10 +182,19 @@ impl ProtocolDriver for UniviewDriver {
         let listener =
             bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, cfg.port)).map_err(runtime)?;
         let port = listener.local_addr().map_err(runtime)?.port();
+        let users = lapi::new_user_store(cfg.username.clone(), cfg.password.clone());
+        let rtsp_users = Arc::clone(&users);
         let auth = RtspAuth {
             mode: RtspAuthMode::Digest,
             username: cfg.username.clone(),
-            password: cfg.password.clone(),
+            password: String::new(),
+            password_lookup: Some(Arc::new(move |username| {
+                rtsp_users
+                    .lock()
+                    .unwrap()
+                    .get(username)
+                    .map(|account| account.password.clone())
+            })),
         };
         let rtsp = spawn_rtsp(
             Ipv4Addr::UNSPECIFIED,
@@ -212,8 +222,7 @@ impl ProtocolDriver for UniviewDriver {
             rtsp.channel_status(),
             self.platform.clone(),
             event_state,
-            cfg.username.clone(),
-            cfg.password.clone(),
+            users,
         )?);
         let http = state.clone();
         let worker = Worker::spawn(move |stop| lapi::serve(listener, http, stop));

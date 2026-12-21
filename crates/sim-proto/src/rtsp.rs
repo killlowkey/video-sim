@@ -71,16 +71,40 @@ pub(crate) enum RtspAuthMode {
     Digest,
 }
 
-#[derive(Clone, Debug, Default)]
+pub(crate) type PasswordLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+#[derive(Clone, Default)]
 pub(crate) struct RtspAuth {
     pub(crate) mode: RtspAuthMode,
     pub(crate) username: String,
     pub(crate) password: String,
+    pub(crate) password_lookup: Option<PasswordLookup>,
+}
+
+impl std::fmt::Debug for RtspAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtspAuth")
+            .field("mode", &self.mode)
+            .field("username", &self.username)
+            .field("has_password_lookup", &self.password_lookup.is_some())
+            .finish()
+    }
 }
 
 impl RtspAuth {
     fn is_enabled(&self) -> bool {
-        self.mode != RtspAuthMode::None && !self.username.is_empty()
+        self.mode != RtspAuthMode::None
+            && (self.password_lookup.is_some() || !self.username.is_empty())
+    }
+
+    fn lookup_password(&self, username: &str) -> Option<String> {
+        if let Some(ref lookup) = self.password_lookup {
+            lookup(username)
+        } else if username == self.username {
+            Some(self.password.clone())
+        } else {
+            None
+        }
     }
 }
 
@@ -220,7 +244,11 @@ impl Config {
                 "最大并发客户端数须在 1–{MAX_CLIENTS_LIMIT} 之间"
             )));
         }
-        PortPool::new(cfg.udp_port_min, cfg.udp_port_max).map_err(DriverError::Invalid)?;
+        let port_pool =
+            PortPool::new(cfg.udp_port_min, cfg.udp_port_max).map_err(DriverError::Invalid)?;
+        port_pool
+            .validate_udp_pair_range()
+            .map_err(DriverError::Invalid)?;
         if let Some(ref f) = cfg.fault {
             f.validate().map_err(DriverError::Invalid)?;
         }
@@ -836,6 +864,7 @@ impl ProtocolDriver for RtspDriver {
                 mode: auth_mode,
                 username: settings.username.unwrap_or_default().trim().to_owned(),
                 password: settings.password.unwrap_or_default(),
+                password_lookup: None,
             },
             max_clients: settings.max_clients.unwrap_or(DEFAULT_MAX_CLIENTS),
             port_pool: PortPool::new(settings.udp_port_min, settings.udp_port_max)
@@ -1009,15 +1038,18 @@ struct Request {
     headers: HashMap<String, String>,
 }
 
-async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> io::Result<Request> {
-    loop {
-        if reader.fill_buf().await?.first() != Some(&b'$') {
-            break;
-        }
+enum ClientFrame {
+    Request(Request),
+    Interleaved,
+}
+
+async fn read_client_frame(reader: &mut BufReader<OwnedReadHalf>) -> io::Result<ClientFrame> {
+    if reader.fill_buf().await?.first() == Some(&b'$') {
         let mut prefix = [0; 4];
         reader.read_exact(&mut prefix).await?;
         let len = usize::from(u16::from_be_bytes([prefix[2], prefix[3]]));
         discard(reader, len).await?;
+        return Ok(ClientFrame::Interleaved);
     }
 
     let mut buf = Vec::new();
@@ -1059,12 +1091,12 @@ async fn read_request(reader: &mut BufReader<OwnedReadHalf>) -> io::Result<Reque
     if let Some(len) = headers.get("content-length") {
         discard(reader, len.parse().map_err(|_| bad_request())?).await?;
     }
-    Ok(Request {
+    Ok(ClientFrame::Request(Request {
         method,
         target,
         seq,
         headers,
-    })
+    }))
 }
 
 fn bad_request() -> io::Error {
@@ -1260,7 +1292,7 @@ fn match_uniview_stream_path(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientTransport {
-    TcpInterleaved(u8, u8),
+    TcpInterleaved(Option<(u8, u8)>),
     Udp { rtp_port: u16, rtcp_port: u16 },
 }
 
@@ -1294,10 +1326,12 @@ fn parse_transport_header(transport: &str) -> Option<ClientTransport> {
                     channels = pair;
                 } else if is_udp && name.eq_ignore_ascii_case("client_port") {
                     let pair = if let Some((a, b)) = value.split_once('-') {
-                        Some((a.parse::<u16>().ok()?, b.parse::<u16>().ok()?))
+                        a.parse::<u16>().ok().zip(b.parse::<u16>().ok())
                     } else {
-                        let a = value.parse::<u16>().ok()?;
-                        Some((a, a.saturating_add(1)))
+                        value
+                            .parse::<u16>()
+                            .ok()
+                            .and_then(|a| a.checked_add(1).map(|b| (a, b)))
                     };
                     if pair.is_none_or(|(a, b)| a == 0 || b == 0) || client_ports.is_some() {
                         valid = false;
@@ -1310,8 +1344,7 @@ fn parse_transport_header(transport: &str) -> Option<ClientTransport> {
             continue;
         }
         if is_tcp {
-            let (rtp, rtcp) = channels.unwrap_or((0, 1));
-            return Some(ClientTransport::TcpInterleaved(rtp, rtcp));
+            return Some(ClientTransport::TcpInterleaved(channels));
         }
         if let Some((rtp_port, rtcp_port)) = client_ports {
             return Some(ClientTransport::Udp {
@@ -1345,7 +1378,8 @@ fn verify_auth(auth: &RtspAuth, nonce: &str, request: &Request) -> bool {
             let Some((u, p)) = cred.split_once(':') else {
                 return false;
             };
-            u == auth.username && p == auth.password
+            auth.lookup_password(u)
+                .is_some_and(|expected| p == expected)
         }
         RtspAuthMode::Digest => {
             let Some(rest) = header.strip_prefix("Digest ").map(str::trim) else {
@@ -1367,10 +1401,13 @@ fn verify_auth(auth: &RtspAuth, nonce: &str, request: &Request) -> bool {
             let Some(response) = params.get("response") else {
                 return false;
             };
-            if username != &auth.username || realm != AUTH_REALM || req_nonce != nonce {
+            if realm != AUTH_REALM || req_nonce != nonce {
                 return false;
             }
-            let ha1 = md5_hex(&format!("{}:{}:{}", auth.username, realm, auth.password));
+            let Some(password) = auth.lookup_password(username) else {
+                return false;
+            };
+            let ha1 = md5_hex(&format!("{username}:{realm}:{password}"));
             let ha2 = md5_hex(&format!("{}:{}", request.method, uri));
             let expected = md5_hex(&format!("{ha1}:{nonce}:{ha2}"));
             response.eq_ignore_ascii_case(&expected)
@@ -1380,13 +1417,65 @@ fn verify_auth(auth: &RtspAuth, nonce: &str, request: &Request) -> bool {
 
 pub(crate) fn parse_digest_params(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for part in raw.split(',') {
-        let Some((k, v)) = part.trim().split_once('=') else {
+    let mut chars = raw.chars().peekable();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace() || *c == ',') {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ',' {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        let key = key.trim().to_ascii_lowercase();
+        if chars.peek() != Some(&'=') {
             continue;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim().trim_matches('"').to_owned();
-        map.insert(key, val);
+        }
+        chars.next();
+        while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let mut val = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    val.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                chars.next();
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+            val = val.trim().to_owned();
+        }
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
     }
     map
 }
@@ -1688,6 +1777,105 @@ async fn drain_udp_rtcp(stream: Option<&Stream>, buf_v: &mut [u8], buf_a: &mut [
     }
 }
 
+fn used_interleaved_channels(stream: Option<&Stream>) -> Vec<(u8, u8)> {
+    let mut used = Vec::new();
+    if let Some(s) = stream {
+        if let Some(ref v) = s.video
+            && let TrackTransport::TcpInterleaved(rtp, rtcp) = v.transport
+        {
+            used.push((rtp, rtcp));
+        }
+        if let Some(ref a) = s.audio
+            && let TrackTransport::TcpInterleaved(rtp, rtcp) = a.transport
+        {
+            used.push((rtp, rtcp));
+        }
+    }
+    used
+}
+
+fn channels_conflict(pair: (u8, u8), used: &[(u8, u8)]) -> bool {
+    used.iter()
+        .any(|&(a, b)| pair.0 == a || pair.0 == b || pair.1 == a || pair.1 == b)
+}
+
+fn allocate_interleaved_pair(used: &[(u8, u8)]) -> Option<(u8, u8)> {
+    for rtp in (0u8..=254).step_by(2) {
+        let pair = (rtp, rtp + 1);
+        if !channels_conflict(pair, used) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn sync_media_profile(
+    s: &mut Stream,
+    router: &ChannelMediaRouter,
+    video_ticker: &mut tokio::time::Interval,
+    audio_ticker: &mut tokio::time::Interval,
+    live_stats: Option<&Arc<RtspLiveStream>>,
+) {
+    let latest = router.profile_for(s.source.channel(), s.source.is_sub());
+    if !Arc::ptr_eq(&latest.clip, &s.profile.clip)
+        || latest.fps != s.profile.fps
+        || latest.bitrate_kbps != s.profile.bitrate_kbps
+        || latest.audio_mode != s.profile.audio_mode
+    {
+        let clip_changed = !Arc::ptr_eq(&latest.clip, &s.profile.clip);
+        let old_fps = s.profile.fps;
+        let old_audio_sig = s
+            .profile
+            .effective_audio()
+            .map(|a| (a.codec, a.sample_rate, a.channels, a.frame_duration(0)));
+        s.profile = latest;
+        if clip_changed && let Some(ref mut v) = s.video {
+            v.index = 0;
+        }
+        if s.profile.fps != old_fps {
+            let base_ns = s.profile.frame_period().as_nanos() as f64;
+            let scaled_ns = (base_ns / s.speed).clamp(2_000_000.0, 2_000_000_000.0) as u64;
+            *video_ticker = interval(Duration::from_nanos(scaled_ns));
+            video_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
+        let new_audio = s.profile.effective_audio();
+        let new_audio_sig =
+            new_audio.map(|a| (a.codec, a.sample_rate, a.channels, a.frame_duration(0)));
+        if new_audio_sig != old_audio_sig || clip_changed {
+            if let Some(ref mut a) = s.audio {
+                a.index = 0;
+                if let Some(audio_track) = new_audio {
+                    let new_pt = audio_track.codec.rtp_payload_type();
+                    if a.packetizer.payload_type() != new_pt {
+                        a.packetizer = RtpPacketizer::with_payload_type(
+                            a.packetizer.next_sequence(),
+                            a.packetizer.ssrc,
+                            new_pt,
+                        );
+                    }
+                }
+            }
+            *audio_ticker = interval(audio_interval_for(new_audio, s.speed));
+            audio_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
+        if let Some(stats) = live_stats {
+            let has_audio = s.audio.is_some() && s.profile.effective_audio().is_some();
+            *stats.media_file.lock().unwrap() = s.profile.clip.id.clone();
+            *stats.codec.lock().unwrap() = if has_audio {
+                s.profile.codec_label()
+            } else {
+                s.profile.clip.video_codec.as_str().to_owned()
+            };
+            stats.has_audio.store(has_audio, Ordering::Relaxed);
+            stats.fps.store(u64::from(s.profile.fps), Ordering::Relaxed);
+            stats.bitrate_kbps.store(
+                u64::from(s.profile.effective_bitrate_kbps()),
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn client(
     stream: TcpStream,
@@ -1700,6 +1888,36 @@ async fn client(
     peers: Arc<RtspPeers>,
     peer_id: u64,
     options: RtspOptions,
+) -> io::Result<()> {
+    client_with_timeout(
+        stream,
+        peer_addr,
+        local_bind_ip,
+        base,
+        sdp_host,
+        channel_count,
+        router,
+        peers,
+        peer_id,
+        options,
+        CLIENT_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn client_with_timeout(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    local_bind_ip: Ipv4Addr,
+    base: &str,
+    sdp_host: &str,
+    channel_count: u16,
+    router: ChannelMediaRouter,
+    peers: Arc<RtspPeers>,
+    peer_id: u64,
+    options: RtspOptions,
+    client_timeout: Duration,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (read, mut writer) = stream.into_split();
@@ -1722,119 +1940,135 @@ async fn client(
         rand::random::<u64>()
     );
     let mut injector = FaultInjector::new(rand::random());
+    let session_deadline = tokio::time::sleep(client_timeout);
+    tokio::pin!(session_deadline);
 
     loop {
         let request = {
-            let request = timeout(CLIENT_TIMEOUT, read_request(&mut reader));
-            tokio::pin!(request);
             loop {
-                let now = Instant::now();
-                let replay_deadline = active_stream.as_ref().and_then(|s| s.replay_deadline(now));
-                if replay_deadline == Some(now) {
-                    let s = active_stream.as_mut().unwrap();
-                    s.playing_since = None;
-                    s.replay_position = s.source.replay_duration().unwrap();
-                    cancel = None;
-                    peers.stop_stream(peer_id);
-                    live_stats = None;
-                    peers.update(peer_id, Some("回放结束"), None);
-                    continue;
-                }
-                let video_playing = active_stream
-                    .as_ref()
-                    .is_some_and(|s| s.playing_since.is_some() && s.video.is_some());
-                let audio_playing = active_stream.as_ref().is_some_and(|s| {
-                    s.playing_since.is_some()
-                        && s.audio.is_some()
-                        && s.profile.effective_audio().is_some()
-                });
-                let end = replay_deadline.unwrap_or(now);
-                tokio::select! {
-                    _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
-                    result = &mut request => break result??,
-                    _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => {},
-                    got_rtcp = drain_udp_rtcp(active_stream.as_ref(), &mut rtcp_buf_v, &mut rtcp_buf_a) => {
-                        if got_rtcp {
-                            peers.update(peer_id, None, None);
+                let frame_fut = read_client_frame(&mut reader);
+                tokio::pin!(frame_fut);
+                let frame = loop {
+                    let now = Instant::now();
+                    let replay_deadline =
+                        active_stream.as_ref().and_then(|s| s.replay_deadline(now));
+                    if replay_deadline == Some(now) {
+                        let s = active_stream.as_mut().unwrap();
+                        s.playing_since = None;
+                        s.replay_position = s.source.replay_duration().unwrap();
+                        cancel = None;
+                        peers.stop_stream(peer_id);
+                        live_stats = None;
+                        peers.update(peer_id, Some("回放结束"), None);
+                        continue;
+                    }
+                    let video_playing = active_stream
+                        .as_ref()
+                        .is_some_and(|s| s.playing_since.is_some() && s.video.is_some());
+                    let audio_playing = active_stream.as_ref().is_some_and(|s| {
+                        s.playing_since.is_some()
+                            && s.audio.is_some()
+                            && s.profile.effective_audio().is_some()
+                    });
+                    let end = replay_deadline.unwrap_or(now);
+                    tokio::select! {
+                        _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                        _ = &mut session_deadline => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "RTSP session timed out",
+                            ));
+                        }
+                        result = &mut frame_fut => break result?,
+                        _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => {},
+                        got_rtcp = drain_udp_rtcp(active_stream.as_ref(), &mut rtcp_buf_v, &mut rtcp_buf_a) => {
+                            if got_rtcp {
+                                session_deadline.as_mut().reset(Instant::now() + client_timeout);
+                                peers.update(peer_id, None, None);
+                            }
+                        }
+                        _ = video_ticker.tick(), if video_playing => {
+                            let fault = options.fault.get();
+                            if let Some(delay) = injector.extra_delay(&fault) {
+                                tokio::select! {
+                                    biased;
+                                    _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                    _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => continue,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            if replay_deadline.is_some() && Instant::now() >= end {
+                                continue;
+                            }
+                            let s = active_stream.as_mut().unwrap();
+                            // Hot-swap media profile seamlessly when switch_media updates the channel.
+                            sync_media_profile(
+                                s,
+                                &router,
+                                &mut video_ticker,
+                                &mut audio_ticker,
+                                live_stats.as_ref(),
+                            );
+                            out.clear();
+                            let sent_bytes = s.advance_video(&mut out, &fault, &mut injector).await?;
+                            if !out.is_empty() {
+                                tokio::select! {
+                                    biased;
+                                    _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                    result = write(&mut writer, &out) => result?,
+                                }
+                            }
+                            if sent_bytes > 0 {
+                                peers.traffic.record(1, sent_bytes as u64);
+                                if let Some(ref stats) = live_stats {
+                                    stats.frames_sent.fetch_add(1, Ordering::Relaxed);
+                                    stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        _ = audio_ticker.tick(), if audio_playing => {
+                            if replay_deadline.is_some() && Instant::now() >= end {
+                                continue;
+                            }
+                            let fault = options.fault.get();
+                            let s = active_stream.as_mut().unwrap();
+                            sync_media_profile(
+                                s,
+                                &router,
+                                &mut video_ticker,
+                                &mut audio_ticker,
+                                live_stats.as_ref(),
+                            );
+                            out.clear();
+                            let sent_bytes = s.advance_audio(&mut out, &fault, &mut injector).await?;
+                            if !out.is_empty() {
+                                tokio::select! {
+                                    biased;
+                                    _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
+                                    result = write(&mut writer, &out) => result?,
+                                }
+                            }
+                            if sent_bytes > 0 {
+                                peers.traffic.record(0, sent_bytes as u64);
+                                if let Some(ref stats) = live_stats {
+                                    stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
-                    _ = video_ticker.tick(), if video_playing => {
-                        let fault = options.fault.get();
-                        if let Some(delay) = injector.extra_delay(&fault) {
-                            tokio::select! {
-                                biased;
-                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
-                                _ = tokio::time::sleep_until(end), if replay_deadline.is_some() => continue,
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                        if replay_deadline.is_some() && Instant::now() >= end {
-                            continue;
-                        }
-                        let s = active_stream.as_mut().unwrap();
-                        // Hot-swap media profile seamlessly when switch_media updates the channel.
-                        let latest = router.profile_for(s.source.channel(), s.source.is_sub());
-                        if !Arc::ptr_eq(&latest.clip, &s.profile.clip)
-                            || latest.fps != s.profile.fps
-                            || latest.bitrate_kbps != s.profile.bitrate_kbps
-                        {
-                            let old_fps = s.profile.fps;
-                            s.profile = latest;
-                            if s.profile.fps != old_fps {
-                                let base_ns = s.profile.frame_period().as_nanos() as f64;
-                                let scaled_ns = (base_ns / s.speed).clamp(2_000_000.0, 2_000_000_000.0) as u64;
-                                video_ticker = interval(Duration::from_nanos(scaled_ns));
-                                video_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                            }
-                            if let Some(ref stats) = live_stats {
-                                *stats.media_file.lock().unwrap() = s.profile.clip.id.clone();
-                                *stats.codec.lock().unwrap() = if s.audio.is_some() {
-                                    s.profile.codec_label()
-                                } else {
-                                    s.profile.clip.video_codec.as_str().to_owned()
-                                };
-                                stats.fps.store(u64::from(s.profile.fps), Ordering::Relaxed);
-                                stats.bitrate_kbps.store(u64::from(s.profile.effective_bitrate_kbps()), Ordering::Relaxed);
-                            }
-                        }
-                        out.clear();
-                        let sent_bytes = s.advance_video(&mut out, &fault, &mut injector).await?;
-                        if !out.is_empty() {
-                            tokio::select! {
-                                biased;
-                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
-                                result = write(&mut writer, &out) => result?,
-                            }
-                        }
-                        if sent_bytes > 0 {
-                            peers.traffic.record(1, sent_bytes as u64);
-                            if let Some(ref stats) = live_stats {
-                                stats.frames_sent.fetch_add(1, Ordering::Relaxed);
-                                stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
-                            }
-                        }
+                };
+                match frame {
+                    ClientFrame::Interleaved => {
+                        session_deadline
+                            .as_mut()
+                            .reset(Instant::now() + client_timeout);
+                        peers.update(peer_id, None, None);
                     }
-                    _ = audio_ticker.tick(), if audio_playing => {
-                        if replay_deadline.is_some() && Instant::now() >= end {
-                            continue;
-                        }
-                        let fault = options.fault.get();
-                        let s = active_stream.as_mut().unwrap();
-                        out.clear();
-                        let sent_bytes = s.advance_audio(&mut out, &fault, &mut injector).await?;
-                        if !out.is_empty() {
-                            tokio::select! {
-                                biased;
-                                _ = stream_cancelled(cancel.as_mut()) => return Ok(()),
-                                result = write(&mut writer, &out) => result?,
-                            }
-                        }
-                        if sent_bytes > 0 {
-                            peers.traffic.record(0, sent_bytes as u64);
-                            if let Some(ref stats) = live_stats {
-                                stats.bytes_sent.fetch_add(sent_bytes as u64, Ordering::Relaxed);
-                            }
-                        }
+                    ClientFrame::Request(req) => {
+                        session_deadline
+                            .as_mut()
+                            .reset(Instant::now() + client_timeout);
+                        break req;
                     }
                 }
             }
@@ -1875,6 +2109,20 @@ async fn client(
                     "",
                 )
                 .await?;
+            }
+            ("GET_PARAMETER", _) if stream_path.is_some() || target == "*" => {
+                if let Some(session) = active_stream.as_mut().filter(|_| session_matches) {
+                    respond(
+                        &mut writer,
+                        cseq,
+                        "200 OK",
+                        &format!("Session: {}\r\n", session.session),
+                        "",
+                    )
+                    .await?;
+                } else {
+                    respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
+                }
             }
             (_, None) => {
                 respond(&mut writer, cseq, "404 Not Found", "", "").await?;
@@ -1973,10 +2221,32 @@ async fn client(
                 }
 
                 let (track_transport, transport_resp) = match client_transport {
-                    ClientTransport::TcpInterleaved(rtp, rtcp) => (
-                        TrackTransport::TcpInterleaved(rtp, rtcp),
-                        format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}"),
-                    ),
+                    ClientTransport::TcpInterleaved(requested) => {
+                        let used = used_interleaved_channels(active_stream.as_ref());
+                        let pair = match requested {
+                            Some(pair) => {
+                                if channels_conflict(pair, &used) {
+                                    respond(&mut writer, cseq, "461 Unsupported Transport", "", "")
+                                        .await?;
+                                    continue;
+                                }
+                                pair
+                            }
+                            None => {
+                                let Some(pair) = allocate_interleaved_pair(&used) else {
+                                    respond(&mut writer, cseq, "461 Unsupported Transport", "", "")
+                                        .await?;
+                                    continue;
+                                };
+                                pair
+                            }
+                        };
+                        let (rtp, rtcp) = pair;
+                        (
+                            TrackTransport::TcpInterleaved(rtp, rtcp),
+                            format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}"),
+                        )
+                    }
                     ClientTransport::Udp {
                         rtp_port,
                         rtcp_port,
@@ -2172,7 +2442,7 @@ async fn client(
                 )
                 .await?;
             }
-            ("GET_PARAMETER" | "TEARDOWN", _) => {
+            ("TEARDOWN", _) => {
                 if let Some(session) = active_stream.as_mut().filter(|_| session_matches) {
                     respond(
                         &mut writer,
@@ -2182,10 +2452,8 @@ async fn client(
                         "",
                     )
                     .await?;
-                    if request.method == "TEARDOWN" {
-                        peers.stop_stream(peer_id);
-                        return Ok(());
-                    }
+                    peers.stop_stream(peer_id);
+                    return Ok(());
                 } else {
                     respond(&mut writer, cseq, "454 Session Not Found", "", "").await?;
                 }
@@ -2303,5 +2571,148 @@ mod tests {
         assert_eq!(session.replay_deadline(resumed), Some(end));
         assert_eq!(session.replay_position_at(end), Duration::from_secs(10));
         assert_eq!(session.replay_deadline(end), Some(end));
+    }
+
+    #[test]
+    fn parse_transport_header_handles_udp_fallback_port_bounds_and_optional_interleaved() {
+        // Invalid UDP client_port in first alternative must fall back to valid TCP alternative.
+        assert_eq!(
+            parse_transport_header(
+                "RTP/AVP;unicast;client_port=notaport,RTP/AVP/TCP;unicast;interleaved=0-1"
+            ),
+            Some(ClientTransport::TcpInterleaved(Some((0, 1))))
+        );
+        // Single port 65535 must be rejected (cannot pair with 65536).
+        assert_eq!(
+            parse_transport_header("RTP/AVP;unicast;client_port=65535"),
+            None
+        );
+        // Valid single port expands to (port, port + 1).
+        assert_eq!(
+            parse_transport_header("RTP/AVP;unicast;client_port=5000"),
+            Some(ClientTransport::Udp {
+                rtp_port: 5000,
+                rtcp_port: 5001,
+            })
+        );
+        // Omitted interleaved preserves None so SETUP allocates free channel pair.
+        assert_eq!(
+            parse_transport_header("RTP/AVP/TCP;unicast"),
+            Some(ClientTransport::TcpInterleaved(None))
+        );
+        // Interleaved channel conflict and allocation helpers.
+        assert_eq!(allocate_interleaved_pair(&[(0, 1)]), Some((2, 3)));
+        assert_eq!(allocate_interleaved_pair(&[(1, 2)]), Some((4, 5)));
+        assert!(channels_conflict((1, 2), &[(0, 1)]));
+        assert!(!channels_conflict((2, 3), &[(0, 1)]));
+    }
+
+    #[test]
+    fn rtsp_auth_supports_dynamic_password_lookup() {
+        let store = Arc::new(Mutex::new(BTreeMap::from([(
+            "alice".to_owned(),
+            "pass1".to_owned(),
+        )])));
+        let lookup_store = Arc::clone(&store);
+        let auth = RtspAuth {
+            mode: RtspAuthMode::Digest,
+            username: String::new(),
+            password: String::new(),
+            password_lookup: Some(Arc::new(move |u| {
+                lookup_store.lock().unwrap().get(u).cloned()
+            })),
+        };
+        let nonce = "deadbeef";
+        let make_req = |user: &str, pass: &str| {
+            let uri = "rtsp://127.0.0.1:8554/live";
+            let ha1 = md5_hex(&format!("{user}:{AUTH_REALM}:{pass}"));
+            let ha2 = md5_hex(&format!("DESCRIBE:{uri}"));
+            let resp = md5_hex(&format!("{ha1}:{nonce}:{ha2}"));
+            let mut headers = HashMap::new();
+            headers.insert(
+                "authorization".into(),
+                format!(
+                    "Digest username=\"{user}\", realm=\"{AUTH_REALM}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{resp}\""
+                ),
+            );
+            Request {
+                method: "DESCRIBE".into(),
+                target: uri.into(),
+                seq: 1,
+                headers,
+            }
+        };
+        assert!(verify_auth(&auth, nonce, &make_req("alice", "pass1")));
+        assert!(!verify_auth(&auth, nonce, &make_req("alice", "pass2")));
+        store.lock().unwrap().insert("alice".into(), "pass2".into());
+        assert!(!verify_auth(&auth, nonce, &make_req("alice", "pass1")));
+        assert!(verify_auth(&auth, nonce, &make_req("alice", "pass2")));
+        store.lock().unwrap().remove("alice");
+        assert!(!verify_auth(&auth, nonce, &make_req("alice", "pass2")));
+    }
+
+    #[tokio::test]
+    async fn rtsp_interleaved_rtcp_refreshes_session_timeout() {
+        let listener = bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let profile = StreamProfile::new(sim_media::builtin_clip(), Some(10), None);
+        let router =
+            ChannelMediaRouter::new(Arc::new(MediaLibrary::in_memory()), 1, profile, None, &[])
+                .unwrap();
+        let peers = Arc::new(RtspPeers::new(
+            1,
+            None,
+            Arc::new(TrafficMeter::default()),
+            SharedFaultProfile::default(),
+        ));
+        let peers_clone = Arc::clone(&peers);
+        let server_task = tokio::spawn(async move {
+            let (sock, peer_addr) = listener.accept().await.unwrap();
+            let peer_id = peers_clone.register(peer_addr);
+            let base = format!("rtsp://{addr}");
+            client_with_timeout(
+                sock,
+                peer_addr,
+                Ipv4Addr::LOCALHOST,
+                &base,
+                "127.0.0.1",
+                1,
+                router,
+                peers_clone,
+                peer_id,
+                RtspOptions::default(),
+                Duration::from_millis(250),
+            )
+            .await
+        });
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        // Send interleaved RTCP RR frames every 80ms across 400ms (> 250ms timeout).
+        let rtcp_rr = [b'$', 1, 0, 8, 0x80, 201, 0, 1, 0, 0, 0, 1];
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            sock.write_all(&rtcp_rr).await.unwrap();
+        }
+        // Connection must still respond to OPTIONS after surviving beyond 250ms via RTCP only.
+        sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = timeout(Duration::from_secs(1), sock.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("RTSP/1.0 200 OK")
+        );
+
+        // Now go completely silent and verify timeout triggers.
+        let result = timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::TimedOut));
     }
 }

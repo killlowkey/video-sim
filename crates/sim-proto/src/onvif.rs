@@ -38,6 +38,8 @@ const MAX_HTTP_BODY: usize = 256 * 1024;
 const MAX_CLIENTS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHANNELS: u16 = 16;
+const MAX_PRESETS: usize = 256;
+const MAX_PRESET_TOKEN_LEN: usize = 128;
 const WS_DISCOVERY_MCAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const WS_DISCOVERY_PORT: u16 = 3702;
 
@@ -587,6 +589,120 @@ async fn serve_soap(
     Ok(())
 }
 
+enum HeaderReadError {
+    TooLarge,
+    Io,
+}
+
+enum BodyReadError {
+    TooLarge,
+    BadRequest,
+    Io,
+}
+
+fn sanitize_http_host(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 255 {
+        return None;
+    }
+    let (host_part, port_part) = if let Some(rest) = s.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return None;
+        }
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':')?),
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = s.rsplit_once(':') {
+        (h.to_owned(), Some(p))
+    } else {
+        (s.to_owned(), None)
+    };
+    if !host_part.starts_with('[')
+        && (host_part.is_empty()
+            || !host_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return None;
+    }
+    if let Some(p) = port_part {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return None;
+        }
+        Some(format!("{host_part}:{p}"))
+    } else {
+        Some(host_part)
+    }
+}
+
+async fn read_chunked_body(
+    reader: &mut BufReader<&mut TcpStream>,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut limited = (&mut *reader).take(1025);
+        let n = limited
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| BodyReadError::Io)?;
+        if n == 0 {
+            return Err(BodyReadError::Io);
+        }
+        if line.len() > 1024 {
+            return Err(BodyReadError::BadRequest);
+        }
+        let size_line = std::str::from_utf8(&line)
+            .map_err(|_| BodyReadError::BadRequest)?
+            .trim();
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(BodyReadError::BadRequest);
+        }
+        let chunk_size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| BodyReadError::BadRequest)?;
+        if chunk_size == 0 {
+            loop {
+                line.clear();
+                let mut limited = (&mut *reader).take(1025);
+                let n = limited
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .map_err(|_| BodyReadError::Io)?;
+                if n == 0 || line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+                if line.len() > 1024 {
+                    return Err(BodyReadError::BadRequest);
+                }
+            }
+            return Ok(body);
+        }
+        if body.len().saturating_add(chunk_size) > MAX_HTTP_BODY {
+            return Err(BodyReadError::TooLarge);
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .await
+            .map_err(|_| BodyReadError::Io)?;
+        line.clear();
+        let mut limited = (&mut *reader).take(3);
+        let n = limited
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| BodyReadError::Io)?;
+        if n == 0 || (line != b"\r\n" && line != b"\n") {
+            return Err(BodyReadError::BadRequest);
+        }
+    }
+}
+
 async fn handle_http(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
@@ -596,60 +712,123 @@ async fn handle_http(
     let mut reader = BufReader::new(&mut stream);
     let mut header_bytes = Vec::new();
     let read_res = timeout(IO_TIMEOUT, async {
+        let mut limited = (&mut reader).take((MAX_HTTP_HEADER + 1) as u64);
         loop {
             let offset = header_bytes.len();
+            let n = limited
+                .read_until(b'\n', &mut header_bytes)
+                .await
+                .map_err(|_| HeaderReadError::Io)?;
             if header_bytes.len() > MAX_HTTP_HEADER {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "header too large",
-                ));
+                return Err(HeaderReadError::TooLarge);
             }
-            if reader.read_until(b'\n', &mut header_bytes).await? == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            if n == 0 {
+                return Err(HeaderReadError::Io);
             }
             if header_bytes[offset..] == *b"\r\n" || header_bytes[offset..] == *b"\n" {
                 break;
             }
         }
-        Ok::<_, io::Error>(())
+        Ok::<_, HeaderReadError>(())
     })
     .await;
-    if read_res.is_err() || read_res.unwrap().is_err() {
-        return Ok(());
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(HeaderReadError::TooLarge)) => {
+            drop(reader);
+            return write_http(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                "",
+            )
+            .await;
+        }
+        _ => return Ok(()),
     }
 
     let header_str = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_str.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut req_parts = request_line.split_whitespace();
-    let method = req_parts.next().unwrap_or("GET");
-    let target = req_parts.next().unwrap_or("/");
+    let method = req_parts.next().unwrap_or("GET").to_owned();
+    let target = req_parts.next().unwrap_or("/").to_owned();
     let mut host = format!("{}:{}", ctx.display_host(), ctx.http_port);
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut bad_request = false;
     for line in lines {
+        if line.is_empty() {
+            break;
+        }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") && !v.trim().is_empty() {
-                host = v.trim().to_owned();
-            } else if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("host") && !val.is_empty() {
+                if let Some(valid_host) = sanitize_http_host(val) {
+                    host = valid_host;
+                }
+            } else if key.eq_ignore_ascii_case("content-length") {
+                match val.parse::<usize>() {
+                    Ok(len) => {
+                        if content_len.is_some_and(|prev| prev != len) {
+                            bad_request = true;
+                        } else {
+                            content_len = Some(len);
+                        }
+                    }
+                    Err(_) => {
+                        bad_request = true;
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
             }
         }
     }
-    if content_len > MAX_HTTP_BODY {
-        return write_http(&mut stream, "413 Payload Too Large", "text/plain", "").await;
+    if bad_request {
+        drop(reader);
+        return write_http(&mut stream, "400 Bad Request", "text/plain", "").await;
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0
-        && timeout(IO_TIMEOUT, reader.read_exact(&mut body))
-            .await
-            .is_err()
-    {
-        return Ok(());
-    }
+    let body = if is_chunked {
+        match timeout(IO_TIMEOUT, read_chunked_body(&mut reader)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(BodyReadError::TooLarge)) => {
+                drop(reader);
+                return write_http(&mut stream, "413 Payload Too Large", "text/plain", "").await;
+            }
+            Ok(Err(BodyReadError::BadRequest)) => {
+                drop(reader);
+                return write_http(&mut stream, "400 Bad Request", "text/plain", "").await;
+            }
+            _ => return Ok(()),
+        }
+    } else {
+        let content_len = content_len.unwrap_or(0);
+        if content_len > MAX_HTTP_BODY {
+            drop(reader);
+            return write_http(&mut stream, "413 Payload Too Large", "text/plain", "").await;
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0
+            && !matches!(
+                timeout(IO_TIMEOUT, reader.read_exact(&mut body)).await,
+                Ok(Ok(_))
+            )
+        {
+            return Ok(());
+        }
+        body
+    };
+    drop(reader);
 
     if method.eq_ignore_ascii_case("GET") {
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         if path == "/snapshot" || path.starts_with("/snapshot/") {
             let channel = parse_snapshot_channel(path, query).unwrap_or(1);
             if channel == 0 || channel > ctx.cfg.channels {
@@ -743,7 +922,11 @@ async fn write_http_bytes(
 }
 
 fn host_ip_only(host: &str) -> &str {
-    host.split(':').next().unwrap_or("127.0.0.1")
+    if let Some(end) = host.strip_prefix('[').and_then(|s| s.find(']')) {
+        &host[..end + 2]
+    } else {
+        host.split(':').next().unwrap_or("127.0.0.1")
+    }
 }
 
 fn dispatch_soap(
@@ -776,8 +959,9 @@ fn dispatch_soap(
         );
     }
 
-    let host_ip = host_ip_only(host);
-    let base_http = format!("http://{host}/onvif");
+    let escaped_host = xml_escape(host);
+    let host_ip = xml_escape(host_ip_only(host));
+    let base_http = format!("http://{escaped_host}/onvif");
     let body = match action {
         "GetSystemDateAndTime" => build_system_datetime(),
         "GetCapabilities" => build_capabilities(&base_http, ctx.cfg.ptz_enabled),
@@ -835,9 +1019,9 @@ fn dispatch_soap(
                 .filter(|&n| n >= 1 && n <= ctx.cfg.channels)
                 .unwrap_or(1);
             let uri = if ctx.cfg.channels == 1 && ch_idx == 1 {
-                format!("http://{host}/snapshot")
+                format!("http://{escaped_host}/snapshot")
             } else {
-                format!("http://{host}/snapshot?channel={ch_idx}")
+                format!("http://{escaped_host}/snapshot?channel={ch_idx}")
             };
             format!(
                 "<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>{uri}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT60S</tt:Timeout></trt:MediaUri></trt:GetSnapshotUriResponse>"
@@ -859,8 +1043,9 @@ fn dispatch_soap(
             let ptz = ctx.ptz.lock().unwrap().clone();
             let mut items = String::new();
             for (token, (p, t, z)) in &ptz.presets {
+                let esc = xml_escape(token);
                 items.push_str(&format!(
-                    "<tptz:Preset token=\"{token}\"><tt:Name>{token}</tt:Name><tt:PTZPosition><tt:PanTilt x=\"{p:.3}\" y=\"{t:.3}\"/><tt:Zoom x=\"{z:.3}\"/></tt:PTZPosition></tptz:Preset>"
+                    "<tptz:Preset token=\"{esc}\"><tt:Name>{esc}</tt:Name><tt:PTZPosition><tt:PanTilt x=\"{p:.3}\" y=\"{t:.3}\"/><tt:Zoom x=\"{z:.3}\"/></tt:PTZPosition></tptz:Preset>"
                 ));
             }
             format!("<tptz:GetPresetsResponse>{items}</tptz:GetPresetsResponse>")
@@ -869,8 +1054,23 @@ fn dispatch_soap(
             let mut ptz = ctx.ptz.lock().unwrap();
             let token = find_text(action_node, "PresetToken")
                 .or_else(|| find_text(action_node, "PresetName"))
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("Preset_{}", ptz.presets.len() + 1));
+            if token.len() > MAX_PRESET_TOKEN_LEN {
+                return (
+                    "400 Bad Request",
+                    soap_fault("Sender", "PresetToken exceeds maximum length"),
+                    Some(action_owned),
+                );
+            }
+            if !ptz.presets.contains_key(&token) && ptz.presets.len() >= MAX_PRESETS {
+                return (
+                    "400 Bad Request",
+                    soap_fault("Sender", "Maximum number of presets reached"),
+                    Some(action_owned),
+                );
+            }
             let pos = (ptz.pan, ptz.tilt, ptz.zoom);
             ptz.presets.insert(token.clone(), pos);
             format!(
@@ -902,32 +1102,53 @@ fn dispatch_soap(
 }
 
 fn apply_soap_ptz(ctx: &OnvifContext, action: &str, node: roxmltree::Node<'_, '_>) {
+    let target_tag = match action {
+        "AbsoluteMove" => "Position",
+        "RelativeMove" => "Translation",
+        "ContinuousMove" => "Velocity",
+        _ => return,
+    };
+    let Some(scope) = node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == target_tag)
+    else {
+        return;
+    };
     let mut ptz = ctx.ptz.lock().unwrap();
-    if let Some(pt) = node
+    if let Some(pt) = scope
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "PanTilt")
     {
         let x = pt
             .attribute("x")
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0);
+            .filter(|v| v.is_finite());
         let y = pt
             .attribute("y")
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0);
+            .filter(|v| v.is_finite());
         if action == "AbsoluteMove" {
-            ptz.pan = x.clamp(-1.0, 1.0);
-            ptz.tilt = y.clamp(-1.0, 1.0);
+            if let Some(x) = x {
+                ptz.pan = x.clamp(-1.0, 1.0);
+            }
+            if let Some(y) = y {
+                ptz.tilt = y.clamp(-1.0, 1.0);
+            }
         } else {
-            ptz.pan = (ptz.pan + x * 0.25).clamp(-1.0, 1.0);
-            ptz.tilt = (ptz.tilt + y * 0.25).clamp(-1.0, 1.0);
+            if let Some(x) = x {
+                ptz.pan = (ptz.pan + x * 0.25).clamp(-1.0, 1.0);
+            }
+            if let Some(y) = y {
+                ptz.tilt = (ptz.tilt + y * 0.25).clamp(-1.0, 1.0);
+            }
         }
     }
-    if let Some(z) = node
+    if let Some(z) = scope
         .descendants()
         .find(|n| n.is_element() && n.tag_name().name() == "Zoom")
         .and_then(|n| n.attribute("x"))
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
     {
         if action == "AbsoluteMove" {
             ptz.zoom = z.clamp(0.0, 1.0);
@@ -1078,6 +1299,23 @@ fn build_encoder_configs(ctx: &OnvifContext) -> String {
     )
 }
 
+fn build_audio_encoder_xml(profile: &StreamProfile, ch: u16, is_sub: bool) -> String {
+    profile
+        .effective_audio()
+        .map(|a| {
+            let a_enc = match a.codec {
+                sim_media::AudioCodec::Aac => "AAC",
+                sim_media::AudioCodec::Pcma | sim_media::AudioCodec::Pcmu => "G711",
+            };
+            let suffix = if is_sub { "_Sub" } else { "" };
+            format!(
+                "<tt:AudioEncoderConfiguration token=\"AudioEncoder_{ch}{suffix}\"><tt:Name>Audio_CH{ch}{suffix}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{a_enc}</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>{}</tt:SampleRate></tt:AudioEncoderConfiguration>",
+                a.sample_rate / 1000
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn build_profiles(ctx: &OnvifContext) -> String {
     let mut profiles = String::new();
     for ch in 1..=ctx.cfg.channels {
@@ -1090,19 +1328,7 @@ fn build_profiles(ctx: &OnvifContext) -> String {
         } else {
             String::new()
         };
-        let audio_xml = main
-            .effective_audio()
-            .map(|a| {
-                let a_enc = match a.codec {
-                    sim_media::AudioCodec::Aac => "AAC",
-                    sim_media::AudioCodec::Pcma | sim_media::AudioCodec::Pcmu => "G711",
-                };
-                format!(
-                    "<tt:AudioEncoderConfiguration token=\"AudioEncoder_{ch}\"><tt:Name>Audio_CH{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{a_enc}</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>{}</tt:SampleRate></tt:AudioEncoderConfiguration>",
-                    a.sample_rate / 1000
-                )
-            })
-            .unwrap_or_default();
+        let audio_xml = build_audio_encoder_xml(&main, ch, false);
         profiles.push_str(&format!(
             "<trt:Profiles token=\"Profile_{ch}\" fixed=\"true\">\
 <tt:Name>Channel_{ch}</tt:Name>\
@@ -1116,12 +1342,13 @@ fn build_profiles(ctx: &OnvifContext) -> String {
         if ctx.router.has_sub_stream() {
             let sub = ctx.router.profile_for(ch, true);
             let sub_enc = sub.clip.video_codec.as_str();
+            let sub_audio_xml = build_audio_encoder_xml(&sub, ch, true);
             profiles.push_str(&format!(
                 "<trt:Profiles token=\"Profile_{ch}_Sub\" fixed=\"true\">\
 <tt:Name>Channel_{ch}_Sub</tt:Name>\
 <tt:VideoSourceConfiguration token=\"VideoSourceConfig_{ch}\"><tt:Name>Source_{ch}</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>VideoSource_{ch}</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"640\" height=\"360\"/></tt:VideoSourceConfiguration>\
 <tt:VideoEncoderConfiguration token=\"VideoEncoder_{ch}_Sub\"><tt:Name>{sub_enc}_CH{ch}_Sub</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>{sub_enc}</tt:Encoding><tt:Resolution><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:Resolution><tt:Quality>3</tt:Quality><tt:RateControl><tt:FrameRateLimit>{}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl></tt:VideoEncoderConfiguration>\
-{audio_xml}\
+{sub_audio_xml}\
 </trt:Profiles>",
                 sub.fps,
                 sub.effective_bitrate_kbps()
@@ -1395,6 +1622,7 @@ fn build_probe_matches(
     probe_xml: &str,
     devices: &[Arc<OnvifContext>],
     instance_id: u64,
+    mut next_msg_num: impl FnMut() -> u64,
 ) -> Vec<String> {
     let Ok(doc) = roxmltree::Document::parse(probe_xml) else {
         return Vec::new();
@@ -1433,7 +1661,7 @@ fn build_probe_matches(
         .unwrap_or("urn:uuid:00000000-0000-0000-0000-000000000000");
 
     let mut out = Vec::new();
-    for (idx, ctx) in devices.iter().enumerate() {
+    for ctx in devices {
         let scopes = device_discovery_scopes(ctx);
         if !required_scopes.is_empty()
             && !required_scopes
@@ -1444,7 +1672,7 @@ fn build_probe_matches(
         }
         let msg_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let xaddr = device_xaddr(ctx);
-        let msg_num = idx as u64 + 1;
+        let msg_num = next_msg_num();
         out.push(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
@@ -1568,7 +1796,10 @@ impl DiscoveryHub {
                         if devices.is_empty() {
                             continue;
                         }
-                        let replies = build_probe_matches(&text, &devices, self.instance_id);
+                        let replies =
+                            build_probe_matches(&text, &devices, self.instance_id, || {
+                                self.next_seq()
+                            });
                         for reply in replies {
                             let _ = socket.send_to(reply.as_bytes(), peer).await;
                         }
@@ -1836,15 +2067,235 @@ mod tests {
   </e:Body>
 </e:Envelope>"#;
 
-        let replies = build_probe_matches(probe, &[Arc::clone(&ctx)], 1);
+        let seq = AtomicU64::new(10);
+        let replies = build_probe_matches(probe, &[Arc::clone(&ctx)], 1, || {
+            seq.fetch_add(1, Ordering::Relaxed)
+        });
         assert_eq!(replies.len(), 1);
         assert!(replies[0].contains("ProbeMatches"));
+        assert!(replies[0].contains("MessageNumber=\"10\""));
         assert!(replies[0].contains("<wsa:RelatesTo>uuid:probe-test-12345</wsa:RelatesTo>"));
         assert!(replies[0].contains("http://192.168.10.20:8089/onvif/device_service"));
         assert!(replies[0].contains(&ctx.endpoint_uuid));
 
+        // Subsequent probe must receive strictly higher monotonic MessageNumber.
+        let replies2 = build_probe_matches(probe, &[Arc::clone(&ctx)], 1, || {
+            seq.fetch_add(1, Ordering::Relaxed)
+        });
+        assert!(replies2[0].contains("MessageNumber=\"11\""));
+
         // Non-matching type should yield no replies
         let printer_probe = probe.replace("dn:NetworkVideoTransmitter", "wsdp:Printer");
-        assert!(build_probe_matches(&printer_probe, &[ctx], 2).is_empty());
+        assert!(
+            build_probe_matches(&printer_probe, &[ctx], 2, || {
+                seq.fetch_add(1, Ordering::Relaxed)
+            })
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn onvif_http_hardening_chunked_presets_ptz_and_sub_audio() {
+        let driver = OnvifDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let instance = driver
+            .start(DeviceSpec {
+                id: "cam-onvif-hardening".into(),
+                name: "ONVIF安全回归".into(),
+                driver: "onvif".into(),
+                config: json!({
+                    "port": 0,
+                    "rtsp_port": 0,
+                    "channels": 1,
+                    "audio_mode": "force_aac",
+                    "sub_fps": 10,
+                    "discovery_enabled": false
+                }),
+            })
+            .await
+            .unwrap();
+        let xaddr = instance.snapshot().await.details["xaddr"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let addr = xaddr
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/onvif/device_service")
+            .unwrap();
+
+        // 1. Oversized HTTP header must return 431.
+        {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let huge = "X".repeat(MAX_HTTP_HEADER + 64);
+            let req = format!("GET / HTTP/1.1\r\nX-Huge: {huge}\r\n\r\n");
+            let _ = sock.write_all(req.as_bytes()).await;
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp).await;
+            assert!(resp.starts_with("HTTP/1.1 431"), "resp={resp}");
+        }
+
+        // 2. Invalid Content-Length must return 400.
+        {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /onvif/device_service HTTP/1.1\r\nHost: {addr}\r\nContent-Length: notanumber\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400"), "resp={resp}");
+        }
+
+        // 3. Truncated body (EOF before Content-Length) must NOT execute SOAP mutation.
+        {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let partial = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><SetPreset><PresetToken>Ghost</PresetToken></SetPreset>";
+            let req = format!(
+                "POST /onvif/ptz_service HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}",
+                partial.len() + 64
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp).await;
+            assert!(
+                resp.is_empty(),
+                "truncated request should not succeed: {resp}"
+            );
+        }
+
+        // 4. Transfer-Encoding: chunked SOAP request succeeds.
+        {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let xml = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetProfiles/></s:Body></s:Envelope>";
+            let (part1, part2) = xml.split_at(xml.len() / 2);
+            let req = format!(
+                "POST /onvif/media_service HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{part1}\r\n{:x}\r\n{part2}\r\n0\r\n\r\n",
+                part1.len(),
+                part2.len()
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+            // Verify distinct main and sub AudioEncoderConfiguration tokens.
+            assert!(resp.contains("token=\"AudioEncoder_1\""), "resp={resp}");
+            assert!(resp.contains("token=\"AudioEncoder_1_Sub\""), "resp={resp}");
+        }
+
+        // 5. Malicious Host header must not inject raw XML into GetCapabilities.
+        {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            let xml = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetCapabilities/></s:Body></s:Envelope>";
+            let req = format!(
+                "POST /onvif/device_service HTTP/1.1\r\nHost: evil<tag>&\"'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                xml.len()
+            );
+            sock.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).await.unwrap();
+            let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+            assert!(
+                roxmltree::Document::parse(body).is_ok(),
+                "invalid XML: {body}"
+            );
+            assert!(!body.contains("evil<tag>"));
+        }
+
+        // 6. SetPreset with XML metacharacters produces valid escaped GetPresets XML;
+        //    oversized token is rejected with 400.
+        let special = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><SetPreset><PresetToken>Door&amp;&lt;1&gt;\"</PresetToken></SetPreset></s:Body></s:Envelope>",
+        )
+        .await;
+        assert!(special.starts_with("HTTP/1.1 200 OK"), "{special}");
+        let presets_resp = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetPresets/></s:Body></s:Envelope>",
+        )
+        .await;
+        let (_, presets_xml) = presets_resp.split_once("\r\n\r\n").unwrap();
+        assert!(
+            roxmltree::Document::parse(presets_xml).is_ok(),
+            "GetPresets XML must remain well-formed: {presets_xml}"
+        );
+        assert!(presets_xml.contains("Door&amp;&lt;1&gt;&quot;"));
+
+        let too_long = "P".repeat(MAX_PRESET_TOKEN_LEN + 1);
+        let long_resp = post_soap(
+            addr,
+            &format!(
+                "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><SetPreset><PresetToken>{too_long}</PresetToken></SetPreset></s:Body></s:Envelope>"
+            ),
+        )
+        .await;
+        assert!(long_resp.starts_with("HTTP/1.1 400"), "{long_resp}");
+
+        // 7. AbsoluteMove ignores <Speed> appearing before <Position> and filters NaN.
+        let move_resp = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><AbsoluteMove>\
+             <Speed><PanTilt x=\"0.9\" y=\"0.9\"/><Zoom x=\"0.9\"/></Speed>\
+             <Position><PanTilt x=\"0.3\" y=\"-0.4\"/><Zoom x=\"0.5\"/></Position>\
+             </AbsoluteMove></s:Body></s:Envelope>",
+        )
+        .await;
+        assert!(move_resp.starts_with("HTTP/1.1 200 OK"));
+        let nan_resp = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><AbsoluteMove>\
+             <Position><PanTilt x=\"NaN\" y=\"inf\"/><Zoom x=\"NaN\"/></Position>\
+             </AbsoluteMove></s:Body></s:Envelope>",
+        )
+        .await;
+        assert!(nan_resp.starts_with("HTTP/1.1 200 OK"));
+        let status = post_soap(
+            addr,
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><GetStatus/></s:Body></s:Envelope>",
+        )
+        .await;
+        assert!(status.contains("x=\"0.300\" y=\"-0.400\""), "{status}");
+        assert!(status.contains("<tt:Zoom x=\"0.500\"/>"), "{status}");
+
+        // 8. Preset table capacity limit (MAX_PRESETS = 256).
+        let cap_ctx = OnvifContext {
+            device_id: "cam-preset-cap".into(),
+            endpoint_uuid: stable_endpoint_uuid("cam-preset-cap"),
+            name: "Cap".into(),
+            cfg: Config::parse(&json!({})).unwrap(),
+            http_port: 8080,
+            rtsp_port: 8554,
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            router: ChannelMediaRouter::new(
+                Arc::new(MediaLibrary::in_memory()),
+                1,
+                StreamProfile::new(sim_media::builtin_clip(), Some(15), None),
+                None,
+                &[],
+            )
+            .unwrap(),
+            channel_status: crate::rtsp::RtspChannelStatus::for_test(1),
+            ptz: Mutex::new(PtzState::default()),
+            soap_peers: Mutex::new(BTreeMap::new()),
+        };
+        {
+            let mut ptz = cap_ctx.ptz.lock().unwrap();
+            for i in 0..MAX_PRESETS {
+                ptz.presets.insert(format!("P_{i}"), (0.0, 0.0, 0.0));
+            }
+        }
+        let (cap_status, _, _) = dispatch_soap(
+            &cap_ctx,
+            "127.0.0.1:8080",
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body><SetPreset><PresetToken>Overflow</PresetToken></SetPreset></s:Body></s:Envelope>",
+        );
+        assert_eq!(cap_status, "400 Bad Request");
+
+        instance.stop().await.unwrap();
     }
 }

@@ -25,6 +25,7 @@ pub const MCP_SETTINGS_KEY: &str = "mcp_settings";
 pub const TRAFFIC_STATS_KEY: &str = "traffic_stats";
 const MAX_MEDIA_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ACTION_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_BULK_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -34,6 +35,7 @@ pub struct ApiState {
     pub mcp_settings: Arc<RwLock<McpSettings>>,
     pub media: Arc<MediaLibrary>,
     pub traffic: Arc<TrafficMeter>,
+    pub settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub fn validate_mcp_token(value: &str) -> Result<(), String> {
@@ -72,6 +74,11 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/actions/{action}", post(action))
         .layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES));
 
+    let bulk_routes = Router::new()
+        .route("/api/v1/devices/batch", post(batch))
+        .route("/api/v1/import", post(import_config))
+        .layer(DefaultBodyLimit::max(MAX_BULK_BODY_BYTES));
+
     Router::new()
         .route(
             "/api/v1/health",
@@ -90,10 +97,8 @@ pub fn routes(state: ApiState) -> Router {
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/streams", get(streams_handler))
         .route("/api/v1/devices", get(list).post(create))
-        .route("/api/v1/devices/batch", post(batch))
         .route("/api/v1/devices/bulk-create", post(bulk_create))
         .route("/api/v1/export", get(export_config))
-        .route("/api/v1/import", post(import_config))
         .route(
             "/api/v1/devices/{id}",
             get(get_one).put(update).delete(remove),
@@ -111,6 +116,7 @@ pub fn routes(state: ApiState) -> Router {
             get(get_platform_settings).put(put_platform_settings),
         )
         .route("/api/v1/network/interfaces", get(network_interfaces))
+        .merge(bulk_routes)
         .merge(device_actions)
         .merge(media_upload)
         .with_state(state)
@@ -288,8 +294,11 @@ async fn import_config(
             .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
     }
 
-    // In replace mode, validate all devices first so a broken bundle never wipes existing data
+    // In replace mode, validate capacity and all devices first so a broken bundle never wipes existing data
     if mode == "replace" {
+        if req.bundle.devices.len() > sim_engine::MAX_DEVICES {
+            return Err(ApiError(Error::Conflict("导入配置超过设备数量上限")));
+        }
         for (idx, item) in req.bundle.devices.iter().enumerate() {
             state
                 .engine
@@ -309,13 +318,17 @@ async fn import_config(
     if mode == "replace" {
         let existing = state.engine.list().await?;
         for dev in existing {
-            state.engine.delete(&dev.id).await?;
-            deleted += 1;
+            match state.engine.delete(&dev.id).await {
+                Ok(()) => deleted += 1,
+                Err(Error::Missing) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 
     let mut settings_updated = false;
-    if req.include_settings {
+    if req.include_settings && (next_gb.is_some() || next_platform.is_some()) {
+        let _guard = state.settings_lock.lock().await;
         if let Some(gb) = next_gb {
             let serialized = serde_json::to_value(&gb)
                 .map_err(|e| ApiError(Error::Driver(DriverError::Invalid(e.to_string()))))?;
@@ -447,6 +460,7 @@ async fn put_gb_settings(
         .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
     let serialized = serde_json::to_value(&input)
         .map_err(|e| ApiError(Error::Driver(DriverError::Invalid(e.to_string()))))?;
+    let _guard = state.settings_lock.lock().await;
     state
         .engine
         .set_setting(GB_SETTINGS_KEY, serialized)
@@ -473,6 +487,7 @@ async fn put_platform_settings(
         .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
     let serialized = serde_json::to_value(&input)
         .map_err(|e| ApiError(Error::Driver(DriverError::Invalid(e.to_string()))))?;
+    let _guard = state.settings_lock.lock().await;
     state
         .engine
         .set_setting(PLATFORM_SETTINGS_KEY, serialized)
@@ -490,6 +505,7 @@ async fn put_mcp_settings(
     State(state): State<ApiState>,
     Json(input): Json<UpdateMcpSettings>,
 ) -> Result<Json<Value>, ApiError> {
+    let _guard = state.settings_lock.lock().await;
     let current = state.mcp_settings.read().unwrap().clone();
     let next_auth_enabled = input.auth_enabled.unwrap_or(current.auth_enabled);
     let next_token = if input.regenerate_token {
@@ -646,18 +662,21 @@ async fn upload_media(
         .into_response()
 }
 
-async fn delete_media(
-    State(state): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let removed = state
-        .media
-        .delete(&id)
-        .map_err(|msg| ApiError(Error::Driver(DriverError::Invalid(msg))))?;
-    if removed {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError(Error::Missing))
+async fn delete_media(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
+    let media = Arc::clone(&state.media);
+    match tokio::task::spawn_blocking(move || media.delete(&id)).await {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "媒体文件不存在" })),
+        )
+            .into_response(),
+        Ok(Err(msg)) => ApiError(Error::Driver(DriverError::Invalid(msg))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("删除媒体任务异常: {err}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -852,13 +871,17 @@ fn extract_device_channels(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !base_id.is_empty() {
-                for i in 0..count {
-                    if count == 1 {
-                        channel_ids.push(base_id.to_owned());
-                    } else if base_id.len() == 20 {
-                        let prefix = &base_id[..13];
-                        channel_ids.push(format!("{prefix}{:07}", i + 1));
-                    } else {
+                if count == 1 {
+                    channel_ids.push(base_id.to_owned());
+                } else if base_id.len() == 20 && base_id.is_ascii() {
+                    let prefix = &base_id[..10];
+                    let base_seq: u64 = base_id[13..].parse().unwrap_or(1);
+                    for i in 0..count {
+                        let seq = (base_seq + i as u64) % 10_000_000;
+                        channel_ids.push(format!("{prefix}132{seq:07}"));
+                    }
+                } else {
+                    for i in 0..count {
                         channel_ids.push(format!("{base_id}#{}", i + 1));
                     }
                 }
@@ -911,10 +934,13 @@ fn extract_device_channels(
             let base_url = cfg
                 .get("target_url")
                 .and_then(Value::as_str)
-                .unwrap_or("rtmp://");
+                .unwrap_or("rtmp://")
+                .trim();
             for i in 1..=count {
                 if count == 1 {
                     urls.push(base_url.to_owned());
+                } else if let Some((before, query)) = base_url.split_once('?') {
+                    urls.push(format!("{before}_ch{i}?{query}"));
                 } else {
                     urls.push(format!("{base_url}_ch{i}"));
                 }
@@ -972,11 +998,13 @@ fn extract_device_channels(
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .clamp(1, 64) as usize;
-        let port = cfg
-            .get("rtsp_port")
-            .or_else(|| cfg.get("port"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let port = if device.driver == "rtsp" {
+            cfg.get("port")
+        } else {
+            cfg.get("rtsp_port")
+        }
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
         for i in 1..=count {
             let ep = if port > 0 {
                 if count == 1 {
@@ -996,10 +1024,7 @@ fn extract_device_channels(
         .map(|(idx, ep)| {
             let active_count = active_streams
                 .iter()
-                .filter(|s| {
-                    ep.ends_with(&s.channel_id)
-                        || (idx == 0 && (s.channel_id == "/live" || s.channel_id == "/live/ch1"))
-                })
+                .filter(|s| rtsp_stream_matches_channel(&ep, idx, &s.channel_id))
                 .count();
             DeviceChannelStream {
                 device_id: device.id.clone(),
@@ -1018,6 +1043,49 @@ fn extract_device_channels(
             }
         })
         .collect()
+}
+
+fn endpoint_path(endpoint: &str) -> Option<&str> {
+    let after_scheme = endpoint.split_once("://")?.1;
+    let slash = after_scheme.find('/')?;
+    let path = after_scheme[slash..]
+        .split('?')
+        .next()?
+        .trim_end_matches('/');
+    (!path.is_empty()).then_some(path)
+}
+
+fn path_matches_prefix(stream_path: &str, prefix: &str) -> bool {
+    stream_path == prefix
+        || stream_path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn rtsp_stream_matches_channel(endpoint: &str, idx: usize, channel_id: &str) -> bool {
+    let stream_path = channel_id
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if stream_path.is_empty() {
+        return false;
+    }
+    let Some(ep_path) = endpoint_path(endpoint) else {
+        return false;
+    };
+    if path_matches_prefix(stream_path, ep_path) {
+        return true;
+    }
+    if let Some(uniview_prefix) = ep_path.strip_suffix("/s0/live")
+        && path_matches_prefix(stream_path, uniview_prefix)
+    {
+        return true;
+    }
+    idx == 0
+        && path_matches_prefix(ep_path, "/live")
+        && matches!(stream_path, "/live" | "/live/main" | "/live/sub")
 }
 
 async fn streams_handler(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {

@@ -24,8 +24,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sim_engine::Engine;
 use sim_sdk::{
-    BatchDevicesRequest, BulkCreateDevicesRequest, CreateDevice, GbAlarmInput, McpSettings,
-    UpdateDevice, empty_config,
+    BatchDevicesRequest, BulkCreateDevicesRequest, BulkCreateResult, CreateDevice, DeviceSpec,
+    DriverError, GbAlarmInput, McpSettings, UpdateDevice, empty_config,
 };
 use std::{
     sync::{Arc, RwLock},
@@ -35,6 +35,80 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 const MAX_MCP_BODY_BYTES: usize = 20 * 1024 * 1024;
+const RESTRICTED_GB_FIELDS: &[&str] = &[
+    "upstream",
+    "upstream_host",
+    "upstream_port",
+    "media_port_min",
+    "media_port_max",
+    "password",
+];
+
+fn has_unsafe_media_path(raw: &str) -> bool {
+    raw.contains('/') || raw.contains('\\') || raw.contains("..") || raw.contains(':')
+}
+
+fn validate_media_field(obj: &Map<String, Value>, key: &str) -> Result<(), sim_engine::Error> {
+    if let Some(raw) = obj.get(key).and_then(Value::as_str)
+        && has_unsafe_media_path(raw)
+    {
+        return Err(DriverError::Invalid(format!(
+            "MCP 不允许在 {key} 中使用路径分隔符、.. 或盘符前缀"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_mcp_device_config(driver: &str, config: &Value) -> Result<(), sim_engine::Error> {
+    let Some(obj) = config.as_object() else {
+        return Ok(());
+    };
+    if driver == "gb28181" {
+        for &field in RESTRICTED_GB_FIELDS {
+            if let Some(val) = obj.get(field)
+                && !val.is_null()
+            {
+                return Err(
+                    DriverError::Invalid(format!("MCP 不允许配置国标受限字段: {field}")).into(),
+                );
+            }
+        }
+    }
+    validate_media_field(obj, "media_file")?;
+    validate_media_field(obj, "sub_media_file")?;
+    if let Some(channels) = obj.get("channel_media").and_then(Value::as_array) {
+        for item in channels {
+            if let Some(ch_obj) = item.as_object() {
+                validate_media_field(ch_obj, "media_file")?;
+                validate_media_field(ch_obj, "sub_media_file")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redact_passwords(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k.eq_ignore_ascii_case("password") {
+                    if !v.is_null() && v.as_str() != Some("") {
+                        *v = Value::String("***".into());
+                    }
+                } else {
+                    redact_passwords(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_passwords(item);
+            }
+        }
+        _ => {}
+    }
+}
 
 #[derive(Clone)]
 struct Simulator {
@@ -273,29 +347,55 @@ impl Simulator {
         description = "List all simulator devices with their configurations and live runtime states."
     )]
     async fn list_devices(&self) -> CallToolResult {
-        result("list_devices", self.engine.list_all_with_state().await)
+        let res = self.engine.list_all_with_state().await.map(|mut list| {
+            for dev in &mut list {
+                redact_passwords(&mut dev.config);
+            }
+            list
+        });
+        result("list_devices", res)
     }
 
     #[tool(description = "Get one simulator device's full configuration and live runtime state.")]
     async fn get_device(&self, Parameters(input): Parameters<DeviceId>) -> CallToolResult {
-        result("get_device", self.engine.get_with_state(&input.id).await)
+        let res = self.engine.get_with_state(&input.id).await.map(|mut dev| {
+            redact_passwords(&mut dev.config);
+            dev
+        });
+        result("get_device", res)
     }
 
     #[tool(
         description = "Create one stopped simulator device using a registered driver (rtsp, gb28181, onvif, itc_nettv, uniview, rtmp)."
     )]
     async fn create_device(&self, Parameters(input): Parameters<CreateDevice>) -> CallToolResult {
-        result("create_device", self.engine.create(input).await)
+        if let Err(err) = validate_mcp_device_config(&input.driver, &input.config) {
+            return result::<DeviceSpec>("create_device", Err(err));
+        }
+        let res = self.engine.create(input).await.map(|mut dev| {
+            redact_passwords(&mut dev.config);
+            dev
+        });
+        result("create_device", res)
     }
 
     #[tool(
-        description = "Bulk-create 1–200 simulator devices from a template with automatic naming, GB28181 device_id, port, and RTMP stream_key increments."
+        description = "Bulk-create 1–200 simulator devices from a template with automatic naming, GB28181 device_id, port, and RTMP target_url increments."
     )]
     async fn bulk_create_devices(
         &self,
         Parameters(input): Parameters<BulkCreateDevicesRequest>,
     ) -> CallToolResult {
-        result("bulk_create_devices", self.engine.bulk_create(input).await)
+        if let Err(err) = validate_mcp_device_config(&input.driver, &input.config) {
+            return result::<BulkCreateResult>("bulk_create_devices", Err(err));
+        }
+        let res = self.engine.bulk_create(input).await.map(|mut bulk| {
+            for dev in &mut bulk.created {
+                redact_passwords(&mut dev.config);
+            }
+            bulk
+        });
+        result("bulk_create_devices", res)
     }
 
     #[tool(
@@ -305,18 +405,30 @@ impl Simulator {
         &self,
         Parameters(input): Parameters<UpdateDeviceInput>,
     ) -> CallToolResult {
-        result(
-            "update_device",
-            self.engine
-                .update(
-                    &input.id,
-                    UpdateDevice {
-                        name: input.name,
-                        config: input.config,
-                    },
-                )
-                .await,
-        )
+        if let Some(ref config) = input.config {
+            let existing = match self.engine.get_with_state(&input.id).await {
+                Ok(dev) => dev,
+                Err(err) => return result::<DeviceSpec>("update_device", Err(err)),
+            };
+            if let Err(err) = validate_mcp_device_config(&existing.driver, config) {
+                return result::<DeviceSpec>("update_device", Err(err));
+            }
+        }
+        let res = self
+            .engine
+            .update(
+                &input.id,
+                UpdateDevice {
+                    name: input.name,
+                    config: input.config,
+                },
+            )
+            .await
+            .map(|mut dev| {
+                redact_passwords(&mut dev.config);
+                dev
+            });
+        result("update_device", res)
     }
 
     #[tool(
@@ -364,6 +476,13 @@ impl Simulator {
         &self,
         Parameters(input): Parameters<DeviceAction>,
     ) -> CallToolResult {
+        if input.action == "switch_media"
+            && let Some(obj) = input.params.as_object()
+            && let Err(err) = validate_media_field(obj, "media_file")
+                .and_then(|()| validate_media_field(obj, "sub_media_file"))
+        {
+            return result::<Value>("invoke_device_action", Err(err));
+        }
         result(
             "invoke_device_action",
             self.engine
@@ -680,12 +799,17 @@ impl ServerHandler for Simulator {
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let body = match input.uri.as_str() {
-            DEVICES_URI => json!(
-                self.engine
+            DEVICES_URI => {
+                let mut list = self
+                    .engine
                     .list_all_with_state()
                     .await
-                    .map_err(|err| ErrorData::internal_error(err.to_string(), None))?
-            ),
+                    .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+                for dev in &mut list {
+                    redact_passwords(&mut dev.config);
+                }
+                json!(list)
+            }
             DRIVERS_URI => json!(self.engine.drivers()),
             SDK_EVENTS_URI => sim_proto::itc_sdk_event_catalog(),
             UNIVIEW_EVENTS_URI => sim_proto::uniview_event_catalog(),

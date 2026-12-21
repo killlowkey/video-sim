@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +53,7 @@ const SEND_WINDOW: Duration = Duration::from_millis(250);
 const CONNECT_WINDOW: Duration = Duration::from_secs(4);
 const MAX_SIP: usize = 16384;
 const MAX_CHANNELS: u16 = 64;
+const MAX_CATALOG_ITEMS_PER_MSG: usize = 4;
 const MAX_RECORD_ITEMS: usize = 6;
 const MIN_SPEED: f64 = 0.25;
 const MAX_SPEED: f64 = 16.0;
@@ -310,16 +313,40 @@ fn parse_transport(raw: &str) -> Result<SipTransport, DriverError> {
     }
 }
 
+#[derive(Clone)]
 struct Operator {
     upstream: SocketAddrV4,
     platform_id: String,
     domain: String,
     password: Option<String>,
     transport: SipTransport,
+    media_port_min: u16,
+    media_port_max: u16,
     port_pool: PortPool,
 }
 
 impl Operator {
+    fn same_config(&self, other: &Self) -> bool {
+        self.upstream == other.upstream
+            && self.platform_id == other.platform_id
+            && self.domain == other.domain
+            && self.password == other.password
+            && self.transport == other.transport
+            && self.media_port_min == other.media_port_min
+            && self.media_port_max == other.media_port_max
+    }
+
+    fn needs_reconnect(&self, other: &Self) -> bool {
+        self.upstream != other.upstream || self.transport != other.transport
+    }
+
+    fn needs_reregister(&self, other: &Self) -> bool {
+        self.needs_reconnect(other)
+            || self.platform_id != other.platform_id
+            || self.domain != other.domain
+            || self.password != other.password
+    }
+
     fn resolve(cfg: &Config, global: &GbSettings) -> Result<Self, DriverError> {
         let env_fallback = gb_settings_from_env();
         let pick = |dev: Option<&str>, glob: &str, env_val: &str| -> Option<String> {
@@ -359,6 +386,8 @@ impl Operator {
             };
         let port_pool = PortPool::new(min_p, max_p).map_err(runtime)?;
         let mut op = Self::parse(Some(upstream), platform_id, domain, password, transport_raw)?;
+        op.media_port_min = min_p;
+        op.media_port_max = max_p;
         op.port_pool = port_pool;
         Ok(op)
     }
@@ -396,6 +425,8 @@ impl Operator {
             domain,
             password: password.filter(|s| !s.is_empty()),
             transport,
+            media_port_min: 0,
+            media_port_max: 0,
             port_pool: PortPool::new(0, 0).unwrap(),
         })
     }
@@ -774,6 +805,10 @@ struct Status {
     streams: Vec<LiveStreamRef>,
     channel_online: Vec<bool>,
     alarms: VecDeque<AlarmReport>,
+    upstream: SocketAddrV4,
+    platform_id: String,
+    transport: SipTransport,
+    local: SocketAddrV4,
 }
 
 enum EndpointCommand {
@@ -793,10 +828,6 @@ struct GbInstance {
     command_tx: mpsc::UnboundedSender<EndpointCommand>,
     device_id: String,
     channels: Vec<String>,
-    upstream: SocketAddrV4,
-    platform_id: String,
-    transport: SipTransport,
-    local: SocketAddrV4,
     platform: Arc<RwLock<PlatformSettings>>,
     started_at_ms: u64,
     router: ChannelMediaRouter,
@@ -944,6 +975,7 @@ impl ProtocolDriver for GbDriver {
                 cfg,
                 spec.name,
                 operator,
+                Some(Arc::clone(&self.settings)),
                 router,
                 fault,
                 channel_online,
@@ -958,9 +990,20 @@ impl ProtocolDriver for GbDriver {
 enum SipLink {
     Udp { socket: UdpSocket, buf: Vec<u8> },
     Tcp { stream: TcpStream, buf: Vec<u8> },
+    Disconnected,
+}
+
+enum TcpSipFrame {
+    NeedMore,
+    Ignored,
+    Message(SipMessage),
 }
 
 impl SipLink {
+    fn is_connected(&self) -> bool {
+        !matches!(self, Self::Disconnected)
+    }
+
     async fn connect(
         operator: &Operator,
         local_port: u16,
@@ -1027,6 +1070,10 @@ impl SipLink {
                 timeout(SEND_WINDOW, stream.write_all(bytes)).await??;
                 Ok(())
             }
+            Self::Disconnected => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "SIP link disconnected",
+            )),
         }
     }
 
@@ -1040,8 +1087,12 @@ impl SipLink {
                 Ok(parse_sip(&buf[..n]))
             }
             Self::Tcp { stream, buf } => loop {
-                if let Some(msg) = extract_tcp_sip(buf) {
-                    return Ok(Some(msg));
+                loop {
+                    match extract_tcp_sip(buf) {
+                        TcpSipFrame::Message(msg) => return Ok(Some(msg)),
+                        TcpSipFrame::Ignored => continue,
+                        TcpSipFrame::NeedMore => break,
+                    }
                 }
                 if buf.len() > MAX_SIP * 2 {
                     buf.clear();
@@ -1056,13 +1107,31 @@ impl SipLink {
                 }
                 buf.extend_from_slice(&tmp[..n]);
             },
+            Self::Disconnected => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "SIP link disconnected",
+            )),
         }
     }
 }
 
-fn extract_tcp_sip(buf: &mut Vec<u8>) -> Option<SipMessage> {
-    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let header_str = std::str::from_utf8(&buf[..sep]).ok()?;
+fn extract_tcp_sip(buf: &mut Vec<u8>) -> TcpSipFrame {
+    if buf.starts_with(b"\r\n") {
+        buf.drain(..2);
+        return TcpSipFrame::Ignored;
+    }
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return TcpSipFrame::NeedMore;
+    };
+    let sep = pos + 4;
+    if sep > MAX_SIP {
+        buf.drain(..sep);
+        return TcpSipFrame::Ignored;
+    }
+    let Ok(header_str) = std::str::from_utf8(&buf[..sep]) else {
+        buf.drain(..sep);
+        return TcpSipFrame::Ignored;
+    };
     let content_len = header_str
         .lines()
         .find_map(|line| {
@@ -1076,13 +1145,16 @@ fn extract_tcp_sip(buf: &mut Vec<u8>) -> Option<SipMessage> {
         .unwrap_or(0);
     if content_len > MAX_SIP {
         buf.clear();
-        return None;
+        return TcpSipFrame::Ignored;
     }
     if buf.len() < sep + content_len {
-        return None;
+        return TcpSipFrame::NeedMore;
     }
     let frame: Vec<u8> = buf.drain(..sep + content_len).collect();
-    parse_sip(&frame)
+    match parse_sip(&frame) {
+        Some(msg) => TcpSipFrame::Message(msg),
+        None => TcpSipFrame::Ignored,
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1099,6 +1171,7 @@ async fn start(
         cfg,
         name,
         operator,
+        None,
         router,
         SharedFaultProfile::default(),
         None,
@@ -1113,6 +1186,7 @@ async fn start_with_router(
     cfg: Config,
     name: String,
     operator: Operator,
+    gb_settings: Option<Arc<RwLock<GbSettings>>>,
     router: ChannelMediaRouter,
     fault: SharedFaultProfile,
     channel_online: Option<&[bool]>,
@@ -1129,17 +1203,19 @@ async fn start_with_router(
         streams: Vec::new(),
         channel_online: crate::resolve_channel_online(channels.len(), channel_online),
         alarms: VecDeque::new(),
+        upstream: operator.upstream,
+        platform_id: operator.platform_id.clone(),
+        transport: operator.transport,
+        local,
     }));
     let presets = Arc::new(Mutex::new(PresetStore::new(&channels)));
-    let upstream = operator.upstream;
-    let platform_id = operator.platform_id.clone();
-    let transport = operator.transport;
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (media_event_tx, media_event_rx) = mpsc::unbounded_channel();
     let endpoint = Endpoint {
         link,
         local,
         platform: Arc::clone(&platform),
+        gb_settings,
         operator,
         cfg,
         channels: channels.clone(),
@@ -1154,6 +1230,7 @@ async fn start_with_router(
         registered: false,
         reg_pending: None,
         register_at: Instant::now(),
+        reconnect_at: None,
         heartbeat_at: Instant::now(),
         heartbeat: None,
         missed_heartbeats: 0,
@@ -1171,10 +1248,6 @@ async fn start_with_router(
         command_tx,
         device_id,
         channels,
-        upstream,
-        platform_id,
-        transport,
-        local,
         platform,
         started_at_ms: now_unix_ms(),
         router,
@@ -1203,16 +1276,16 @@ impl DeviceInstance for GbInstance {
             .collect();
         let presets = self.presets.lock().unwrap().snapshots();
         let local_sip = match self.platform.read().unwrap().configured_host() {
-            Some(host) => format!("{host}:{}", self.local.port()),
-            None => self.local.to_string(),
+            Some(host) => format!("{host}:{}", state.local.port()),
+            None => state.local.to_string(),
         };
         let mut connections: Vec<ConnectedPeer> = Vec::new();
         if !stopped {
             let now = now_unix_ms();
             connections.push(ConnectedPeer {
-                ip: self.upstream.ip().to_string(),
-                remote_addr: self.upstream.to_string(),
-                protocol: format!("GB28181 SIP/{}", self.transport.as_str().to_uppercase()),
+                ip: state.upstream.ip().to_string(),
+                remote_addr: state.upstream.to_string(),
+                protocol: format!("GB28181 SIP/{}", state.transport.as_str().to_uppercase()),
                 role: if state.registered {
                     "上级信令平台".into()
                 } else {
@@ -1221,7 +1294,7 @@ impl DeviceInstance for GbInstance {
                 active: state.registered,
                 connected_at_ms: self.started_at_ms,
                 last_seen_ms: now,
-                detail: Some(self.platform_id.clone()),
+                detail: Some(state.platform_id.clone()),
             });
             for stream in &live_streams {
                 let ip = stream
@@ -1257,10 +1330,10 @@ impl DeviceInstance for GbInstance {
                 "channels": self.channels.len(),
                 "channel_ids": self.channels,
                 "channel_online": state.channel_online,
-                "upstream_host": self.upstream.ip().to_string(),
-                "upstream_port": self.upstream.port(),
-                "upstream": self.upstream.to_string(),
-                "platform_id": self.platform_id,
+                "upstream_host": state.upstream.ip().to_string(),
+                "upstream_port": state.upstream.port(),
+                "upstream": state.upstream.to_string(),
+                "platform_id": state.platform_id,
                 "local_sip": local_sip,
                 "registration": if stopped { "stopped" } else { state.registration },
                 "registered": !stopped && state.registered,
@@ -1269,7 +1342,7 @@ impl DeviceInstance for GbInstance {
                 "active_streams": if stopped { 0 } else { state.active_streams },
                 "streams": if stopped { Vec::<StreamSnapshot>::new() } else { live_streams },
                 "presets": presets,
-                "transport": self.transport.as_str(),
+                "transport": state.transport.as_str(),
                 "codec": main.ps_codec_label(),
                 "has_audio": main.effective_audio().is_some(),
                 "media_file": main.clip.id,
@@ -1406,7 +1479,8 @@ impl DeviceInstance for GbInstance {
     }
 
     fn resolved_config_patch(&self) -> Option<Value> {
-        Some(json!({ "local_port": self.local.port() }))
+        let local_port = self.status.lock().unwrap().local.port();
+        Some(json!({ "local_port": local_port }))
     }
 }
 
@@ -1456,6 +1530,7 @@ struct Endpoint {
     link: SipLink,
     local: SocketAddrV4,
     platform: Arc<RwLock<PlatformSettings>>,
+    gb_settings: Option<Arc<RwLock<GbSettings>>>,
     operator: Operator,
     cfg: Config,
     channels: Vec<String>,
@@ -1470,6 +1545,7 @@ struct Endpoint {
     registered: bool,
     reg_pending: Option<Registration>,
     register_at: Instant,
+    reconnect_at: Option<Instant>,
     heartbeat_at: Instant,
     heartbeat: Option<Transaction>,
     missed_heartbeats: u8,
@@ -1480,14 +1556,46 @@ struct Endpoint {
     traffic: Arc<TrafficMeter>,
 }
 
+type PendingConnect =
+    Pin<Box<dyn Future<Output = Result<(SipLink, SocketAddrV4), DriverError>> + Send>>;
+
 impl Endpoint {
     async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<(), DriverError> {
         let mut status_ticker = tokio::time::interval(Duration::from_millis(500));
         status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_connect: Option<PendingConnect> = None;
+
         loop {
-            let wakeup = self.next_wakeup();
+            if !self.link.is_connected()
+                && pending_connect.is_none()
+                && self.reconnect_at.is_some_and(|at| Instant::now() >= at)
+            {
+                self.reconnect_at = None;
+                let op = self.operator.clone();
+                let local_port = self.cfg.local_port;
+                pending_connect = Some(Box::pin(
+                    async move { SipLink::connect(&op, local_port).await },
+                ));
+            }
+
+            let wakeup = self.next_wakeup(pending_connect.is_some());
             tokio::select! {
                 _ = &mut stop => break,
+                res = async { pending_connect.as_mut().unwrap().await }, if pending_connect.is_some() => {
+                    pending_connect = None;
+                    match res {
+                        Ok((new_link, new_local)) => {
+                            self.link = new_link;
+                            self.local = new_local;
+                            self.sync_endpoint_info();
+                            self.reconnect_at = None;
+                            self.register_at = Instant::now();
+                        }
+                        Err(_) => {
+                            self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                }
                 Some(command) = self.command_rx.recv() => match command {
                     EndpointCommand::StopStream(call_id, reply) => {
                         let stopped = self.stop_stream_by_call_id(&call_id).await;
@@ -1505,63 +1613,136 @@ impl Endpoint {
                 },
                 Some(event) = self.media_event_rx.recv() => match event {
                     MediaEvent::Ended { call_id, channel_id, completed } => {
-                        if self.streams.remove(&call_id).is_some() {
+                        if let Some((dialog_call_id, to_tag, from_tag)) =
+                            self.streams.get(&call_id).map(|s| {
+                                (
+                                    s.invite.call_id.clone(),
+                                    s.to_tag.clone(),
+                                    s.from_tag.clone(),
+                                )
+                            })
+                        {
                             if completed {
                                 let cseq = self.next_cseq();
                                 let body = format!(
                                     "<Notify><CmdType>MediaStatus</CmdType><SN>{cseq}</SN><DeviceID>{channel_id}</DeviceID><NotifyType>121</NotifyType></Notify>"
                                 );
-                                let message = self.xml_message(cseq, &body);
+                                let message = self.in_dialog_xml_message(
+                                    cseq,
+                                    &dialog_call_id,
+                                    &channel_id,
+                                    &to_tag,
+                                    &from_tag,
+                                    &body,
+                                );
                                 let _ = self.send(&message).await;
                             }
+                            self.streams.remove(&call_id);
                             self.update_stream_status();
                         }
                     }
                 },
-                _ = status_ticker.tick(), if !self.streams.is_empty() => {
-                    self.update_stream_status();
+                _ = status_ticker.tick() => {
+                    if !self.streams.is_empty() {
+                        self.update_stream_status();
+                    }
+                    if self.reload_global_settings() {
+                        pending_connect = None;
+                    }
                 }
-                result = self.link.recv_message() => {
+                result = self.link.recv_message(), if self.link.is_connected() => {
                     match result {
                         Ok(Some(message)) => self.handle(message).await,
                         Ok(None) => {},
                         Err(_) => {
                             if self.operator.transport == SipTransport::Tcp {
+                                // Explicitly drop old TCP stream before scheduling reconnect.
+                                self.link = SipLink::Disconnected;
                                 self.retry_registration();
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                if let Ok((new_link, new_local)) =
-                                    SipLink::connect(&self.operator, self.local.port()).await
-                                {
-                                    self.link = new_link;
-                                    self.local = new_local;
-                                }
+                                self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                             } else {
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                tokio::select! {
+                                    _ = &mut stop => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                                }
                             }
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(wakeup) => self.tick().await,
+                _ = tokio::time::sleep_until(wakeup) => {
+                    if self.reload_global_settings() {
+                        pending_connect = None;
+                    }
+                    self.tick().await;
+                }
             }
         }
+        drop(pending_connect);
         self.streams.clear();
         self.update_stream_status();
-        if self.registered {
+        if self.registered && self.link.is_connected() {
             let _ = timeout(Duration::from_secs(1), self.deregister()).await;
         }
         Ok(())
     }
 
-    fn next_wakeup(&self) -> Instant {
+    fn sync_endpoint_info(&self) {
+        let mut status = self.status.lock().unwrap();
+        status.upstream = self.operator.upstream;
+        status.platform_id = self.operator.platform_id.clone();
+        status.transport = self.operator.transport;
+        status.local = self.local;
+    }
+
+    fn reload_global_settings(&mut self) -> bool {
+        let Some(settings_lock) = &self.gb_settings else {
+            return false;
+        };
+        let latest = settings_lock.read().unwrap().clone();
+        let Ok(next_op) = Operator::resolve(&self.cfg, &latest) else {
+            return false;
+        };
+        if self.operator.same_config(&next_op) {
+            return false;
+        }
+        let need_reconnect = self.operator.needs_reconnect(&next_op);
+        let need_reregister = self.operator.needs_reregister(&next_op);
+        self.operator = next_op;
+        self.sync_endpoint_info();
+        if need_reconnect {
+            self.link = SipLink::Disconnected;
+            self.retry_registration();
+            self.register_at = Instant::now();
+            self.reconnect_at = Some(Instant::now());
+            return true;
+        }
+        if need_reregister {
+            self.registered = false;
+            self.reg_pending = None;
+            self.heartbeat = None;
+            self.missed_heartbeats = 0;
+            self.register_at = Instant::now();
+            self.set_status("registering");
+        }
+        false
+    }
+
+    fn next_wakeup(&self, connecting: bool) -> Instant {
         let now = Instant::now();
         let mut next = now + Duration::from_secs(5);
-        if let Some(reg) = &self.reg_pending {
-            next = next.min(reg.deadline);
+        if !self.link.is_connected() {
+            if !connecting && let Some(at) = self.reconnect_at {
+                next = next.min(at);
+            }
         } else {
-            next = next.min(self.register_at);
-        }
-        if self.registered {
-            next = next.min(self.heartbeat_at);
+            if let Some(reg) = &self.reg_pending {
+                next = next.min(reg.deadline);
+            } else {
+                next = next.min(self.register_at);
+            }
+            if self.registered {
+                next = next.min(self.heartbeat_at);
+            }
         }
         for stream in self.streams.values() {
             next = next.min(stream.deadline);
@@ -1695,35 +1876,37 @@ impl Endpoint {
 
     async fn tick(&mut self) {
         let now = Instant::now();
-        if self
-            .reg_pending
-            .as_ref()
-            .is_some_and(|reg| now >= reg.deadline)
-        {
-            self.retry_registration();
-        }
-        if self.reg_pending.is_none() && now >= self.register_at {
-            if !self.registered {
-                self.set_status("registering");
-            }
-            self.begin_registration(None).await;
-        }
-        if self.registered && now >= self.heartbeat_at {
-            if self.heartbeat.is_some() {
-                self.missed_heartbeats += 1;
-            }
-            if self.missed_heartbeats >= 3 {
+        if self.link.is_connected() {
+            if self
+                .reg_pending
+                .as_ref()
+                .is_some_and(|reg| now >= reg.deadline)
+            {
                 self.retry_registration();
-            } else {
-                let cseq = self.next_cseq();
-                let body = format!(
-                    "<Notify><CmdType>Keepalive</CmdType><SN>{cseq}</SN><DeviceID>{}</DeviceID><Status>OK</Status></Notify>",
-                    self.cfg.device_id
-                );
-                let message = self.xml_message(cseq, &body);
-                self.heartbeat = Some(Transaction::new(&message));
-                let _ = self.send(&message).await;
-                self.heartbeat_at = now + HEARTBEAT_PERIOD;
+            }
+            if self.reg_pending.is_none() && now >= self.register_at {
+                if !self.registered {
+                    self.set_status("registering");
+                }
+                self.begin_registration(None).await;
+            }
+            if self.registered && now >= self.heartbeat_at {
+                if self.heartbeat.is_some() {
+                    self.missed_heartbeats += 1;
+                }
+                if self.missed_heartbeats >= 3 {
+                    self.retry_registration();
+                } else {
+                    let cseq = self.next_cseq();
+                    let body = format!(
+                        "<Notify><CmdType>Keepalive</CmdType><SN>{cseq}</SN><DeviceID>{}</DeviceID><Status>OK</Status></Notify>",
+                        self.cfg.device_id
+                    );
+                    let message = self.xml_message(cseq, &body);
+                    self.heartbeat = Some(Transaction::new(&message));
+                    let _ = self.send(&message).await;
+                    self.heartbeat_at = now + HEARTBEAT_PERIOD;
+                }
             }
         }
 
@@ -1806,6 +1989,10 @@ impl Endpoint {
                 authenticated: auth.is_some(),
                 deadline: Instant::now() + REPLY_WINDOW,
             });
+        } else if self.operator.transport == SipTransport::Tcp {
+            self.link = SipLink::Disconnected;
+            self.retry_registration();
+            self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
         } else {
             self.retry_registration();
         }
@@ -1814,7 +2001,8 @@ impl Endpoint {
     async fn deregister(&mut self) -> io::Result<()> {
         let message = self.register_message(0, None);
         self.send(&message).await?;
-        let tx = Transaction::new(&message);
+        let mut tx = Transaction::new(&message);
+        let mut authenticated = false;
         loop {
             let Some(response) = self.link.recv_message().await? else {
                 continue;
@@ -1822,12 +2010,22 @@ impl Endpoint {
             if !(tx.matches(&response) && response.method.is_none()) {
                 continue;
             }
-            if response.status_code == Some(SipStatusCode::Unauthorized)
+            let Some(code) = response.status_code else {
+                continue;
+            };
+            if code.code() < 200 {
+                continue;
+            }
+            if code == SipStatusCode::Unauthorized
+                && !authenticated
                 && self.operator.password.is_some()
                 && let Some(auth) = supported_challenge(&response)
             {
                 let message = self.register_message(0, Some(&auth));
                 self.send(&message).await?;
+                tx = Transaction::new(&message);
+                authenticated = true;
+                continue;
             }
             return Ok(());
         }
@@ -2128,7 +2326,7 @@ impl Endpoint {
             let _ = self.send(&reply(message, "400 Bad Request")).await;
             return;
         };
-        let id = &self.cfg.device_id;
+        let id = self.cfg.device_id.clone();
         let queried_id = &query.device_id;
         let name = xml_name(&self.name);
         let channel_count = self.channels.len();
@@ -2140,19 +2338,30 @@ impl Endpoint {
             .map(str::to_owned)
             .unwrap_or_else(|| self.local.ip().to_string());
         let local_port = self.local.port();
-        let response_device_id;
-        let data = match query.cmd_type.as_str() {
-            "Catalog" => {
-                response_device_id = id.as_str();
+        if query.cmd_type == "Catalog" {
+            let _ = self.send(&reply(message, "200 OK")).await;
+            let channel_online = self.status.lock().unwrap().channel_online.clone();
+            let channels = self.channels.clone();
+            if channels.is_empty() {
+                let body = format!(
+                    "<Response><CmdType>Catalog</CmdType><SN>{}</SN><DeviceID>{id}</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>",
+                    query.sn
+                );
+                let cseq = self.next_cseq();
+                let response = self.xml_message(cseq, &body);
+                let _ = self.send(&response).await;
+                return;
+            }
+            for (batch_idx, chunk) in channels.chunks(MAX_CATALOG_ITEMS_PER_MSG).enumerate() {
                 let mut items = String::new();
-                let status = self.status.lock().unwrap();
-                for (idx, ch_id) in self.channels.iter().enumerate() {
+                for (offset, ch_id) in chunk.iter().enumerate() {
+                    let idx = batch_idx * MAX_CATALOG_ITEMS_PER_MSG + offset;
                     let ch_name = if channel_count == 1 {
                         name.clone()
                     } else {
                         format!("{name}-CH{:02}", idx + 1)
                     };
-                    let online = if status.channel_online[idx] {
+                    let online = if channel_online.get(idx).copied().unwrap_or(true) {
                         "ON"
                     } else {
                         "OFF"
@@ -2162,10 +2371,19 @@ impl Endpoint {
                         &ch_id[..6]
                     ));
                 }
-                format!(
-                    "<SumNum>{channel_count}</SumNum><DeviceList Num=\"{channel_count}\">{items}</DeviceList>"
-                )
+                let batch_num = chunk.len();
+                let body = format!(
+                    "<Response><CmdType>Catalog</CmdType><SN>{}</SN><DeviceID>{id}</DeviceID><SumNum>{channel_count}</SumNum><DeviceList Num=\"{batch_num}\">{items}</DeviceList></Response>",
+                    query.sn
+                );
+                let cseq = self.next_cseq();
+                let response = self.xml_message(cseq, &body);
+                let _ = self.send(&response).await;
             }
+            return;
+        }
+        let response_device_id;
+        let data = match query.cmd_type.as_str() {
             "DeviceInfo" => {
                 response_device_id = id.as_str();
                 format!(
@@ -2346,6 +2564,55 @@ impl Endpoint {
         self.xml_request(cseq, body, len)
     }
 
+    fn in_dialog_xml_message(
+        &self,
+        cseq: u32,
+        call_id: &str,
+        channel_id: &str,
+        local_tag: &str,
+        remote_tag: &str,
+        xml: &str,
+    ) -> SipMessage {
+        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{xml}");
+        let len = body.len();
+        let local = self.local;
+        let domain = &self.operator.domain;
+        let platform_id = &self.operator.platform_id;
+        let uri = format!("sip:{platform_id}@{domain}");
+        let headers = [
+            (
+                "Via",
+                format!(
+                    "SIP/2.0/{} {local};rport;branch={}",
+                    self.operator.transport.via_proto(),
+                    random_branch()
+                ),
+            ),
+            (
+                "From",
+                format!("<sip:{channel_id}@{domain}>;tag={local_tag}"),
+            ),
+            ("To", format!("<{uri}>;tag={remote_tag}")),
+            ("Call-ID", call_id.to_owned()),
+            ("CSeq", format!("{cseq} MESSAGE")),
+            ("Max-Forwards", "70".into()),
+            ("Content-Type", "Application/MANSCDP+xml".into()),
+            ("Content-Length", len.to_string()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        SipMessage {
+            start_line: format!("MESSAGE {uri} SIP/2.0"),
+            method: Some(SipMethod::Message),
+            status_code: None,
+            uri: Some(uri),
+            version: "SIP/2.0".into(),
+            headers,
+            body,
+        }
+    }
+
     fn xml_request(&self, cseq: u32, body: String, content_length: usize) -> SipMessage {
         let local = self.local;
         let id = &self.cfg.device_id;
@@ -2454,21 +2721,22 @@ impl Endpoint {
                     "a=setup:passive\r\na=connection:new\r\n".to_owned(),
                 )
             } else {
-                let Ok(Ok(tcp)) =
-                    timeout(CONNECT_WINDOW, TcpStream::connect(offer.destination)).await
-                else {
+                let Ok((socket, local_port)) = bind_tcp_client_socket(
+                    *self.local.ip(),
+                    self.operator.media_port_min,
+                    self.operator.media_port_max,
+                ) else {
                     let _ = self
                         .send(&reply(message, "500 Server Internal Error"))
                         .await;
                     return;
                 };
-                let _ = tcp.set_nodelay(true);
-                let Ok(local_addr) = tcp.local_addr() else {
-                    return;
-                };
                 (
-                    PendingMediaSink::Tcp(tcp),
-                    local_addr.port(),
+                    PendingMediaSink::TcpActive {
+                        socket,
+                        destination: offer.destination,
+                    },
+                    local_port,
                     "TCP/RTP/AVP",
                     "a=setup:active\r\na=connection:new\r\n".to_owned(),
                 )
@@ -2516,7 +2784,7 @@ impl Endpoint {
         let sdp = format!(
             "v=0\r\no={target_id} 0 0 IN IP4 {ip}\r\ns={session_name}\r\nc=IN IP4 {ip}\r\nb=AS:{bitrate}\r\nt={t_start} {t_end}\r\nm=video {port} {media_proto} 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{extra_sdp}y={ssrc:010}\r\n"
         );
-        let response = build_invite_response(
+        let mut response = build_invite_response(
             message,
             target_id,
             &sdp,
@@ -2525,6 +2793,18 @@ impl Endpoint {
             &ip.to_string(),
             self.local.port(),
         );
+        if self.operator.transport == SipTransport::Tcp {
+            let contact = format!("<sip:{target_id}@{};transport=tcp>", self.local);
+            if let Some((_, value)) = response
+                .headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Contact"))
+            {
+                *value = contact;
+            } else {
+                response.headers.push(("Contact".into(), contact));
+            }
+        }
         let total_duration_ms = match (offer.mode, offer.start_secs, offer.end_secs) {
             (StreamMode::Playback | StreamMode::Download, Some(s), Some(e)) if e > s => {
                 Some((e - s) as f64 * 1000.0)
@@ -2624,8 +2904,37 @@ enum PlaybackControl {
 
 enum PendingMediaSink {
     Udp(UdpSocket),
-    Tcp(TcpStream),
+    TcpActive {
+        socket: TcpSocket,
+        destination: SocketAddrV4,
+    },
     TcpListener(TcpListener),
+}
+
+fn bind_tcp_client_socket(ip: Ipv4Addr, min: u16, max: u16) -> io::Result<(TcpSocket, u16)> {
+    if min == 0 || max < min {
+        let sock = TcpSocket::new_v4()?;
+        #[cfg(unix)]
+        sock.set_reuseaddr(true)?;
+        sock.bind(std::net::SocketAddr::V4(SocketAddrV4::new(ip, 0)))?;
+        let port = sock.local_addr()?.port();
+        return Ok((sock, port));
+    }
+    let span = u32::from(max - min) + 1;
+    let start = rand::random::<u32>() % span;
+    let mut last_err = None;
+    for step in 0..span {
+        let port = min + ((start + step) % span) as u16;
+        let sock = TcpSocket::new_v4()?;
+        #[cfg(unix)]
+        sock.set_reuseaddr(true)?;
+        match sock.bind(std::net::SocketAddr::V4(SocketAddrV4::new(ip, port))) {
+            Ok(()) => return Ok((sock, port)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "TCP 媒体端口池已耗尽")))
 }
 
 enum MediaSink {
@@ -2830,7 +3139,21 @@ async fn gb_media_worker(
 ) -> bool {
     let mut sink = match pending {
         PendingMediaSink::Udp(sock) => MediaSink::Udp(sock),
-        PendingMediaSink::Tcp(stream) => MediaSink::Tcp(stream),
+        PendingMediaSink::TcpActive {
+            socket,
+            destination,
+        } => match timeout(
+            CONNECT_WINDOW,
+            socket.connect(std::net::SocketAddr::V4(destination)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                MediaSink::Tcp(stream)
+            }
+            _ => return false,
+        },
         PendingMediaSink::TcpListener(listener) => {
             match timeout(CONNECT_WINDOW, listener.accept()).await {
                 Ok(Ok((stream, _))) => {
@@ -3335,12 +3658,13 @@ enum PtzCommand {
 
 fn parse_ptz_cmd(raw: &str) -> Option<PtzCommand> {
     let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact.len() != 16 {
+    if compact.len() != 16 || !compact.is_ascii() {
         return None;
     }
     let mut bytes = [0u8; 8];
     for (i, slot) in bytes.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16).ok()?;
+        let hex = compact.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(hex, 16).ok()?;
     }
     if bytes[0] != 0xA5 {
         return None;
@@ -3521,25 +3845,29 @@ fn build_simulated_records(
 
 fn parse_gb_datetime(raw: &str) -> Option<(i64, String)> {
     let s = raw.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
-    let sep = s.as_bytes()[10];
+    let b = s.as_bytes();
+    let sep = b[10];
     if sep != b'T' && sep != b't' && sep != b' ' {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let minute: i64 = s[14..16].parse().ok()?;
-    let second: i64 = s[17..19].parse().ok()?;
+    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     let days = days_from_civil(year, month, day)?;
     let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
-    let tail = &s[19..];
+    let tail = s.get(19..)?;
     let suffix = if tail.ends_with('Z') || tail.ends_with('z') {
         "Z".to_owned()
     } else {

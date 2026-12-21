@@ -295,9 +295,19 @@ if [ ! -x "$PKG_DIR/videosim" ]; then
   exit 1
 fi
 
+resolve_launcher() {
+  if [ -x "$INSTALL_DIR/start.sh" ]; then
+    printf '%s\n' "$INSTALL_DIR/start.sh"
+  elif [ -x "$INSTALL_DIR/start.command" ]; then
+    printf '%s\n' "$INSTALL_DIR/start.command"
+  else
+    printf ''
+  fi
+}
+
 WAS_RUNNING=0
-LAUNCHER="$INSTALL_DIR/start.sh"
-if [ -x "$LAUNCHER" ] && "$LAUNCHER" status >/dev/null 2>&1; then
+LAUNCHER=$(resolve_launcher)
+if [ -n "$LAUNCHER" ] && "$LAUNCHER" status >/dev/null 2>&1; then
   WAS_RUNNING=1
   "$LAUNCHER" stop
 fi
@@ -322,11 +332,12 @@ fi
 mkdir -p "$INSTALL_DIR/data"
 printf '%s\n' "$LATEST_TAG" > "$VERSION_FILE"
 
-if [ "$WAS_RUNNING" -eq 1 ] && [ "$NO_RESTART" -ne 1 ] && [ -x "$LAUNCHER" ]; then
+LAUNCHER=$(resolve_launcher)
+if [ "$WAS_RUNNING" -eq 1 ] && [ "$NO_RESTART" -ne 1 ] && [ -n "$LAUNCHER" ]; then
   "$LAUNCHER" start
 fi
 
 printf 'Updated VideoSim: %s -> %s (%s)\n' "${CURRENT_TAG:-none}" "$LATEST_TAG" "$INSTALL_DIR"
-if [ "$WAS_RUNNING" -ne 1 ] && [ -x "$LAUNCHER" ]; then
+if [ "$WAS_RUNNING" -ne 1 ] && [ -n "$LAUNCHER" ]; then
   printf 'Start with: %s start\n' "$LAUNCHER"
 fi

@@ -67,7 +67,7 @@ resolve_binary() {
     npm ci --prefix web
     npm run build --prefix web
     cargo build --locked --release --package videosim --target-dir target
-  )
+  ) >&2
   printf '%s\n' "$root/target/release/videosim"
 }
 
@@ -92,35 +92,58 @@ if [ $# -gt 0 ]; then
 fi
 
 FOLLOW_LOGS=0
-EXTRA_ARGS=""
-while [ $# -gt 0 ]; do
+require_opt_arg() {
+  if [ "$2" -lt 2 ]; then
+    printf 'Option %s requires an argument.\n' "$1" >&2
+    exit 2
+  fi
+}
+arg_count=$#
+arg_i=0
+while [ "$arg_i" -lt "$arg_count" ]; do
+  rem=$((arg_count - arg_i))
   case "$1" in
     --host)
-      HOST="$2"; shift 2 ;;
+      require_opt_arg "$1" "$rem"
+      HOST="$2"; shift 2; arg_i=$((arg_i + 2)) ;;
     --host=*)
-      HOST="${1#--host=}"; shift ;;
+      HOST="${1#--host=}"; shift; arg_i=$((arg_i + 1)) ;;
     -p|--port)
-      PORT="$2"; shift 2 ;;
+      require_opt_arg "$1" "$rem"
+      PORT="$2"; shift 2; arg_i=$((arg_i + 2)) ;;
     --port=*)
-      PORT="${1#--port=}"; shift ;;
+      PORT="${1#--port=}"; shift; arg_i=$((arg_i + 1)) ;;
     --db)
-      DB="$2"; shift 2 ;;
+      require_opt_arg "$1" "$rem"
+      DB="$2"; shift 2; arg_i=$((arg_i + 2)) ;;
     --db=*)
-      DB="${1#--db=}"; shift ;;
+      DB="${1#--db=}"; shift; arg_i=$((arg_i + 1)) ;;
     --pid)
-      PID_FILE="$2"; shift 2 ;;
+      require_opt_arg "$1" "$rem"
+      PID_FILE="$2"; shift 2; arg_i=$((arg_i + 2)) ;;
+    --pid=*)
+      PID_FILE="${1#--pid=}"; shift; arg_i=$((arg_i + 1)) ;;
     --log)
-      LOG_FILE="$2"; shift 2 ;;
+      require_opt_arg "$1" "$rem"
+      LOG_FILE="$2"; shift 2; arg_i=$((arg_i + 2)) ;;
+    --log=*)
+      LOG_FILE="${1#--log=}"; shift; arg_i=$((arg_i + 1)) ;;
     -f|--follow)
-      FOLLOW_LOGS=1; shift ;;
+      FOLLOW_LOGS=1; shift; arg_i=$((arg_i + 1)) ;;
     -h|--help)
       usage; exit 0 ;;
     --)
-      shift
+      shift; arg_i=$((arg_i + 1))
+      while [ "$arg_i" -lt "$arg_count" ]; do
+        set -- "$@" "$1"
+        shift
+        arg_i=$((arg_i + 1))
+      done
       break ;;
     *)
-      EXTRA_ARGS="$EXTRA_ARGS $1"
-      shift ;;
+      set -- "$@" "$1"
+      shift
+      arg_i=$((arg_i + 1)) ;;
   esac
 done
 
@@ -159,8 +182,7 @@ do_start() {
   fi
   bin=$(resolve_binary)
   ensure_dirs
-  # shellcheck disable=SC2086
-  nohup "$bin" --host "$HOST" --port "$PORT" --db "$DB" $EXTRA_ARGS "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+  nohup "$bin" --host "$HOST" --port "$PORT" --db "$DB" "$@" >>"$LOG_FILE" 2>&1 </dev/null &
   pid=$!
   printf '%s\n' "$pid" >"$PID_FILE"
   sleep 0.5
@@ -211,6 +233,5 @@ case "$ACTION" in
   run)
     bin=$(resolve_binary)
     ensure_dirs
-    # shellcheck disable=SC2086
-    exec "$bin" --host "$HOST" --port "$PORT" --db "$DB" $EXTRA_ARGS "$@" ;;
+    exec "$bin" --host "$HOST" --port "$PORT" --db "$DB" "$@" ;;
 esac

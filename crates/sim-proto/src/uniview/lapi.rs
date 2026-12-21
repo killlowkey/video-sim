@@ -26,7 +26,7 @@ use super::catalog::{self, BuildCtx, Built, EventDef};
 use super::events::{Events, Renew, Subscribe};
 use crate::calendar::{days_from_civil, days_in_month};
 use crate::itc_events::{base64_decode, base64_encode};
-use crate::rtsp::{RtspChannelStatus, md5_hex, parse_digest_params};
+use crate::rtsp::{RtspChannelStatus, md5_hex};
 use crate::{now_unix_ms, runtime};
 
 const LAPI: &str = "/LAPI/";
@@ -35,6 +35,15 @@ const SECS_PER_DAY: u64 = 86400;
 const RECORD_TYPE: u32 = 128;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const NONCE_TTL: Duration = Duration::from_secs(3600);
+const MAX_NONCES: usize = 4096;
+
+pub(super) type UserStore = Arc<Mutex<BTreeMap<String, UserAccount>>>;
+
+pub(super) fn new_user_store(username: String, password: String) -> UserStore {
+    let mut users = BTreeMap::new();
+    users.insert(username, UserAccount { level: 0, password });
+    Arc::new(Mutex::new(users))
+}
 
 pub(super) struct Lapi {
     pub(super) name: String,
@@ -46,7 +55,7 @@ pub(super) struct Lapi {
     pub(super) channels: u16,
     pub(super) online: RtspChannelStatus,
     pub(super) platform: Arc<RwLock<PlatformSettings>>,
-    pub(super) users: Mutex<BTreeMap<String, UserAccount>>,
+    pub(super) users: UserStore,
     pub(super) nonces: Mutex<BTreeMap<String, Instant>>,
     pub(super) rsa: RsaPrivateKey,
     pub(super) event_state: Events,
@@ -113,13 +122,10 @@ impl Lapi {
         online: RtspChannelStatus,
         platform: Arc<RwLock<PlatformSettings>>,
         event_state: Events,
-        username: String,
-        password: String,
+        users: UserStore,
     ) -> Result<Self, DriverError> {
         let rsa = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
             .map_err(|e| DriverError::Runtime(format!("生成 RSA 密钥失败: {e}")))?;
-        let mut users = BTreeMap::new();
-        users.insert(username, UserAccount { level: 0, password });
         Ok(Self {
             name,
             serial,
@@ -130,7 +136,7 @@ impl Lapi {
             channels,
             online,
             platform,
-            users: Mutex::new(users),
+            users,
             nonces: Mutex::new(BTreeMap::new()),
             rsa,
             event_state,
@@ -186,6 +192,17 @@ impl Lapi {
         let now = Instant::now();
         let mut nonces = self.nonces.lock().unwrap();
         nonces.retain(|_, ts| now.saturating_duration_since(*ts) < NONCE_TTL);
+        while nonces.len() >= MAX_NONCES {
+            if let Some(oldest) = nonces
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                nonces.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         nonces.insert(nonce.clone(), now);
         nonce
     }
@@ -195,15 +212,16 @@ impl Lapi {
             .get(header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Digest "))?;
-        let params = parse_digest_params(raw);
+        let params = parse_lapi_digest_params(raw);
         let field = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
         let username = field("username");
         let nonce = field("nonce");
         let nc = field("nc");
         let cnonce = field("cnonce");
+        let algorithm = field("algorithm");
         if field("realm") != REALM
             || field("uri") != target
-            || !matches!(field("algorithm"), "" | "MD5")
+            || !(algorithm.is_empty() || algorithm.eq_ignore_ascii_case("MD5"))
         {
             return None;
         }
@@ -283,7 +301,7 @@ impl Lapi {
         host: &str,
         method: Method,
         uri: axum::http::Uri,
-        headers: HeaderMap,
+        user: Option<String>,
         body: Vec<u8>,
     ) -> Result<Value, LapiError> {
         let path = uri.path().to_owned();
@@ -360,14 +378,9 @@ impl Lapi {
             _ => return Err(LapiError::not_found()),
         };
 
-        let user = if kind == "rsa" {
-            None
-        } else {
-            Some(
-                self.authenticated_user(&headers, &method, &uri.to_string())
-                    .ok_or_else(LapiError::unauthorized)?,
-            )
-        };
+        if kind != "rsa" && user.is_none() {
+            return Err(LapiError::unauthorized());
+        }
 
         match kind {
             "device_info" => Ok(json!({
@@ -547,7 +560,7 @@ impl Lapi {
             if !is_admin {
                 return Err(LapiError::forbidden("Only administrator may change Level"));
             }
-            if !(0..=4).contains(&level) || account.level == 0 || account.level == 3 {
+            if !matches!(level, 1 | 2 | 4) || account.level == 0 || account.level == 3 {
                 return Err(LapiError::bad("Level is not configurable"));
             }
             account.level = level as u8;
@@ -795,6 +808,71 @@ impl Lapi {
     }
 }
 
+fn parse_lapi_digest_params(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut chars = raw.chars().peekable();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace() || *c == ',') {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == '=' || c == ',' {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        let key = key.trim().to_ascii_lowercase();
+        if chars.peek() != Some(&'=') {
+            continue;
+        }
+        chars.next();
+        while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let mut val = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    val.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                chars.next();
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+            val = val.trim().to_owned();
+        }
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
 fn payload_has_image(payload: &Value) -> bool {
     fn find(value: &Value) -> bool {
         match value {
@@ -807,6 +885,14 @@ fn payload_has_image(payload: &Value) -> bool {
                         .get("ImageList")
                         .and_then(Value::as_array)
                         .is_some_and(|a| !a.is_empty())
+                    || (map
+                        .get("Size")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0)
+                        && map
+                            .get("Data")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty()))
                 {
                     return true;
                 }
@@ -991,7 +1077,7 @@ async fn handle(
     let uri = request.uri().clone();
     let headers = request.headers().clone();
     let host = state.host(Some(&headers));
-    let is_rsa = uri.path() == "/LAPI/V1.1/System/Security/RSA";
+    let is_rsa = method == Method::GET && uri.path() == "/LAPI/V1.1/System/Security/RSA";
     let body = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
         Ok(bytes) => bytes.to_vec(),
         Err(_) => {
@@ -1001,16 +1087,14 @@ async fn handle(
             );
         }
     };
-    let result = if !is_rsa
-        && state
-            .authenticated_user(&headers, &method, &target)
-            .is_none()
-    {
-        Err(LapiError::unauthorized())
-    } else {
+    let result = if is_rsa {
+        state.dispatch(peer, &host, method, uri, None, body).await
+    } else if let Some(user) = state.authenticated_user(&headers, &method, &target) {
         state
-            .dispatch(peer, &host, method, uri, headers, body)
+            .dispatch(peer, &host, method, uri, Some(user), body)
             .await
+    } else {
+        Err(LapiError::unauthorized())
     };
     let mut response = envelope(&target, result);
     if response.status() == StatusCode::UNAUTHORIZED {

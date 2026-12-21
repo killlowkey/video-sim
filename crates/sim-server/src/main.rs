@@ -159,10 +159,10 @@ async fn main() -> anyhow::Result<()> {
     ) {
         registry.register(driver)?;
     }
-    let engine = Arc::new(Engine::new(registry, repo));
-    engine.restore_running().await;
     let listener = TcpListener::bind(SocketAddrV4::new(cli.host, cli.port)).await?;
     let address = listener.local_addr()?;
+    let engine = Arc::new(Engine::new(registry, repo));
+    engine.restore_running().await;
     let cancel = CancellationToken::new();
 
     let flush_engine = Arc::clone(&engine);
@@ -197,18 +197,21 @@ async fn main() -> anyhow::Result<()> {
             mcp_settings,
             media,
             traffic: Arc::clone(&traffic),
+            settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         },
         cancel.clone(),
         address.ip().to_string(),
         address.port(),
     );
     tracing::info!(url = %format_args!("http://{address}"), mcp_enabled, "VideoSim ready");
+    let shutdown_cancel = cancel.clone();
     let outcome = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            cancel.cancel();
+            shutdown_cancel.cancel();
         })
         .await;
+    cancel.cancel();
     engine.shutdown().await;
     let _ = traffic_flusher.await;
     if let Ok(val) = serde_json::to_value(traffic.snapshot()) {

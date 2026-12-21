@@ -215,8 +215,8 @@ export function DevicesPage({
       ),
     ).then(res => {
       if (signal.aborted) return
-      setPagedReadout(res)
       if (res.data) {
+        setPagedReadout(res)
         onCountsUpdate(res.data.counts_by_driver, collectGbIds(res.data.items), res.data.total_all)
         if (res.data.page !== page) setPage(res.data.page)
         if (!silent) {
@@ -226,6 +226,8 @@ export function DevicesPage({
             return next.size === prev.size ? prev : next
           })
         }
+      } else {
+        setPagedReadout(prev => (silent && prev?.data ? prev : res))
       }
     })
   }, [page, pageSize, driverFilter, statusFilter, debouncedQuery, onCountsUpdate])
@@ -249,11 +251,18 @@ export function DevicesPage({
 
   useEffect(() => {
     if (!pollInterval) return
-    const timer = window.setTimeout(() => {
+    const timer = window.setInterval(() => {
       if (!document.hidden) loadPage(true)
     }, pollInterval)
-    return () => window.clearTimeout(timer)
-  }, [pollInterval, loadPage, pageData])
+    const onVisibilityChange = () => {
+      if (!document.hidden) loadPage(true)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [pollInterval, loadPage])
 
   const driverMap = useMemo(() => new Map(drivers.map(d => [d.id, d])), [drivers])
   const countsByDriver = useMemo(() => pageData?.counts_by_driver ?? {}, [pageData])
@@ -411,9 +420,10 @@ export function DevicesPage({
       // Reset pinned listening ports so the cloned device won't collide on start
       if (typeof nextConfig.port === 'number' && nextConfig.port > 0) nextConfig.port = 0
       if (typeof nextConfig.rtsp_port === 'number' && nextConfig.rtsp_port > 0) nextConfig.rtsp_port = 0
+      if (typeof nextConfig.local_port === 'number' && nextConfig.local_port > 0) nextConfig.local_port = 0
       if (device.driver === 'gb28181') {
         const res = await api.bulkCreate({
-          name_prefix: `${device.name}-副本`,
+          name_prefix: `${device.name}-副本`.slice(0, 80),
           driver: device.driver,
           count: 1,
           start_index: 1,

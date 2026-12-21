@@ -12,8 +12,10 @@ pub mod rtp;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -35,7 +37,9 @@ pub const BUILTIN_ID: &str = "builtin";
 pub const FPS: u32 = 10;
 pub const FRAME_PERIOD: Duration = Duration::from_millis(1000 / FPS as u64);
 pub const RTP_TICKS_PER_FRAME: u32 = 90_000 / FPS;
+pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_FILLER_BYTES: usize = 256 * 1024;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -434,10 +438,12 @@ fn parse_annex_b_h264(id: String, name: String, data: &[u8]) -> Result<MediaClip
             pps = Some(Bytes::copy_from_slice(nalu));
         }
 
+        let is_vcl = matches!(nalu_type, 1 | 5);
+        let is_first_slice = is_vcl && nalu.len() >= 2 && (nalu[1] & 0x80 != 0);
         let starts_new = if has_aud {
             nalu_type == 9 && !current.is_empty()
         } else {
-            matches!(nalu_type, 1 | 5 | 6..=8) && current_has_vcl
+            current_has_vcl && (matches!(nalu_type, 6..=8) || is_first_slice)
         };
 
         if starts_new && current_has_vcl {
@@ -449,7 +455,7 @@ fn parse_annex_b_h264(id: String, name: String, data: &[u8]) -> Result<MediaClip
             current_is_key = false;
         }
 
-        if matches!(nalu_type, 1 | 5) {
+        if is_vcl {
             current_has_vcl = true;
             current_is_key |= nalu_type == 5;
         }
@@ -467,6 +473,9 @@ fn parse_annex_b_h264(id: String, name: String, data: &[u8]) -> Result<MediaClip
     let pps = pps.ok_or_else(|| "H.264 码流缺少 PPS 参数集".to_owned())?;
     if units.is_empty() {
         return Err("H.264 码流中未找到视频帧".into());
+    }
+    if !units.iter().any(|u| u.is_key_frame) {
+        units[0].is_key_frame = true;
     }
 
     for unit in &mut units {
@@ -620,6 +629,7 @@ fn parse_annex_b_h265(id: String, name: String, data: &[u8]) -> Result<MediaClip
 pub struct MediaLibrary {
     dir: Option<PathBuf>,
     cache: RwLock<HashMap<String, Arc<MediaClip>>>,
+    io_lock: Mutex<()>,
 }
 
 impl MediaLibrary {
@@ -628,6 +638,7 @@ impl MediaLibrary {
         let lib = Self {
             dir: Some(dir),
             cache: RwLock::new(HashMap::new()),
+            io_lock: Mutex::new(()),
         };
         lib.scan_existing();
         Ok(lib)
@@ -637,6 +648,7 @@ impl MediaLibrary {
         Self {
             dir: None,
             cache: RwLock::new(HashMap::new()),
+            io_lock: Mutex::new(()),
         }
     }
 
@@ -644,6 +656,7 @@ impl MediaLibrary {
         let Some(dir) = &self.dir else {
             return;
         };
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -655,7 +668,10 @@ impl MediaLibrary {
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Ok(bytes) = fs::read(&path)
+            if file_name.starts_with('.') || sanitize_filename(file_name).is_err() {
+                continue;
+            }
+            if let Ok(bytes) = read_media_file_bounded(&path, MAX_UPLOAD_BYTES)
                 && let Ok(clip) =
                     parse_media_bytes(file_name.to_owned(), file_name.to_owned(), &bytes)
             {
@@ -683,6 +699,12 @@ impl MediaLibrary {
     }
 
     pub fn save(&self, raw_filename: &str, bytes: &[u8]) -> Result<MediaEntry, String> {
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(format!(
+                "媒体文件超过大小上限（最大 {} MiB）",
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            ));
+        }
         let safe_name = sanitize_filename(raw_filename)?;
         let (clip, stored_bytes): (MediaClip, std::borrow::Cow<'_, [u8]>) = match parse_media_bytes(
             safe_name.clone(),
@@ -707,12 +729,18 @@ impl MediaLibrary {
             },
         };
         let clip = Arc::new(clip);
+        let entry = MediaEntry::from_clip(&clip, false);
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = &self.dir {
             fs::create_dir_all(dir).map_err(|e| format!("无法创建媒体目录: {e}"))?;
-            fs::write(dir.join(&safe_name), stored_bytes.as_ref())
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = dir.join(format!(".{safe_name}.{}.{seq}.tmp", std::process::id()));
+            let _tmp_guard = TempFileGuard(tmp_path.clone());
+            fs::write(&tmp_path, stored_bytes.as_ref())
                 .map_err(|e| format!("保存媒体文件失败: {e}"))?;
+            let dest_path = dir.join(&safe_name);
+            atomic_replace(&tmp_path, &dest_path).map_err(|e| format!("保存媒体文件失败: {e}"))?;
         }
-        let entry = MediaEntry::from_clip(&clip, false);
         self.cache.write().unwrap().insert(safe_name, clip);
         Ok(entry)
     }
@@ -722,15 +750,18 @@ impl MediaLibrary {
             return Err("内置测试流不可删除".into());
         }
         let safe = sanitize_filename(id)?;
-        let existed = self.cache.write().unwrap().remove(&safe).is_some();
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_on_disk = false;
         if let Some(dir) = &self.dir {
             let path = dir.join(&safe);
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
-                return Ok(true);
+            match fs::remove_file(&path) {
+                Ok(()) => removed_on_disk = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("删除文件失败: {e}")),
             }
         }
-        Ok(existed)
+        let existed = self.cache.write().unwrap().remove(&safe).is_some();
+        Ok(existed || removed_on_disk)
     }
 
     pub fn resolve(&self, media_file: Option<&str>) -> Result<Arc<MediaClip>, String> {
@@ -743,42 +774,71 @@ impl MediaLibrary {
         if let Some(cached) = self.cache.read().unwrap().get(name) {
             return Ok(Arc::clone(cached));
         }
-        if let Some(dir) = &self.dir {
-            let safe = sanitize_filename(name);
-            if let Ok(safe_name) = safe {
-                let candidate = dir.join(&safe_name);
-                if candidate.is_file() {
-                    let bytes =
-                        fs::read(&candidate).map_err(|e| format!("读取媒体文件失败: {e}"))?;
-                    let clip = Arc::new(parse_media_bytes(
-                        safe_name.clone(),
-                        safe_name.clone(),
-                        &bytes,
-                    )?);
-                    self.cache
-                        .write()
-                        .unwrap()
-                        .insert(safe_name, Arc::clone(&clip));
-                    return Ok(clip);
-                }
+        if let Some(dir) = &self.dir
+            && let Ok(safe_name) = sanitize_filename(name)
+        {
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = self.cache.read().unwrap().get(&safe_name) {
+                return Ok(Arc::clone(cached));
             }
-        }
-        let path = Path::new(name);
-        if path.is_file() {
-            let bytes = fs::read(path).map_err(|e| format!("读取媒体文件失败: {e}"))?;
-            let display = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(name)
-                .to_owned();
-            return Ok(Arc::new(parse_media_bytes(
-                name.to_owned(),
-                display,
-                &bytes,
-            )?));
+            let candidate = dir.join(&safe_name);
+            if candidate.is_file() {
+                let bytes = read_media_file_bounded(&candidate, MAX_UPLOAD_BYTES)?;
+                let clip = Arc::new(parse_media_bytes(
+                    safe_name.clone(),
+                    safe_name.clone(),
+                    &bytes,
+                )?);
+                self.cache
+                    .write()
+                    .unwrap()
+                    .insert(safe_name, Arc::clone(&clip));
+                return Ok(clip);
+            }
         }
         Err(format!("找不到推流文件: {name}"))
     }
+}
+
+fn atomic_replace(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp_path, dest_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                if dest_path.exists() {
+                    let _ = fs::remove_file(dest_path);
+                    return fs::rename(tmp_path, dest_path);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn read_media_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("读取媒体文件失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("媒体路径不是普通文件".into());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "媒体文件超过大小上限（最大 {} MiB）",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("读取媒体文件失败: {e}"))?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取媒体文件失败: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "媒体文件超过大小上限（最大 {} MiB）",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
 }
 
 enum FfmpegFallbackError {
@@ -806,8 +866,9 @@ fn transcode_to_mp4_with_ffmpeg(
         .and_then(|s| s.to_str())
         .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("bin");
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let unique = format!(
-        "videosim-{}-{}",
+        "videosim-{}-{}-{seq}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -867,7 +928,7 @@ fn transcode_to_mp4_with_ffmpeg(
             stderr
         }));
     }
-    let data = fs::read(&out_path)
+    let data = read_media_file_bounded(&out_path, MAX_UPLOAD_BYTES)
         .map_err(|e| FfmpegFallbackError::Failed(format!("读取转码输出失败: {e}")))?;
     if data.is_empty() {
         return Err(FfmpegFallbackError::Failed("转码输出为空".into()));
@@ -876,21 +937,23 @@ fn transcode_to_mp4_with_ffmpeg(
 }
 
 fn sanitize_filename(raw: &str) -> Result<String, String> {
-    let base = Path::new(raw)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .trim();
-    if base.is_empty()
-        || base.chars().count() > 120
-        || base == "."
-        || base == ".."
-        || base.contains(['/', '\\', '\0'])
-        || base.chars().any(char::is_control)
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 120
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed.chars().any(char::is_control)
     {
         return Err("无效的媒体文件名".into());
     }
-    let cleaned: String = base
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err("无效的媒体文件名".into()),
+    }
+    let cleaned: String = trimmed
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
@@ -1052,5 +1115,94 @@ mod tests {
                 .iter()
                 .any(|n| n.len() >= 2 && (n[0] >> 1) & 0x3f == 38)
         );
+    }
+
+    #[test]
+    fn sanitize_filename_rejects_path_separators_and_traversal() {
+        assert!(sanitize_filename("../secret.mp4").is_err());
+        assert!(sanitize_filename("dir/clip.mp4").is_err());
+        assert!(sanitize_filename("dir\\clip.mp4").is_err());
+        assert!(sanitize_filename("/etc/passwd.mp4").is_err());
+        assert!(sanitize_filename("a..b.mp4").is_err());
+        assert_eq!(
+            sanitize_filename("camera_01.h264").unwrap(),
+            "camera_01.h264"
+        );
+    }
+
+    #[test]
+    fn media_library_resolve_rejects_arbitrary_host_path_and_handles_disk_ops() {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("videosim-media-test-{}-{seq}", std::process::id()));
+        let media_dir = root.join("media");
+        let outside = root.join("outside.h264");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, SAMPLE).unwrap();
+
+        let lib = MediaLibrary::open(media_dir.clone()).unwrap();
+        // Must NOT resolve arbitrary host file paths outside the media directory.
+        let outside_str = outside.to_string_lossy().to_string();
+        assert!(lib.resolve(Some(&outside_str)).is_err());
+
+        // Atomic save + overwrite works cleanly, and delete tolerates missing disk file.
+        let e1 = lib.save("cam.h264", SAMPLE).unwrap();
+        assert_eq!(e1.frames, 20);
+        let e2 = lib.save("cam.h264", SAMPLE).unwrap();
+        assert_eq!(e2.frames, 20);
+        assert!(lib.resolve(Some("cam.h264")).is_ok());
+
+        // Externally remove file before delete: delete must not error with NotFound.
+        fs::remove_file(media_dir.join("cam.h264")).unwrap();
+        assert!(lib.delete("cam.h264").unwrap());
+        assert!(!lib.delete("cam.h264").unwrap());
+
+        // Size bound check on bounded reader.
+        assert!(read_media_file_bounded(&outside, 16).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_annex_b_h264_groups_multi_slice_frames_and_marks_keyframe_when_no_idr() {
+        // Multi-slice stream without AUD:
+        // Frame 0 (IDR): SPS(7), PPS(8), IDR slice 0 (first_mb=0 => 0x88), IDR slice 1 (first_mb>0 => 0x08)
+        // Frame 1 (P):   P slice 0 (first_mb=0 => 0x9A), P slice 1 (first_mb>0 => 0x1A)
+        let mut multi_slice = Vec::new();
+        for nalu in [
+            vec![0x67, 0x42, 0xe0, 0x1e],
+            vec![0x68, 0xce, 0x38, 0x80],
+            vec![0x65, 0x88, 0x84, 0x01],
+            vec![0x65, 0x08, 0x84, 0x02],
+            vec![0x41, 0x9a, 0x24, 0x03],
+            vec![0x41, 0x1a, 0x24, 0x04],
+        ] {
+            multi_slice.extend_from_slice(&[0, 0, 0, 1]);
+            multi_slice.extend_from_slice(&nalu);
+        }
+        let clip = parse_annex_b_h264("m.h264".into(), "m.h264".into(), &multi_slice).unwrap();
+        assert_eq!(clip.units.len(), 2);
+        assert!(clip.units[0].is_key_frame);
+        assert_eq!(clip.units[0].nalus.len(), 4);
+        assert!(!clip.units[1].is_key_frame);
+        assert_eq!(clip.units[1].nalus.len(), 2);
+
+        // Stream with no IDR (type 5) at all: first frame must be promoted to keyframe with SPS/PPS.
+        let mut no_idr = Vec::new();
+        for nalu in [
+            vec![0x67, 0x42, 0xe0, 0x1e],
+            vec![0x68, 0xce, 0x38, 0x80],
+            vec![0x41, 0x9a, 0x01, 0x02],
+            vec![0x41, 0x9a, 0x03, 0x04],
+        ] {
+            no_idr.extend_from_slice(&[0, 0, 0, 1]);
+            no_idr.extend_from_slice(&nalu);
+        }
+        let clip2 = parse_annex_b_h264("n.h264".into(), "n.h264".into(), &no_idr).unwrap();
+        assert_eq!(clip2.units.len(), 2);
+        assert!(clip2.units[0].is_key_frame);
+        assert!(!clip2.units[1].is_key_frame);
+        assert!(clip2.units[0].nalus.iter().any(|n| n[0] & 31 == 7));
+        assert!(clip2.units[0].nalus.iter().any(|n| n[0] & 31 == 8));
     }
 }

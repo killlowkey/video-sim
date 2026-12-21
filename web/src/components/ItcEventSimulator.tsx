@@ -386,21 +386,24 @@ export function ItcEventSimulator({
         }
       }
 
-      // Attach any locally uploaded photos matching the active image slots (or global slots on quick fire)
-      const slots = selectedSchema?.image_slots ?? []
-      if (useEditorFields && slots.length > 0) {
-        for (const slot of slots) {
-          const img = uploadedImages[slot.key]
-          if (img) {
-            payload[slot.param_base64] = img.base64
+      // Attach locally uploaded photos only when includeImage is enabled.
+      // When firing from the editor, strictly follow the selected event's image slots.
+      if (includeImage) {
+        if (useEditorFields) {
+          const slots = selectedSchema?.image_slots ?? []
+          for (const slot of slots) {
+            const img = uploadedImages[slot.key]
+            if (img) {
+              payload[slot.param_base64] = img.base64
+            }
           }
+        } else {
+          if (uploadedImages.panorama) payload.panorama_image_base64 = uploadedImages.panorama.base64
+          if (uploadedImages.target) payload.target_image_base64 = uploadedImages.target.base64
+          if (uploadedImages.lib_face) payload.lib_face_image_base64 = uploadedImages.lib_face.base64
+          if (uploadedImages.cap_face) payload.cap_face_image_base64 = uploadedImages.cap_face.base64
+          if (uploadedImages.plate) payload.plate_image_base64 = uploadedImages.plate.base64
         }
-      } else {
-        if (uploadedImages.panorama) payload.panorama_image_base64 = uploadedImages.panorama.base64
-        if (uploadedImages.target) payload.target_image_base64 = uploadedImages.target.base64
-        if (uploadedImages.lib_face) payload.lib_face_image_base64 = uploadedImages.lib_face.base64
-        if (uploadedImages.cap_face) payload.cap_face_image_base64 = uploadedImages.cap_face.base64
-        if (uploadedImages.plate) payload.plate_image_base64 = uploadedImages.plate.base64
       }
 
       const res = await api.action(deviceId, 'trigger_event', payload)
@@ -796,6 +799,7 @@ export function ItcEventSimulator({
                                   style={{ display: 'none' }}
                                   onChange={e => {
                                     const file = e.target.files?.[0]
+                                    e.target.value = ''
                                     void handleImagePicked(slot, file)
                                   }}
                                 />

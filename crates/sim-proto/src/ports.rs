@@ -38,6 +38,24 @@ impl PortPool {
         self.min > 0 && self.max >= self.min
     }
 
+    /// Ensure the configured range contains at least one even/odd UDP pair `[2k, 2k+1]`.
+    pub fn validate_udp_pair_range(&self) -> Result<(), String> {
+        if !self.is_ranged() {
+            return Ok(());
+        }
+        let first_even = if self.min.is_multiple_of(2) {
+            self.min
+        } else {
+            self.min.saturating_add(1)
+        };
+        if first_even >= self.max {
+            return Err(
+                "UDP 端口范围不足以分配 RTP/RTCP 端口对（至少需要一对连续偶奇端口）".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Bind a single UDP socket on `ip`, respecting the configured port range when set.
     pub(crate) async fn bind_udp(&self, ip: Ipv4Addr) -> io::Result<UdpSocket> {
         if !self.is_ranged() {
@@ -59,32 +77,37 @@ impl PortPool {
     /// Bind an even/odd UDP RTP+RTCP socket pair (RFC 3550 convention).
     pub(crate) async fn bind_udp_pair(&self, ip: Ipv4Addr) -> io::Result<(UdpSocket, UdpSocket)> {
         if !self.is_ranged() {
-            for _ in 0..32 {
-                let rtp = UdpSocket::bind(SocketAddrV4::new(ip, 0)).await?;
-                let port = rtp.local_addr()?.port();
-                if port < u16::MAX
-                    && let Ok(rtcp) = UdpSocket::bind(SocketAddrV4::new(ip, port + 1)).await
-                {
-                    return Ok((rtp, rtcp));
+            let mut last_err = None;
+            for _ in 0..64 {
+                let sock = UdpSocket::bind(SocketAddrV4::new(ip, 0)).await?;
+                let port = sock.local_addr()?.port();
+                if port.is_multiple_of(2) {
+                    match UdpSocket::bind(SocketAddrV4::new(ip, port + 1)).await {
+                        Ok(rtcp) => return Ok((sock, rtcp)),
+                        Err(err) => last_err = Some(err),
+                    }
+                } else if port > 1024 {
+                    match UdpSocket::bind(SocketAddrV4::new(ip, port - 1)).await {
+                        Ok(rtp) => return Ok((rtp, sock)),
+                        Err(err) => last_err = Some(err),
+                    }
                 }
             }
-            // Fallback: any two OS-allocated ports if consecutive pair couldn't be acquired.
-            let rtp = UdpSocket::bind(SocketAddrV4::new(ip, 0)).await?;
-            let rtcp = UdpSocket::bind(SocketAddrV4::new(ip, 0)).await?;
-            return Ok((rtp, rtcp));
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "无法分配连续偶奇 UDP RTP/RTCP 端口对",
+                )
+            }));
         }
 
+        self.validate_udp_pair_range()
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
         let first_even = if self.min.is_multiple_of(2) {
             self.min
         } else {
             self.min.saturating_add(1)
         };
-        if first_even >= self.max {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "UDP 端口范围不足以分配 RTP/RTCP 端口对",
-            ));
-        }
         let pairs = u32::from((self.max - first_even - 1) / 2) + 1;
         let start = self.next_offset(pairs);
         let mut last_err = None;
@@ -127,5 +150,68 @@ impl PortPool {
         }
         let prev = self.cursor.fetch_add(1, Ordering::Relaxed);
         u32::from(prev) % span
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_udp_pair_range_rejects_narrow_ranges() {
+        assert!(
+            PortPool::new(0, 0)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_ok()
+        );
+        assert!(
+            PortPool::new(20000, 20000)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_err()
+        );
+        assert!(
+            PortPool::new(20001, 20002)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_err()
+        );
+        assert!(
+            PortPool::new(65535, 65535)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_err()
+        );
+        assert!(
+            PortPool::new(20000, 20001)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_ok()
+        );
+        assert!(
+            PortPool::new(20001, 20003)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_ok()
+        );
+        assert!(
+            PortPool::new(65534, 65535)
+                .unwrap()
+                .validate_udp_pair_range()
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn unranged_bind_udp_pair_guarantees_even_odd_pair() {
+        let pool = PortPool::new(0, 0).unwrap();
+        for _ in 0..8 {
+            let (rtp, rtcp) = pool.bind_udp_pair(Ipv4Addr::LOCALHOST).await.unwrap();
+            let rtp_port = rtp.local_addr().unwrap().port();
+            let rtcp_port = rtcp.local_addr().unwrap().port();
+            assert!(rtp_port.is_multiple_of(2), "rtp_port={rtp_port}");
+            assert_eq!(rtcp_port, rtp_port + 1);
+        }
     }
 }

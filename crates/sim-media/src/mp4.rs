@@ -8,6 +8,12 @@ use crate::audio::{
 };
 use crate::{OwnedAccessUnit, VideoCodec, annex_b_nalus};
 
+const MAX_MP4_SAMPLES: usize = 500_000;
+
+fn max_extracted_bytes(file_len: usize) -> usize {
+    file_len.saturating_mul(4).max(64 * 1024 * 1024)
+}
+
 pub struct ExtractedMp4 {
     pub video_codec: VideoCodec,
     pub vps: Option<Bytes>,
@@ -36,7 +42,10 @@ fn iter_boxes(data: &[u8]) -> Vec<BoxSlice<'_>> {
             if slice.len() < 16 {
                 break;
             }
-            let size64 = u64::from_be_bytes(slice[8..16].try_into().unwrap()) as usize;
+            let Ok(size64) = usize::try_from(u64::from_be_bytes(slice[8..16].try_into().unwrap()))
+            else {
+                break;
+            };
             if size64 < 16 || size64 > slice.len() {
                 break;
             }
@@ -180,16 +189,10 @@ fn parse_mvex_trex(moov: &[u8]) -> Vec<TrexDefaults> {
 
 fn parse_tkhd_track_id(trak: &[u8]) -> Option<u32> {
     let tkhd = find_box(trak, b"tkhd")?;
-    if tkhd.is_empty() {
-        return None;
-    }
-    let version = tkhd[0];
-    if version == 1 && tkhd.len() >= 24 {
-        Some(u32::from_be_bytes(tkhd[20..24].try_into().ok()?))
-    } else if tkhd.len() >= 16 {
-        Some(u32::from_be_bytes(tkhd[12..16].try_into().ok()?))
-    } else {
-        None
+    match *tkhd.first()? {
+        0 => Some(u32::from_be_bytes(tkhd.get(12..16)?.try_into().ok()?)),
+        1 => Some(u32::from_be_bytes(tkhd.get(20..24)?.try_into().ok()?)),
+        _ => None,
     }
 }
 
@@ -271,6 +274,8 @@ fn parse_video_track(
     let mut sps = codec_cfg.sps;
     let mut pps = codec_cfg.pps;
     let mut units = Vec::with_capacity(offsets.len());
+    let max_bytes = max_extracted_bytes(file.len());
+    let mut extracted_bytes = 0usize;
 
     for (offset, size) in offsets {
         let end = offset
@@ -278,6 +283,10 @@ fn parse_video_track(
             .ok_or_else(|| "MP4 采样偏移溢出".to_owned())?;
         if end > file.len() {
             return Err("MP4 文件不完整或已损坏".into());
+        }
+        extracted_bytes = extracted_bytes.saturating_add(size);
+        if extracted_bytes > max_bytes {
+            return Err("MP4 视频轨提取数据量超过上限".into());
         }
         let sample_bytes = &file[offset..end];
         let mut nalus = extract_sample_nalus(sample_bytes, codec_cfg.length_size);
@@ -439,18 +448,24 @@ fn parse_audio_track(
         return Ok(None);
     }
 
+    let max_bytes = max_extracted_bytes(file.len());
     match audio_cfg.codec {
         AudioCodec::Aac => {
             let default_ticks = parse_first_stts_delta(stbl)
                 .unwrap_or(1024)
                 .clamp(128, 4096);
             let mut frames = Vec::with_capacity(offsets.len());
+            let mut extracted_bytes = 0usize;
             for (offset, size) in offsets {
                 let Some(end) = offset.checked_add(size) else {
                     continue;
                 };
                 if end > file.len() || size == 0 {
                     continue;
+                }
+                extracted_bytes = extracted_bytes.saturating_add(size);
+                if extracted_bytes > max_bytes {
+                    return Err("MP4 音频轨提取数据量超过上限".into());
                 }
                 frames.push(AudioFrame {
                     data: Bytes::copy_from_slice(&file[offset..end]),
@@ -482,10 +497,15 @@ fn parse_audio_track(
                 * usize::from(audio_cfg.channels.max(1)))
             .clamp(80, 1024);
             let mut raw = Vec::new();
+            let mut extracted_bytes = 0usize;
             for (offset, size) in offsets {
                 if let Some(end) = offset.checked_add(size)
                     && end <= file.len()
                 {
+                    extracted_bytes = extracted_bytes.saturating_add(size);
+                    if extracted_bytes > max_bytes {
+                        return Err("MP4 音频轨提取数据量超过上限".into());
+                    }
                     raw.extend_from_slice(&file[offset..end]);
                 }
             }
@@ -558,6 +578,7 @@ fn extract_fragment_offsets(
 ) -> Result<(Vec<(usize, usize)>, u64), String> {
     let mut out = Vec::new();
     let mut total_duration: u64 = 0;
+    let mut total_samples_seen: usize = 0;
 
     for moof in top_boxes.iter().filter(|b| &b.kind == b"moof") {
         let moof_offset = moof.offset;
@@ -585,7 +606,9 @@ fn extract_fragment_offsets(
                 if p + 8 > tfhd.len() {
                     continue;
                 }
-                base_data_offset = u64::from_be_bytes(tfhd[p..p + 8].try_into().unwrap()) as usize;
+                let base_u64 = u64::from_be_bytes(tfhd[p..p + 8].try_into().unwrap());
+                base_data_offset =
+                    usize::try_from(base_u64).map_err(|_| "MP4 分片基础偏移溢出".to_owned())?;
                 p += 8;
             }
             if flags & 0x000002 != 0 {
@@ -620,7 +643,8 @@ fn extract_fragment_offsets(
                 }
                 let trun_flags = u32::from_be_bytes([0, d[1], d[2], d[3]]);
                 let sample_count = u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize;
-                if out.len().saturating_add(sample_count) > 500_000 {
+                total_samples_seen = total_samples_seen.saturating_add(sample_count);
+                if total_samples_seen > MAX_MP4_SAMPLES {
                     return Err("媒体帧数超过上限".into());
                 }
                 let mut tp = 8usize;
@@ -630,16 +654,18 @@ fn extract_fragment_offsets(
                     }
                     let rel = i32::from_be_bytes(d[tp..tp + 4].try_into().unwrap()) as isize;
                     tp += 4;
-                    let computed = (base_data_offset as isize) + rel;
-                    if computed < 0 {
-                        return Err("MP4 分片采样偏移无效".into());
-                    }
-                    computed as usize
+                    base_data_offset
+                        .checked_add_signed(rel)
+                        .ok_or_else(|| "MP4 分片采样偏移无效".to_owned())?
                 } else {
                     running_offset
                 };
                 if trun_flags & 0x000004 != 0 {
                     tp += 4;
+                }
+                if trun_flags & 0x000F00 == 0 && default_size == 0 {
+                    running_offset = cur_offset;
+                    continue;
                 }
 
                 for _ in 0..sample_count {
@@ -855,8 +881,21 @@ fn parse_stsd_audio(stsd: &[u8]) -> Option<AudioCodecConfig> {
             continue;
         }
         let version = u16::from_be_bytes([entry.payload[8], entry.payload[9]]);
-        let channels = u16::from_be_bytes([entry.payload[16], entry.payload[17]]).clamp(1, 8) as u8;
-        let sample_rate = u32::from(u16::from_be_bytes([entry.payload[24], entry.payload[25]]));
+        let (channels, sample_rate) = if version == 2 && entry.payload.len() >= 44 {
+            let sr_f64 = f64::from_be_bytes(entry.payload[32..40].try_into().unwrap());
+            let sr = if sr_f64.is_finite() && sr_f64 > 0.0 && sr_f64 <= f64::from(u32::MAX) {
+                sr_f64.round() as u32
+            } else {
+                0
+            };
+            let ch =
+                u32::from_be_bytes(entry.payload[40..44].try_into().unwrap()).clamp(1, 8) as u8;
+            (ch, sr)
+        } else {
+            let ch = u16::from_be_bytes([entry.payload[16], entry.payload[17]]).clamp(1, 8) as u8;
+            let sr = u32::from(u16::from_be_bytes([entry.payload[24], entry.payload[25]]));
+            (ch, sr)
+        };
         let child_offset = match version {
             0 => 28,
             1 => 44,
@@ -990,7 +1029,7 @@ fn parse_stsz(data: &[u8]) -> Result<Vec<usize>, String> {
     }
     let default_size = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
     let count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
-    if count > 500_000 {
+    if count > MAX_MP4_SAMPLES {
         return Err("媒体帧数超过上限".into());
     }
     if default_size != 0 {
@@ -1011,10 +1050,13 @@ fn parse_stco(data: &[u8]) -> Result<Vec<usize>, String> {
         return Err("MP4 stco 长度无效".into());
     }
     let count = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-    if data.len() < 8 + count * 4 {
+    let Some(end) = count.checked_mul(4).and_then(|n| n.checked_add(8)) else {
+        return Err("MP4 stco 数据不完整".into());
+    };
+    if data.len() < end {
         return Err("MP4 stco 数据不完整".into());
     }
-    Ok(data[8..8 + count * 4]
+    Ok(data[8..end]
         .as_chunks::<4>()
         .0
         .iter()
@@ -1027,15 +1069,20 @@ fn parse_co64(data: &[u8]) -> Result<Vec<usize>, String> {
         return Err("MP4 co64 长度无效".into());
     }
     let count = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-    if data.len() < 8 + count * 8 {
+    let Some(end) = count.checked_mul(8).and_then(|n| n.checked_add(8)) else {
+        return Err("MP4 co64 数据不完整".into());
+    };
+    if data.len() < end {
         return Err("MP4 co64 数据不完整".into());
     }
-    Ok(data[8..8 + count * 8]
+    data[8..end]
         .as_chunks::<8>()
         .0
         .iter()
-        .map(|c| u64::from_be_bytes(*c) as usize)
-        .collect())
+        .map(|c| {
+            usize::try_from(u64::from_be_bytes(*c)).map_err(|_| "MP4 co64 偏移溢出".to_owned())
+        })
+        .collect()
 }
 
 struct StscEntry {
@@ -1048,11 +1095,14 @@ fn parse_stsc(data: &[u8]) -> Result<Vec<StscEntry>, String> {
         return Err("MP4 stsc 长度无效".into());
     }
     let count = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-    if data.len() < 8 + count * 12 {
+    let Some(end) = count.checked_mul(12).and_then(|n| n.checked_add(8)) else {
+        return Err("MP4 stsc 数据不完整".into());
+    };
+    if data.len() < end {
         return Err("MP4 stsc 数据不完整".into());
     }
     let mut entries = Vec::with_capacity(count);
-    for chunk in data[8..8 + count * 12].as_chunks::<12>().0 {
+    for chunk in data[8..end].as_chunks::<12>().0 {
         let first_chunk = u32::from_be_bytes(chunk[0..4].try_into().unwrap()) as usize;
         let samples_per_chunk = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
         entries.push(StscEntry {
@@ -1068,6 +1118,14 @@ fn expand_sample_offsets(
     chunk_offsets: &[usize],
     stsc: &[StscEntry],
 ) -> Result<Vec<(usize, usize)>, String> {
+    let mut prev_first_chunk = 0usize;
+    for entry in stsc {
+        if entry.first_chunk == 0 || entry.first_chunk <= prev_first_chunk {
+            return Err("MP4 stsc 分块索引无效或非严格递增".into());
+        }
+        prev_first_chunk = entry.first_chunk;
+    }
+
     let mut out = Vec::with_capacity(sample_sizes.len());
     let mut sample_idx = 0usize;
     let total_chunks = chunk_offsets.len();
@@ -1078,7 +1136,7 @@ fn expand_sample_offsets(
             .map(|next| next.first_chunk.saturating_sub(1))
             .unwrap_or(total_chunks)
             .min(total_chunks);
-        if start_chunk >= end_chunk {
+        if entry.samples_per_chunk == 0 || start_chunk >= end_chunk {
             continue;
         }
         for &chunk_offset in &chunk_offsets[start_chunk..end_chunk] {
@@ -1106,20 +1164,20 @@ fn estimate_fps(
     frag_duration_sum: u64,
 ) -> Option<u32> {
     let mdhd = find_box(mdia, b"mdhd")?;
-    if mdhd.is_empty() {
-        return None;
-    }
-    let version = mdhd[0];
-    let (timescale, duration) = if version == 1 && mdhd.len() >= 32 {
-        let ts = u32::from_be_bytes(mdhd[20..24].try_into().ok()?);
-        let dur = u64::from_be_bytes(mdhd[24..32].try_into().ok()?);
-        (u64::from(ts), dur)
-    } else if mdhd.len() >= 20 {
-        let ts = u32::from_be_bytes(mdhd[12..16].try_into().ok()?);
-        let dur = u32::from_be_bytes(mdhd[16..20].try_into().ok()?);
-        (u64::from(ts), u64::from(dur))
-    } else {
-        return None;
+    let (timescale, duration) = match *mdhd.first()? {
+        0 => {
+            let ts = u32::from_be_bytes(mdhd.get(12..16)?.try_into().ok()?);
+            let dur = u32::from_be_bytes(mdhd.get(16..20)?.try_into().ok()?);
+            let dur = if dur == u32::MAX { 0 } else { u64::from(dur) };
+            (u64::from(ts), dur)
+        }
+        1 => {
+            let ts = u32::from_be_bytes(mdhd.get(20..24)?.try_into().ok()?);
+            let dur = u64::from_be_bytes(mdhd.get(24..32)?.try_into().ok()?);
+            let dur = if dur == u64::MAX { 0 } else { dur };
+            (u64::from(ts), dur)
+        }
+        _ => return None,
     };
     let effective_duration = if duration > 0 {
         duration
@@ -1141,4 +1199,208 @@ fn estimate_fps(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn extract_fragment_offsets_handles_signed_overflow_and_zero_size_trun_cap() {
+        // Case 1: base_data_offset = u64::MAX with positive rel = +1 must error, not panic/wrap.
+        let mut tfhd_payload = vec![0, 0, 0, 0x01]; // flags = base_data_offset_present
+        tfhd_payload.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
+        tfhd_payload.extend_from_slice(&u64::MAX.to_be_bytes());
+
+        let mut trun_payload = vec![0, 0, 0, 0x01]; // flags = data_offset_present
+        trun_payload.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
+        trun_payload.extend_from_slice(&1i32.to_be_bytes()); // rel = +1
+
+        let mut traf_payload = make_box(b"tfhd", &tfhd_payload);
+        traf_payload.extend_from_slice(&make_box(b"trun", &trun_payload));
+        let moof_payload = make_box(b"traf", &traf_payload);
+        let moof_box = make_box(b"moof", &moof_payload);
+        let top = iter_boxes(&moof_box);
+        assert!(extract_fragment_offsets(&top, Some(1), TrexDefaults::default()).is_err());
+
+        // Case 2: base_data_offset = (isize::MAX as u64) + 1 with rel = i32::MIN must NOT panic.
+        let mut tfhd_payload2 = vec![0, 0, 0, 0x01];
+        tfhd_payload2.extend_from_slice(&1u32.to_be_bytes());
+        tfhd_payload2.extend_from_slice(&((isize::MAX as u64) + 1).to_be_bytes());
+
+        let mut trun_payload2 = vec![0, 0, 0, 0x01];
+        trun_payload2.extend_from_slice(&1u32.to_be_bytes());
+        trun_payload2.extend_from_slice(&i32::MIN.to_be_bytes());
+
+        let mut traf2 = make_box(b"tfhd", &tfhd_payload2);
+        traf2.extend_from_slice(&make_box(b"trun", &trun_payload2));
+        let moof2 = make_box(b"moof", &make_box(b"traf", &traf2));
+        let top2 = iter_boxes(&moof2);
+        let res2 = extract_fragment_offsets(&top2, Some(1), TrexDefaults::default());
+        assert!(res2.is_ok());
+
+        // Case 3: multiple zero-size trun boxes exceeding 500_000 total samples must error.
+        let mut tfhd3 = vec![0, 0, 0, 0x00];
+        tfhd3.extend_from_slice(&1u32.to_be_bytes());
+        let mut trun3 = vec![0, 0, 0, 0x00];
+        trun3.extend_from_slice(&300_000u32.to_be_bytes());
+        let mut traf3 = make_box(b"tfhd", &tfhd3);
+        traf3.extend_from_slice(&make_box(b"trun", &trun3));
+        traf3.extend_from_slice(&make_box(b"trun", &trun3));
+        let moof3 = make_box(b"moof", &make_box(b"traf", &traf3));
+        let top3 = iter_boxes(&moof3);
+        assert!(extract_fragment_offsets(&top3, Some(1), TrexDefaults::default()).is_err());
+    }
+
+    #[test]
+    fn expand_sample_offsets_rejects_non_monotonic_stsc_and_skips_zero_spc() {
+        let non_mono = [
+            StscEntry {
+                first_chunk: 2,
+                samples_per_chunk: 1,
+            },
+            StscEntry {
+                first_chunk: 2,
+                samples_per_chunk: 1,
+            },
+        ];
+        assert!(expand_sample_offsets(&[10, 10], &[0, 100], &non_mono).is_err());
+
+        let zero_first = [StscEntry {
+            first_chunk: 0,
+            samples_per_chunk: 1,
+        }];
+        assert!(expand_sample_offsets(&[10], &[0], &zero_first).is_err());
+
+        let with_zero_spc = [
+            StscEntry {
+                first_chunk: 1,
+                samples_per_chunk: 0,
+            },
+            StscEntry {
+                first_chunk: 2,
+                samples_per_chunk: 2,
+            },
+        ];
+        let offsets = expand_sample_offsets(&[4, 5], &[0, 100], &with_zero_spc).unwrap();
+        assert_eq!(offsets, vec![(100, 4), (104, 5)]);
+    }
+
+    #[test]
+    fn parse_stsd_audio_reads_quicktime_v2_sample_rate_and_channels() {
+        let mut entry = vec![0u8; 64];
+        entry[8..10].copy_from_slice(&2u16.to_be_bytes()); // version = 2
+        entry[16..18].copy_from_slice(&3u16.to_be_bytes()); // always3
+        entry[24..26].copy_from_slice(&1u16.to_be_bytes()); // always65536 high word
+        entry[32..40].copy_from_slice(&44_100.0f64.to_be_bytes()); // audioSampleRate
+        entry[40..44].copy_from_slice(&2u32.to_be_bytes()); // numAudioChannels
+        let alaw = make_box(b"alaw", &entry);
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend_from_slice(&alaw);
+
+        let cfg = parse_stsd_audio(&stsd).unwrap();
+        assert_eq!(cfg.codec, AudioCodec::Pcma);
+        assert_eq!(cfg.sample_rate, 44_100);
+        assert_eq!(cfg.channels, 2);
+    }
+
+    #[test]
+    fn tkhd_and_mdhd_strict_version_and_unknown_duration_sentinel() {
+        // Truncated v1 tkhd (20 bytes < 24) must return None instead of falling back to v0.
+        let mut bad_tkhd = vec![0u8; 20];
+        bad_tkhd[0] = 1;
+        bad_tkhd[12..16].copy_from_slice(&99u32.to_be_bytes());
+        assert_eq!(parse_tkhd_track_id(&make_box(b"tkhd", &bad_tkhd)), None);
+
+        // Valid v1 tkhd (24 bytes) reads track_id at 20..24.
+        let mut ok_tkhd = vec![0u8; 24];
+        ok_tkhd[0] = 1;
+        ok_tkhd[20..24].copy_from_slice(&7u32.to_be_bytes());
+        assert_eq!(parse_tkhd_track_id(&make_box(b"tkhd", &ok_tkhd)), Some(7));
+
+        // mdhd v0 with duration == u32::MAX must fall back to frag_duration_sum.
+        let mut mdhd_v0 = vec![0u8; 20];
+        mdhd_v0[0] = 0;
+        mdhd_v0[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        mdhd_v0[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mdia_v0 = make_box(b"mdhd", &mdhd_v0);
+        // 30 samples over 90_000 ticks (1s) => 30 fps
+        assert_eq!(estimate_fps(&mdia_v0, &[], 30, 90_000), Some(30));
+
+        // mdhd v1 with duration == u64::MAX must fall back to frag_duration_sum.
+        let mut mdhd_v1 = vec![0u8; 32];
+        mdhd_v1[0] = 1;
+        mdhd_v1[20..24].copy_from_slice(&90_000u32.to_be_bytes());
+        mdhd_v1[24..32].copy_from_slice(&u64::MAX.to_be_bytes());
+        let mdia_v1 = make_box(b"mdhd", &mdhd_v1);
+        assert_eq!(estimate_fps(&mdia_v1, &[], 25, 90_000), Some(25));
+
+        // Truncated v1 mdhd (20 bytes < 32) must return None.
+        let mut bad_mdhd = vec![0u8; 20];
+        bad_mdhd[0] = 1;
+        bad_mdhd[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        bad_mdhd[16..20].copy_from_slice(&90_000u32.to_be_bytes());
+        assert_eq!(
+            estimate_fps(&make_box(b"mdhd", &bad_mdhd), &[], 25, 90_000),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_video_track_rejects_overlapping_offsets_oom_amplification() {
+        // Minimal valid H.264 avcC with SPS + PPS and 100 KB mdat sample repeated 1000 times
+        // (> 64 MiB cumulative limit).
+        let sps = [0x67u8, 0x42, 0xe0, 0x1e];
+        let pps = [0x68u8, 0xce, 0x38, 0x80];
+        let mut avcc = vec![1, 0x42, 0xe0, 0x1e, 0xff, 0xe1];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&pps);
+
+        let mut avc1_payload = vec![0u8; 78];
+        avc1_payload.extend_from_slice(&make_box(b"avcC", &avcc));
+        let mut stsd_payload = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd_payload.extend_from_slice(&make_box(b"avc1", &avc1_payload));
+
+        let sample_size: u32 = 100_000;
+        let sample_count: u32 = 700; // 70 MB > 64 MiB limit
+        let mut stsz = vec![0, 0, 0, 0];
+        stsz.extend_from_slice(&sample_size.to_be_bytes());
+        stsz.extend_from_slice(&sample_count.to_be_bytes());
+
+        // 700 chunks all pointing to offset 0 (overlapping!)
+        let mut stco = vec![0, 0, 0, 0];
+        stco.extend_from_slice(&sample_count.to_be_bytes());
+        for _ in 0..sample_count {
+            stco.extend_from_slice(&0u32.to_be_bytes());
+        }
+
+        let mut stsc = vec![0, 0, 0, 0];
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+
+        let mut stbl_payload = make_box(b"stsd", &stsd_payload);
+        stbl_payload.extend_from_slice(&make_box(b"stsz", &stsz));
+        stbl_payload.extend_from_slice(&make_box(b"stco", &stco));
+        stbl_payload.extend_from_slice(&make_box(b"stsc", &stsc));
+        let minf = make_box(b"minf", &make_box(b"stbl", &stbl_payload));
+        let mdia = make_box(b"mdia", &minf);
+        let trak_payload = mdia;
+
+        let fake_file = vec![0u8; sample_size as usize];
+        let res = parse_video_track(&fake_file, &[], &trak_payload, &[]);
+        assert!(res.is_err());
+    }
 }

@@ -1,6 +1,6 @@
 import { type ChangeEvent, useRef, useState } from 'react'
 import { ChevronDown, Eye, EyeOff, RefreshCw, Upload } from 'lucide-react'
-import { api, errorMessage, type GbSettings, isObject, type MediaFileInfo } from '../api'
+import { api, DEFAULT_GB_PLATFORM_ID, DEFAULT_GB_PORT, errorMessage, type GbSettings, isObject, type MediaFileInfo } from '../api'
 import { type FormErrors, type FormValues, generateGbDeviceId, type SchemaField } from '../schema'
 import { AppleSwitch, SegmentedControl } from './ui'
 
@@ -42,12 +42,14 @@ export function SchemaForm({
   const [revealed, setRevealed] = useState<Record<string, boolean>>({})
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState('')
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
+  const valuesRef = useRef(values)
+  valuesRef.current = values
 
   if (fields.length === 0) return null
 
   const update = (key: string, value: unknown) => {
-    onChange({ ...values, [key]: value })
+    onChange({ ...valuesRef.current, [key]: value })
   }
 
   const primaryFields = fields.filter(f => f.section !== 'gb_override' && f.section !== 'media')
@@ -56,6 +58,8 @@ export function SchemaForm({
 
   const hasCustomOverride = Boolean(
     (typeof values.upstream_host === 'string' && values.upstream_host.trim().length > 0)
+    || (typeof values.upstream_port === 'string' && values.upstream_port.trim().length > 0)
+    || (typeof values.platform_id === 'string' && values.platform_id.trim().length > 0)
     || (typeof values.domain === 'string' && values.domain.trim().length > 0)
     || (typeof values.password === 'string' && values.password.trim().length > 0),
   )
@@ -146,7 +150,9 @@ export function SchemaForm({
               )}
             </select>
             <input
-              ref={fileInputRef}
+              ref={el => {
+                fileInputRefs.current[field.key] = el
+              }}
               type="file"
               accept=".mp4,.h264,.264,.h265,.265,.hevc,.mov,.mkv,.ts,.flv,.avi,.webm,video/*"
               className="sr-only"
@@ -156,7 +162,7 @@ export function SchemaForm({
               type="button"
               className="btn secondary sm"
               disabled={disabled || uploading}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => fileInputRefs.current[field.key]?.click()}
             >
               <Upload size={13} />
               <span>{uploading ? '上传中' : '上传'}</span>
@@ -199,7 +205,7 @@ export function SchemaForm({
             {field.label}
             {field.required && <span className="req" aria-hidden="true">*</span>}
           </label>
-          {(isGbId || isPlatformId) && (
+          {(isGbId || (isPlatformId && stringValue.length > 0)) && (
             <span className={`char-count${stringValue.length === 20 && /^[0-9]{20}$/.test(stringValue) ? ' valid' : ''}`}>
               {stringValue.length}/20
             </span>
@@ -284,9 +290,20 @@ export function SchemaForm({
             autoComplete="off"
             className={`mono${error ? ' input-invalid' : ''}`}
             value={stringValue}
-            placeholder={field.placeholder}
+            placeholder={field.placeholder || gbGlobal?.platform_id || DEFAULT_GB_PLATFORM_ID}
             disabled={disabled}
             onChange={e => update(field.key, e.target.value.replace(/\D/g, '').slice(0, 20))}
+          />
+        ) : field.kind === 'array' ? (
+          <textarea
+            id={`field-${path}`}
+            rows={4}
+            spellCheck={false}
+            className={`mono custom-json-area${error ? ' input-invalid' : ''}`}
+            value={stringValue}
+            placeholder={field.placeholder}
+            disabled={disabled}
+            onChange={e => update(field.key, e.target.value)}
           />
         ) : field.secret ? (
           <div className="input-with-action">
@@ -321,12 +338,13 @@ export function SchemaForm({
             spellCheck={field.mono ? false : undefined}
             className={`${field.mono ? 'mono ' : ''}${error ? 'input-invalid' : ''}`.trim() || undefined}
             value={stringValue}
-            placeholder={field.placeholder}
+            placeholder={field.key === 'upstream_port' ? (field.placeholder || String(gbGlobal?.upstream_port || DEFAULT_GB_PORT)) : field.placeholder}
             disabled={disabled}
             onChange={e => update(field.key, e.target.value)}
           />
         )}
 
+        {field.hint && !error && <span className="event-field-hint">{field.hint}</span>}
         {error && <span className="field-error">{error}</span>}
       </div>
     )
@@ -345,9 +363,12 @@ export function SchemaForm({
           <div className="form-panel-title">码流参数</div>
           <div className="form-section">
             {mediaFields.filter(f => f.key === 'media_file').map(renderField)}
-            <div className="field-row-2">
-              {mediaFields.filter(f => f.key !== 'media_file').map(renderField)}
-            </div>
+            {mediaFields.some(f => f.key !== 'media_file' && f.kind !== 'array') && (
+              <div className="field-row-2">
+                {mediaFields.filter(f => f.key !== 'media_file' && f.kind !== 'array').map(renderField)}
+              </div>
+            )}
+            {mediaFields.filter(f => f.kind === 'array').map(renderField)}
           </div>
         </div>
       )}

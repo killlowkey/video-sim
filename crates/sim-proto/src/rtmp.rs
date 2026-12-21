@@ -17,7 +17,7 @@ use sim_sdk::{
     ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError, PlatformSettings,
     ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -526,6 +526,7 @@ async fn publish_channel_loop(
     traffic: Arc<TrafficMeter>,
 ) {
     let mut backoff_ms = base_reconnect_ms;
+    let max_backoff_ms = MAX_RECONNECT_MS.max(base_reconnect_ms);
     loop {
         while !*online_rx.borrow() {
             rt.publishing.store(false, Ordering::Relaxed);
@@ -545,12 +546,15 @@ async fn publish_channel_loop(
         )
         .await;
 
-        rt.publishing.store(false, Ordering::Relaxed);
+        let was_publishing = rt.publishing.swap(false, Ordering::Relaxed);
         match res {
             Ok(()) => {
                 backoff_ms = base_reconnect_ms;
             }
             Err(err) => {
+                if was_publishing {
+                    backoff_ms = base_reconnect_ms;
+                }
                 *rt.last_error.lock().unwrap() = Some(err.to_string());
                 rt.reconnects.fetch_add(1, Ordering::Relaxed);
                 tokio::select! {
@@ -561,7 +565,7 @@ async fn publish_channel_loop(
                         }
                     }
                 }
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_RECONNECT_MS);
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff_ms);
             }
         }
     }
@@ -615,10 +619,16 @@ async fn publish_once(
     rt.started_at_ms.store(now_unix_ms(), Ordering::Relaxed);
     rt.publishing.store(true, Ordering::Relaxed);
 
-    // 5. Send metadata + sequence headers
+    // 5. Split socket to concurrently pump server downstream messages during publishing
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    while let Some((msg_type, payload)) = reader.try_pop_message()? {
+        handle_downstream_message(&mut tcp_write, msg_type, &payload).await?;
+    }
+
+    // 6. Send metadata + sequence headers
     let mut current_clip = Arc::clone(&profile.clip);
     let mut current_audio_codec = profile.effective_audio().map(|a| a.codec);
-    send_headers(&mut tcp, msg_stream_id, &profile).await?;
+    send_headers(&mut tcp_write, msg_stream_id, 0, &profile).await?;
 
     let mut injector = FaultInjector::new(rand::random());
     let mut video_index: usize = 0;
@@ -628,6 +638,7 @@ async fn publish_once(
     let mut next_video_at = Instant::now();
     let mut next_audio_at = Instant::now();
     let mut tag_buf = Vec::with_capacity(64 * 1024);
+    let mut down_buf = [0u8; 4096];
 
     loop {
         if !*online_rx.borrow() {
@@ -636,11 +647,22 @@ async fn publish_once(
         let prof = router.profile_for(rt.channel, false);
         let new_audio_codec = prof.effective_audio().map(|a| a.codec);
         if !Arc::ptr_eq(&prof.clip, &current_clip) || new_audio_codec != current_audio_codec {
+            let audio_changed = new_audio_codec != current_audio_codec;
             current_clip = Arc::clone(&prof.clip);
             current_audio_codec = new_audio_codec;
             video_index = 0;
             audio_index = 0;
-            send_headers(&mut tcp, msg_stream_id, &prof).await?;
+            if audio_changed || new_audio_codec.is_some() {
+                audio_ts_ms = video_ts_ms;
+                next_audio_at = Instant::now();
+            }
+            send_headers(
+                &mut tcp_write,
+                msg_stream_id,
+                rtmp_timestamp_ms(video_ts_ms),
+                &prof,
+            )
+            .await?;
         }
 
         let has_audio = prof.effective_audio().is_some();
@@ -656,6 +678,19 @@ async fn publish_once(
                     return Ok(());
                 }
                 continue;
+            }
+            read_res = tcp_read.read(&mut down_buf) => {
+                let n = read_res?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "RTMP 服务器断开连接",
+                    ));
+                }
+                reader.push_bytes(&down_buf[..n])?;
+                while let Some((msg_type, payload)) = reader.try_pop_message()? {
+                    handle_downstream_message(&mut tcp_write, msg_type, &payload).await?;
+                }
             }
             _ = tokio::time::sleep_until(next_tick) => {}
         }
@@ -687,9 +722,15 @@ async fn publish_once(
                     }
                 }
                 injector.maybe_corrupt(&fault, &mut tag_buf, 2);
-                let written =
-                    write_rtmp_message(&mut tcp, 4, 8, msg_stream_id, audio_ts_ms as u32, &tag_buf)
-                        .await?;
+                let written = write_rtmp_message(
+                    &mut tcp_write,
+                    4,
+                    8,
+                    msg_stream_id,
+                    rtmp_timestamp_ms(audio_ts_ms),
+                    &tag_buf,
+                )
+                .await?;
                 rt.bytes_sent.fetch_add(written as u64, Ordering::Relaxed);
                 traffic.record(0, written as u64);
             }
@@ -723,9 +764,15 @@ async fn publish_once(
                 tag_buf.clear();
                 encode_video_frame_tag(prof.clip.video_codec, &nalus, is_key, &mut tag_buf);
                 injector.maybe_corrupt(&fault, &mut tag_buf, 5);
-                let written =
-                    write_rtmp_message(&mut tcp, 6, 9, msg_stream_id, video_ts_ms as u32, &tag_buf)
-                        .await?;
+                let written = write_rtmp_message(
+                    &mut tcp_write,
+                    6,
+                    9,
+                    msg_stream_id,
+                    rtmp_timestamp_ms(video_ts_ms),
+                    &tag_buf,
+                )
+                .await?;
                 rt.frames_sent.fetch_add(1, Ordering::Relaxed);
                 rt.bytes_sent.fetch_add(written as u64, Ordering::Relaxed);
                 traffic.record(1, written as u64);
@@ -743,16 +790,41 @@ async fn publish_once(
     }
 }
 
-async fn send_headers(
-    tcp: &mut TcpStream,
+fn rtmp_timestamp_ms(ts_ms: f64) -> u32 {
+    if !ts_ms.is_finite() || ts_ms <= 0.0 {
+        return 0;
+    }
+    (ts_ms as u64) as u32
+}
+
+async fn handle_downstream_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg_type: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    if msg_type == 4 && payload.len() >= 6 {
+        let event_type = u16::from_be_bytes([payload[0], payload[1]]);
+        if event_type == 6 {
+            let mut pong = [0u8; 6];
+            pong[0..2].copy_from_slice(&7u16.to_be_bytes());
+            pong[2..6].copy_from_slice(&payload[2..6]);
+            write_rtmp_message(writer, 2, 4, 0, 0, &pong).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_headers<W: AsyncWrite + Unpin>(
+    tcp: &mut W,
     msg_stream_id: u32,
+    ts_ms: u32,
     profile: &StreamProfile,
 ) -> io::Result<()> {
     let meta = encode_metadata(profile);
-    write_rtmp_message(tcp, 4, 18, msg_stream_id, 0, &meta).await?;
+    write_rtmp_message(tcp, 4, 18, msg_stream_id, ts_ms, &meta).await?;
 
     let video_seq = build_video_sequence_header(&profile.clip);
-    write_rtmp_message(tcp, 6, 9, msg_stream_id, 0, &video_seq).await?;
+    write_rtmp_message(tcp, 6, 9, msg_stream_id, ts_ms, &video_seq).await?;
 
     if let Some(audio) = profile.effective_audio()
         && audio.codec == AudioCodec::Aac
@@ -760,7 +832,7 @@ async fn send_headers(
         let mut aac_seq = Vec::with_capacity(2 + audio.config.len());
         aac_seq.extend_from_slice(&[0xAF, 0x00]);
         aac_seq.extend_from_slice(&audio.config);
-        write_rtmp_message(tcp, 4, 8, msg_stream_id, 0, &aac_seq).await?;
+        write_rtmp_message(tcp, 4, 8, msg_stream_id, ts_ms, &aac_seq).await?;
     }
     Ok(())
 }
@@ -876,8 +948,8 @@ async fn rtmp_handshake(tcp: &mut TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-async fn write_rtmp_message(
-    tcp: &mut TcpStream,
+async fn write_rtmp_message<W: AsyncWrite + Unpin>(
+    tcp: &mut W,
     csid: u8,
     msg_type_id: u8,
     msg_stream_id: u32,
@@ -1036,9 +1108,13 @@ struct ChunkHeader {
     buf: Vec<u8>,
 }
 
+const MAX_RTMP_RX_BUF: usize = 2 * 1024 * 1024;
+const MAX_AMF0_DEPTH: usize = 32;
+
 struct RtmpReader {
     in_chunk_size: usize,
     streams: std::collections::HashMap<u32, ChunkHeader>,
+    rx_buf: Vec<u8>,
 }
 
 impl RtmpReader {
@@ -1046,70 +1122,123 @@ impl RtmpReader {
         Self {
             in_chunk_size: 128,
             streams: std::collections::HashMap::new(),
+            rx_buf: Vec::new(),
         }
     }
 
-    async fn read_message(&mut self, tcp: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+    fn push_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.rx_buf.len().saturating_add(bytes.len()) > MAX_RTMP_RX_BUF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RTMP 下行缓冲区过大",
+            ));
+        }
+        self.rx_buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn try_pop_message(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
         loop {
-            let mut b0 = [0u8; 1];
-            timeout(IO_TIMEOUT, tcp.read_exact(&mut b0)).await??;
-            let fmt = b0[0] >> 6;
-            let mut csid = u32::from(b0[0] & 0x3f);
+            let mut pos = 0usize;
+            let data = &self.rx_buf;
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let b0 = data[pos];
+            pos += 1;
+            let fmt = b0 >> 6;
+            let mut csid = u32::from(b0 & 0x3f);
             if csid == 0 {
-                let mut ext = [0u8; 1];
-                timeout(IO_TIMEOUT, tcp.read_exact(&mut ext)).await??;
-                csid = 64 + u32::from(ext[0]);
+                if data.len() < pos + 1 {
+                    return Ok(None);
+                }
+                csid = 64 + u32::from(data[pos]);
+                pos += 1;
             } else if csid == 1 {
-                let mut ext = [0u8; 2];
-                timeout(IO_TIMEOUT, tcp.read_exact(&mut ext)).await??;
-                csid = 64 + u32::from(ext[0]) + u32::from(ext[1]) * 256;
+                if data.len() < pos + 2 {
+                    return Ok(None);
+                }
+                csid = 64 + u32::from(data[pos]) + u32::from(data[pos + 1]) * 256;
+                pos += 2;
             }
 
-            let entry = self.streams.entry(csid).or_default();
-            match fmt {
+            let prev = self.streams.get(&csid);
+            let (msg_len, msg_type_id, has_ext_ts, reset_buf) = match fmt {
                 0 => {
-                    let mut hdr = [0u8; 11];
-                    timeout(IO_TIMEOUT, tcp.read_exact(&mut hdr)).await??;
-                    let ts = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]);
-                    entry.msg_len = u32::from_be_bytes([0, hdr[3], hdr[4], hdr[5]]) as usize;
-                    entry.msg_type_id = hdr[6];
-                    entry.has_ext_ts = ts == 0x00FF_FFFF;
-                    entry.buf.clear();
+                    if data.len() < pos + 11 {
+                        return Ok(None);
+                    }
+                    let ts = u32::from_be_bytes([0, data[pos], data[pos + 1], data[pos + 2]]);
+                    let len = u32::from_be_bytes([0, data[pos + 3], data[pos + 4], data[pos + 5]])
+                        as usize;
+                    let ty = data[pos + 6];
+                    pos += 11;
+                    (len, ty, ts == 0x00FF_FFFF, true)
                 }
                 1 => {
-                    let mut hdr = [0u8; 7];
-                    timeout(IO_TIMEOUT, tcp.read_exact(&mut hdr)).await??;
-                    let ts = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]);
-                    entry.msg_len = u32::from_be_bytes([0, hdr[3], hdr[4], hdr[5]]) as usize;
-                    entry.msg_type_id = hdr[6];
-                    entry.has_ext_ts = ts == 0x00FF_FFFF;
-                    entry.buf.clear();
+                    if data.len() < pos + 7 {
+                        return Ok(None);
+                    }
+                    let ts = u32::from_be_bytes([0, data[pos], data[pos + 1], data[pos + 2]]);
+                    let len = u32::from_be_bytes([0, data[pos + 3], data[pos + 4], data[pos + 5]])
+                        as usize;
+                    let ty = data[pos + 6];
+                    pos += 7;
+                    (len, ty, ts == 0x00FF_FFFF, true)
                 }
                 2 => {
-                    let mut hdr = [0u8; 3];
-                    timeout(IO_TIMEOUT, tcp.read_exact(&mut hdr)).await??;
-                    let ts = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]);
-                    entry.has_ext_ts = ts == 0x00FF_FFFF;
+                    if data.len() < pos + 3 {
+                        return Ok(None);
+                    }
+                    let ts = u32::from_be_bytes([0, data[pos], data[pos + 1], data[pos + 2]]);
+                    pos += 3;
+                    let len = prev.map_or(0, |p| p.msg_len);
+                    let ty = prev.map_or(0, |p| p.msg_type_id);
+                    (len, ty, ts == 0x00FF_FFFF, false)
                 }
-                _ => {}
+                _ => {
+                    let len = prev.map_or(0, |p| p.msg_len);
+                    let ty = prev.map_or(0, |p| p.msg_type_id);
+                    let ext = prev.is_some_and(|p| p.has_ext_ts);
+                    (len, ty, ext, false)
+                }
+            };
+
+            if has_ext_ts {
+                if data.len() < pos + 4 {
+                    return Ok(None);
+                }
+                pos += 4;
             }
-            if entry.has_ext_ts {
-                let mut ext = [0u8; 4];
-                timeout(IO_TIMEOUT, tcp.read_exact(&mut ext)).await??;
-            }
-            if entry.msg_len > 1024 * 1024 {
+            if msg_len > 1024 * 1024 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "RTMP 控制消息过大",
                 ));
             }
-            let remaining = entry.msg_len.saturating_sub(entry.buf.len());
+            let existing_len = if reset_buf {
+                0
+            } else {
+                prev.map_or(0, |p| p.buf.len())
+            };
+            let remaining = msg_len.saturating_sub(existing_len);
             let to_read = remaining.min(self.in_chunk_size);
-            if to_read > 0 {
-                let start = entry.buf.len();
-                entry.buf.resize(start + to_read, 0);
-                timeout(IO_TIMEOUT, tcp.read_exact(&mut entry.buf[start..])).await??;
+            if data.len() < pos + to_read {
+                return Ok(None);
             }
+
+            let chunk_bytes = self.rx_buf[pos..pos + to_read].to_vec();
+            self.rx_buf.drain(..pos + to_read);
+
+            let entry = self.streams.entry(csid).or_default();
+            if reset_buf {
+                entry.buf.clear();
+            }
+            entry.msg_len = msg_len;
+            entry.msg_type_id = msg_type_id;
+            entry.has_ext_ts = has_ext_ts;
+            entry.buf.extend_from_slice(&chunk_bytes);
+
             if entry.buf.len() >= entry.msg_len {
                 let msg_type = entry.msg_type_id;
                 let payload = std::mem::take(&mut entry.buf);
@@ -1120,14 +1249,34 @@ impl RtmpReader {
                     }
                     continue;
                 }
-                return Ok((msg_type, payload));
+                return Ok(Some((msg_type, payload)));
             }
         }
     }
 
-    async fn wait_for_tx_result(
+    async fn read_message<R: AsyncRead + Unpin>(
         &mut self,
-        tcp: &mut TcpStream,
+        tcp: &mut R,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        loop {
+            if let Some(msg) = self.try_pop_message()? {
+                return Ok(msg);
+            }
+            let mut tmp = [0u8; 4096];
+            let n = timeout(IO_TIMEOUT, tcp.read(&mut tmp)).await??;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RTMP 连接已关闭",
+                ));
+            }
+            self.push_bytes(&tmp[..n])?;
+        }
+    }
+
+    async fn wait_for_tx_result<R: AsyncRead + Unpin>(
+        &mut self,
+        tcp: &mut R,
         expected_tx: f64,
     ) -> io::Result<Option<u32>> {
         for _ in 0..32 {
@@ -1153,7 +1302,10 @@ impl RtmpReader {
         ))
     }
 
-    async fn wait_for_publish_start(&mut self, tcp: &mut TcpStream) -> io::Result<()> {
+    async fn wait_for_publish_start<R: AsyncRead + Unpin>(
+        &mut self,
+        tcp: &mut R,
+    ) -> io::Result<()> {
         for _ in 0..32 {
             let (msg_type, payload) = self.read_message(tcp).await?;
             if msg_type != 20 {
@@ -1194,14 +1346,13 @@ fn parse_amf0_command_header(data: &[u8]) -> Option<(String, f64, Option<f64>)> 
     let mut pos = 0usize;
     let cmd = read_amf0_string(data, &mut pos)?;
     let tx = read_amf0_number(data, &mut pos)?;
-    // Skip command object (null or object) to inspect optional 4th numeric arg (createStream streamId)
-    let trailing_num = if pos < data.len() {
-        skip_amf0_value(data, &mut pos)?;
-        if pos < data.len() && data[pos] == 0x00 {
-            read_amf0_number(data, &mut pos)
-        } else {
-            None
-        }
+    // Skip command object (null or object) to inspect optional 4th numeric arg (createStream streamId).
+    let trailing_num = if pos < data.len()
+        && skip_amf0_value(data, &mut pos).is_some()
+        && pos < data.len()
+        && data[pos] == 0x00
+    {
+        read_amf0_number(data, &mut pos)
     } else {
         None
     };
@@ -1234,7 +1385,27 @@ fn read_amf0_number(data: &[u8], pos: &mut usize) -> Option<f64> {
 }
 
 fn skip_amf0_value(data: &[u8], pos: &mut usize) -> Option<()> {
-    if *pos >= data.len() {
+    skip_amf0_value_depth(data, pos, 0)
+}
+
+fn skip_amf0_object_fields(data: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    while *pos + 3 <= data.len() {
+        if data[*pos..*pos + 3] == [0x00, 0x00, 0x09] {
+            *pos += 3;
+            return Some(());
+        }
+        let klen = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+        *pos = (*pos).checked_add(2)?.checked_add(klen)?;
+        if *pos > data.len() {
+            return None;
+        }
+        skip_amf0_value_depth(data, pos, depth + 1)?;
+    }
+    None
+}
+
+fn skip_amf0_value_depth(data: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_AMF0_DEPTH || *pos >= data.len() {
         return None;
     }
     let marker = data[*pos];
@@ -1253,34 +1424,21 @@ fn skip_amf0_value(data: &[u8], pos: &mut usize) -> Option<()> {
                 return None;
             }
             let len = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
-            *pos = (*pos).checked_add(2 + len)?;
+            *pos = (*pos).checked_add(2)?.checked_add(len)?;
             (*pos <= data.len()).then_some(())
         }
         0x05 | 0x06 => Some(()),
-        0x03 => {
-            while *pos + 3 <= data.len() {
-                if data[*pos..*pos + 3] == [0x00, 0x00, 0x09] {
-                    *pos += 3;
-                    return Some(());
-                }
-                let klen = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
-                *pos = (*pos).checked_add(2 + klen)?;
-                skip_amf0_value(data, pos)?;
-            }
-            None
+        0x07 => {
+            *pos = (*pos).checked_add(2)?;
+            (*pos <= data.len()).then_some(())
         }
+        0x03 => skip_amf0_object_fields(data, pos, depth),
         0x08 => {
             *pos = (*pos).checked_add(4)?;
-            while *pos + 3 <= data.len() {
-                if data[*pos..*pos + 3] == [0x00, 0x00, 0x09] {
-                    *pos += 3;
-                    return Some(());
-                }
-                let klen = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
-                *pos = (*pos).checked_add(2 + klen)?;
-                skip_amf0_value(data, pos)?;
+            if *pos > data.len() {
+                return None;
             }
-            None
+            skip_amf0_object_fields(data, pos, depth)
         }
         0x0A => {
             if *pos + 4 > data.len() {
@@ -1289,10 +1447,98 @@ fn skip_amf0_value(data: &[u8], pos: &mut usize) -> Option<()> {
             let count = u32::from_be_bytes(data[*pos..*pos + 4].try_into().ok()?) as usize;
             *pos += 4;
             for _ in 0..count {
-                skip_amf0_value(data, pos)?;
+                skip_amf0_value_depth(data, pos, depth + 1)?;
             }
             Some(())
         }
+        0x0B => {
+            *pos = (*pos).checked_add(10)?;
+            (*pos <= data.len()).then_some(())
+        }
+        0x0C => {
+            if *pos + 4 > data.len() {
+                return None;
+            }
+            let len = u32::from_be_bytes(data[*pos..*pos + 4].try_into().ok()?) as usize;
+            *pos = (*pos).checked_add(4)?.checked_add(len)?;
+            (*pos <= data.len()).then_some(())
+        }
+        0x10 => {
+            if *pos + 2 > data.len() {
+                return None;
+            }
+            let class_len = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+            *pos = (*pos).checked_add(2)?.checked_add(class_len)?;
+            if *pos > data.len() {
+                return None;
+            }
+            skip_amf0_object_fields(data, pos, depth)
+        }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtmp_timestamp_wraps_modulo_32_bits() {
+        assert_eq!(rtmp_timestamp_ms(0.0), 0);
+        assert_eq!(rtmp_timestamp_ms(-5.0), 0);
+        assert_eq!(rtmp_timestamp_ms(f64::NAN), 0);
+        assert_eq!(rtmp_timestamp_ms(4_294_967_295.0), u32::MAX);
+        assert_eq!(rtmp_timestamp_ms(4_294_967_296.0), 0);
+        assert_eq!(rtmp_timestamp_ms(4_294_967_336.0), 40);
+    }
+
+    #[test]
+    fn skip_amf0_enforces_depth_limit_and_handles_extended_types() {
+        // Deeply nested strict arrays exceeding MAX_AMF0_DEPTH must fail cleanly without stack overflow.
+        let mut deep = Vec::new();
+        for _ in 0..=(MAX_AMF0_DEPTH + 4) {
+            deep.push(0x0A);
+            deep.extend_from_slice(&1u32.to_be_bytes());
+        }
+        deep.push(0x05);
+        let mut pos = 0;
+        assert!(skip_amf0_value(&deep, &mut pos).is_none());
+
+        // Command with object containing Reference(0x07), Date(0x0B), LongString(0x0C), TypedObject(0x10)
+        // followed by a 4th numeric parameter.
+        let mut cmd = Vec::new();
+        amf0_string(&mut cmd, "_result");
+        amf0_number(&mut cmd, 4.0);
+        cmd.push(0x03);
+        amf0_prop_name(&mut cmd, "ref");
+        cmd.extend_from_slice(&[0x07, 0x00, 0x01]);
+        amf0_prop_name(&mut cmd, "dt");
+        cmd.push(0x0B);
+        cmd.extend_from_slice(&[0u8; 10]);
+        amf0_prop_name(&mut cmd, "ls");
+        cmd.push(0x0C);
+        cmd.extend_from_slice(&3u32.to_be_bytes());
+        cmd.extend_from_slice(b"abc");
+        amf0_prop_name(&mut cmd, "to");
+        cmd.push(0x10);
+        amf0_prop_name(&mut cmd, "Cls");
+        amf0_prop_name(&mut cmd, "k");
+        amf0_bool(&mut cmd, true);
+        amf0_obj_end(&mut cmd);
+        amf0_obj_end(&mut cmd);
+        amf0_number(&mut cmd, 7.0);
+
+        let parsed = parse_amf0_command_header(&cmd).unwrap();
+        assert_eq!(parsed.0, "_result");
+        assert_eq!(parsed.1, 4.0);
+        assert_eq!(parsed.2, Some(7.0));
+
+        // Unrecognized 3rd arg still parses (cmd, tx, None) rather than dropping the command.
+        let mut unknown_arg = Vec::new();
+        amf0_string(&mut unknown_arg, "onStatus");
+        amf0_number(&mut unknown_arg, 0.0);
+        unknown_arg.push(0x11); // AMF3 switch marker
+        let parsed_unknown = parse_amf0_command_header(&unknown_arg).unwrap();
+        assert_eq!(parsed_unknown, ("onStatus".into(), 0.0, None));
     }
 }

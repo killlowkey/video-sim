@@ -299,3 +299,191 @@ async fn mcp_allows_requests_when_token_auth_disabled() -> anyhow::Result<()> {
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_enforces_security_isolation_and_password_redaction() -> anyhow::Result<()> {
+    let mut registry = DriverRegistry::default();
+    for drv in sim_proto::drivers() {
+        registry.register(drv)?;
+    }
+    let engine = Arc::new(Engine::new(registry, Repository::in_memory().await?));
+    let stop = CancellationToken::new();
+    let app = sim_mcp::http_routes(engine.clone(), TOKEN, stop.clone(), "127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let uri = format!("http://{}/mcp", listener.local_addr()?);
+    let server = tokio::spawn(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
+            .into_future(),
+    );
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let config = StreamableHttpClientTransportConfig::with_uri(uri).auth_header(TOKEN);
+    let client = ClientConfig::default()
+        .serve(StreamableHttpClientTransport::with_client(http, config))
+        .await?;
+    let call = |name: &'static str, args: Value| {
+        client.call_tool(
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+
+    // Verify bulk_create_devices description mentions target_url instead of stream_key
+    let tools = client.list_all_tools().await?;
+    let bulk_tool = tools
+        .iter()
+        .find(|t| t.name == "bulk_create_devices")
+        .expect("bulk_create_devices tool exists");
+    let desc = bulk_tool.description.as_deref().unwrap_or("");
+    assert!(
+        desc.contains("target_url"),
+        "unexpected description: {desc}"
+    );
+    assert!(
+        !desc.contains("stream_key"),
+        "unexpected description: {desc}"
+    );
+
+    // 1. Reject GB28181 restricted fields in create_device and bulk_create_devices
+    for (field, val) in [
+        ("upstream", json!("127.0.0.1:5060")),
+        ("upstream_host", json!("127.0.0.1")),
+        ("upstream_port", json!(5060)),
+        ("media_port_min", json!(30000)),
+        ("media_port_max", json!(30100)),
+        ("password", json!("supersecret")),
+    ] {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("device_id".into(), json!("34020000001320000001"));
+        cfg.insert(field.into(), val.clone());
+        let res = call(
+            "create_device",
+            json!({"name": "gb-bad", "driver": "gb28181", "config": Value::Object(cfg.clone())}),
+        )
+        .await?;
+        assert_eq!(res.is_error, Some(true), "expected error for gb {field}");
+
+        let bulk = call(
+            "bulk_create_devices",
+            json!({"name_prefix": "gb-bad", "driver": "gb28181", "count": 1, "config": Value::Object(cfg)}),
+        )
+        .await?;
+        assert_eq!(
+            bulk.is_error,
+            Some(true),
+            "expected bulk error for gb {field}"
+        );
+    }
+
+    // Create a valid GB28181 device, then reject restricted field in update_device
+    let gb_ok = call(
+        "create_device",
+        json!({"name": "gb-ok", "driver": "gb28181", "config": {"device_id": "34020000001320000009"}}),
+    )
+    .await?;
+    assert_ne!(gb_ok.is_error, Some(true), "{gb_ok:?}");
+    let gb_id = gb_ok.structured_content.unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gb_upd_bad = call(
+        "update_device",
+        json!({"id": gb_id, "config": {"device_id": "34020000001320000009", "upstream": "10.0.0.1:5060"}}),
+    )
+    .await?;
+    assert_eq!(gb_upd_bad.is_error, Some(true));
+
+    // 2. Reject path traversal / separators / drive prefix in media_file, sub_media_file, channel_media
+    for bad_path in ["/etc/passwd", "../secret.mp4", r"C:\evil.h264", "sub/a.mp4"] {
+        let res = call(
+            "create_device",
+            json!({"name": "rtsp-bad", "driver": "rtsp", "config": {"media_file": bad_path}}),
+        )
+        .await?;
+        assert_eq!(
+            res.is_error,
+            Some(true),
+            "expected error for media_file={bad_path}"
+        );
+
+        let sub_res = call(
+            "create_device",
+            json!({"name": "rtsp-bad-sub", "driver": "rtsp", "config": {"sub_media_file": bad_path}}),
+        )
+        .await?;
+        assert_eq!(sub_res.is_error, Some(true));
+
+        let ch_res = call(
+            "create_device",
+            json!({
+                "name": "rtsp-bad-ch",
+                "driver": "rtsp",
+                "config": {"channel_media": [{"channel": 1, "media_file": bad_path}]}
+            }),
+        )
+        .await?;
+        assert_eq!(ch_res.is_error, Some(true));
+    }
+
+    // 3. Create & start an RTSP device with password; reject switch_media with unsafe path
+    let rtsp_ok = call(
+        "create_device",
+        json!({
+            "name": "rtsp-auth",
+            "driver": "rtsp",
+            "config": {"auth_mode": "basic", "username": "admin", "password": "plain-password-123"}
+        }),
+    )
+    .await?;
+    assert_ne!(rtsp_ok.is_error, Some(true), "{rtsp_ok:?}");
+    let rtsp_data = rtsp_ok.structured_content.unwrap()["data"].clone();
+    let rtsp_id = rtsp_data["id"].as_str().unwrap().to_owned();
+    assert_eq!(rtsp_data["config"]["password"], "***");
+
+    assert_ne!(
+        call("start_device", json!({"id": rtsp_id})).await?.is_error,
+        Some(true)
+    );
+    let switch_bad = call(
+        "invoke_device_action",
+        json!({"id": rtsp_id, "action": "switch_media", "params": {"media_file": "../etc/passwd"}}),
+    )
+    .await?;
+    assert_eq!(switch_bad.is_error, Some(true));
+
+    // 4. Verify password redaction across get_device, list_devices, and videosim://devices resource
+    let fetched = call("get_device", json!({"id": rtsp_id})).await?;
+    assert_ne!(fetched.is_error, Some(true));
+    assert_eq!(
+        fetched.structured_content.unwrap()["data"]["config"]["password"],
+        "***"
+    );
+
+    let listed = call("list_devices", json!({})).await?;
+    assert_ne!(listed.is_error, Some(true));
+    let listed_arr = listed.structured_content.unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let found = listed_arr.iter().find(|d| d["id"] == rtsp_id).unwrap();
+    assert_eq!(found["config"]["password"], "***");
+
+    let resource = client
+        .read_resource(ReadResourceRequestParams::new("videosim://devices"))
+        .await?;
+    let resource_text = serde_json::to_string(&resource.contents)?;
+    assert!(!resource_text.contains("plain-password-123"));
+    assert!(resource_text.contains("***"));
+
+    // Underlying engine DB still retains the real password
+    assert_eq!(
+        engine.get_with_state(&rtsp_id).await?.config["password"],
+        "plain-password-123"
+    );
+
+    engine.shutdown().await;
+    client.cancel().await?;
+    stop.cancel();
+    server.await??;
+    Ok(())
+}

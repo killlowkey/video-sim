@@ -122,13 +122,21 @@ pub fn mux_video_to_ps<T: AsRef<[u8]>>(
     out: &mut Vec<u8>,
 ) {
     out.clear();
+    let total_es: usize = nalus
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|n| !n.is_empty())
+        .map(|n| 4 + n.len())
+        .sum();
+    if total_es == 0 {
+        return;
+    }
     write_pack_header(pts_90k, out);
     if is_key_frame {
         write_system_header(audio_codec.is_some(), out);
         write_psm(video_codec, audio_codec, out);
     }
 
-    let total_es: usize = nalus.iter().map(|n| 4 + n.as_ref().len()).sum();
     if total_es <= MAX_PES_PAYLOAD {
         // Fast path: single PES packet without intermediate allocation.
         let pes_len = (3 + 5 + total_es) as u16;
@@ -171,14 +179,18 @@ pub fn mux_audio_to_ps(
     if frame.is_empty() {
         return;
     }
-    write_pack_header(pts_90k, out);
     match codec {
         AudioCodec::Pcma | AudioCodec::Pcmu => {
+            write_pack_header(pts_90k, out);
             write_pes_chunks(0xC0, frame, pts_90k, out);
         }
         AudioCodec::Aac => {
-            let mut adts = Vec::with_capacity(frame.len() + 7);
+            let mut adts = Vec::new();
             write_adts_frame(frame, sample_rate, channels, &mut adts);
+            if adts.is_empty() {
+                return;
+            }
+            write_pack_header(pts_90k, out);
             write_pes_chunks(0xC0, &adts, pts_90k, out);
         }
     }
@@ -246,5 +258,30 @@ mod tests {
         assert_eq!(&ps[14..18], &[0x00, 0x00, 0x01, 0xC0]);
         // After 14B pack + 14B PES header (6 + 3 + 5 PTS) = 28, ADTS sync 0xFF 0xF1
         assert_eq!(&ps[28..30], &[0xFF, 0xF1]);
+    }
+
+    #[test]
+    fn mux_video_ignores_empty_nalus_in_pes_length_and_all_empty_returns_empty() {
+        let mut ps = Vec::new();
+        let nalus: [&[u8]; 3] = [&[], &[0x65, 0x88, 0x01], &[]];
+        mux_video_to_ps(VideoCodec::H264, None, &nalus, false, 90_000, &mut ps);
+        // 14B pack header + 4B PES start code + 2B PES length + (3 + 5 + 4 + 3)B
+        assert_eq!(&ps[14..18], &[0x00, 0x00, 0x01, 0xE0]);
+        let declared_pes_len = u16::from_be_bytes([ps[18], ps[19]]) as usize;
+        assert_eq!(declared_pes_len, ps.len() - 20);
+        assert_eq!(declared_pes_len, 3 + 5 + 4 + 3);
+
+        // All-empty NALUs must emit nothing (no orphan pack header).
+        let empty: [&[u8]; 2] = [&[], &[]];
+        mux_video_to_ps(VideoCodec::H264, None, &empty, true, 90_000, &mut ps);
+        assert!(ps.is_empty());
+    }
+
+    #[test]
+    fn mux_audio_aac_oversized_frame_emits_no_orphan_pack_header() {
+        let mut ps = vec![0xAA];
+        let oversized = vec![0x01u8; 8185]; // 8185 + 7 = 8192 > 0x1fff
+        mux_audio_to_ps(AudioCodec::Aac, &oversized, 48_000, 1, 9000, &mut ps);
+        assert!(ps.is_empty());
     }
 }

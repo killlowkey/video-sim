@@ -70,14 +70,13 @@ impl RtpPacketizer {
 
     pub fn h264_nalus<T: AsRef<[u8]>>(&mut self, nalus: &[T], timestamp: u32) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
-        for (i, nalu) in nalus.iter().enumerate() {
+        for nalu in nalus {
             let nalu = nalu.as_ref();
             if nalu.is_empty() {
                 continue;
             }
-            let last = i + 1 == nalus.len();
             if nalu.len() <= MAX_PAYLOAD {
-                packets.push(self.packet(timestamp, last, &[], nalu));
+                packets.push(self.packet(timestamp, false, &[], nalu));
                 continue;
             }
             let indicator = (nalu[0] & 0xe0) | 28;
@@ -87,8 +86,11 @@ impl RtpPacketizer {
             for (j, chunk) in chunks.enumerate() {
                 let end = j + 1 == count;
                 let header = nalu_type | (u8::from(j == 0) << 7) | (u8::from(end) << 6);
-                packets.push(self.packet(timestamp, last && end, &[indicator, header], chunk));
+                packets.push(self.packet(timestamp, false, &[indicator, header], chunk));
             }
+        }
+        if let Some(last) = packets.last_mut() {
+            last[1] |= 0x80;
         }
         packets
     }
@@ -96,14 +98,13 @@ impl RtpPacketizer {
     /// RFC 7798 single NAL and FU (type 49) packets for H.265/HEVC.
     pub fn h265_nalus<T: AsRef<[u8]>>(&mut self, nalus: &[T], timestamp: u32) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
-        for (i, nalu) in nalus.iter().enumerate() {
+        for nalu in nalus {
             let nalu = nalu.as_ref();
             if nalu.len() < 2 {
                 continue;
             }
-            let last = i + 1 == nalus.len();
             if nalu.len() <= MAX_PAYLOAD {
-                packets.push(self.packet(timestamp, last, &[], nalu));
+                packets.push(self.packet(timestamp, false, &[], nalu));
                 continue;
             }
             // RFC 7798 Section 4.4.3: PayloadHdr has Type = 49 (0x31), preserving F, LayerId, TID.
@@ -117,11 +118,14 @@ impl RtpPacketizer {
                 let fu_header = fu_type | (u8::from(j == 0) << 7) | (u8::from(end) << 6);
                 packets.push(self.packet(
                     timestamp,
-                    last && end,
+                    false,
                     &[payload_hdr0, payload_hdr1, fu_header],
                     chunk,
                 ));
             }
+        }
+        if let Some(last) = packets.last_mut() {
+            last[1] |= 0x80;
         }
         packets
     }
@@ -133,7 +137,8 @@ impl RtpPacketizer {
 
     /// RFC 3640 AAC-hbr (mpeg4-generic) single access unit packet.
     pub fn audio_aac(&mut self, raw_aac: &[u8], timestamp: u32) -> Vec<u8> {
-        let len = raw_aac.len().min(0x1fff) as u16;
+        let payload_len = raw_aac.len().min(0x1fff);
+        let len = payload_len as u16;
         // AU-headers-length = 16 bits (0x00, 0x10), AU-header = 13-bit size + 3-bit index (0)
         let prefix = [
             0x00,
@@ -141,7 +146,7 @@ impl RtpPacketizer {
             ((len >> 5) & 0xff) as u8,
             ((len & 0x1f) << 3) as u8,
         ];
-        self.packet(timestamp, true, &prefix, raw_aac)
+        self.packet(timestamp, true, &prefix, &raw_aac[..payload_len])
     }
 
     /// GB28181 dynamic payload 96, each access unit already muxed into MPEG-PS.
@@ -208,5 +213,31 @@ mod tests {
         assert_eq!(p[1], 0x80 | RTP_AUDIO_AAC_PT);
         assert_eq!(&p[12..16], &[0x00, 0x10, 0x00, 0x20]);
         assert_eq!(&p[16..], &raw);
+    }
+
+    #[test]
+    fn marker_bit_set_when_trailing_nalus_are_skipped() {
+        let mut pkt = RtpPacketizer::new(1, 0xABCD);
+        let h264: [&[u8]; 3] = [&[0x67, 0x42], &[0x65, 0x88], &[]];
+        let packets = pkt.h264_nalus(&h264, 9000);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0][1] >> 7, 0);
+        assert_eq!(packets[1][1] >> 7, 1);
+
+        let h265: [&[u8]; 3] = [&[32 << 1, 0x01, 0xAA], &[19 << 1, 0x01, 0xBB], &[0x01]];
+        let packets265 = pkt.h265_nalus(&h265, 18000);
+        assert_eq!(packets265.len(), 2);
+        assert_eq!(packets265[0][1] >> 7, 0);
+        assert_eq!(packets265[1][1] >> 7, 1);
+    }
+
+    #[test]
+    fn audio_aac_truncates_payload_to_match_13bit_au_size() {
+        let mut pkt = RtpPacketizer::with_payload_type(1, 9, RTP_AUDIO_AAC_PT);
+        let oversized = vec![0x5Au8; 9000];
+        let p = pkt.audio_aac(&oversized, 2048);
+        let au_size = (((p[14] as usize) << 5) | ((p[15] as usize) >> 3)) & 0x1fff;
+        assert_eq!(au_size, 0x1fff);
+        assert_eq!(p.len() - RTP_HEADER_LEN - 4, au_size);
     }
 }

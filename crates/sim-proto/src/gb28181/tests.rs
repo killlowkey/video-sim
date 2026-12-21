@@ -932,6 +932,7 @@ async fn tcp_passive_mode_and_audio_ps_stream_work_in_port_range() {
         cfg,
         "PassiveCam".into(),
         op,
+        None,
         router,
         SharedFaultProfile::default(),
         None,
@@ -1238,6 +1239,7 @@ async fn start_with_channel_online_applies_initial_offline_state() {
         cfg,
         "camera".into(),
         operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        None,
         router,
         SharedFaultProfile::default(),
         Some(&[false, true, false]),
@@ -1276,4 +1278,367 @@ async fn start_with_channel_online_applies_initial_offline_state() {
     };
     let (stopped, ()) = tokio::join!(instance.stop(), platform_shutdown);
     stopped.unwrap();
+}
+
+#[test]
+fn non_ascii_ptz_and_datetime_do_not_panic() {
+    assert_eq!(parse_ptz_cmd("你好你好你a"), None);
+    assert_eq!(parse_ptz_cmd("A50F0181你好"), None);
+    assert_eq!(parse_gb_datetime("你好你好你好你好你好你好"), None);
+    assert_eq!(parse_gb_datetime("2026年12月17日T08:00:00"), None);
+    assert_eq!(parse_gb_datetime("2026/12/17T08:00:00"), None);
+    let parsed = parse_gb_datetime("2026-12-17T08:00:00Z").unwrap();
+    assert_eq!(parsed.1, "Z");
+}
+
+#[test]
+fn extract_tcp_sip_handles_keepalive_and_non_utf8_headers() {
+    let valid = request("OPTIONS", "opt-1", 1, None, "");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"\r\n\r\n");
+    buf.extend_from_slice(valid.as_bytes());
+    assert!(matches!(extract_tcp_sip(&mut buf), TcpSipFrame::Ignored));
+    assert!(matches!(extract_tcp_sip(&mut buf), TcpSipFrame::Ignored));
+    match extract_tcp_sip(&mut buf) {
+        TcpSipFrame::Message(msg) => assert_eq!(msg.get_header("Call-ID"), Some("opt-1")),
+        _ => panic!("expected parsed SIP message after keepalive"),
+    }
+    assert!(matches!(extract_tcp_sip(&mut buf), TcpSipFrame::NeedMore));
+
+    let mut bad_buf = Vec::new();
+    bad_buf.extend_from_slice(b"\xff\xfe\xfd\r\n\r\n");
+    bad_buf.extend_from_slice(valid.as_bytes());
+    assert!(matches!(
+        extract_tcp_sip(&mut bad_buf),
+        TcpSipFrame::Ignored
+    ));
+    match extract_tcp_sip(&mut bad_buf) {
+        TcpSipFrame::Message(msg) => assert_eq!(msg.get_header("Call-ID"), Some("opt-1")),
+        _ => panic!("expected parsed SIP message after invalid UTF-8 header"),
+    }
+}
+
+#[tokio::test]
+async fn tcp_sip_invite_contact_has_transport_tcp_and_reconnect_stop_is_fast() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "local_port": 0 })).unwrap();
+    let mut op = operator(&addr.to_string()).unwrap();
+    op.transport = SipTransport::Tcp;
+    let instance = start(
+        cfg,
+        "tcp-cam".into(),
+        op,
+        StreamProfile::new(builtin_clip(), None, None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+
+    // First TCP connection: register and verify INVITE 200 OK Contact includes ;transport=tcp
+    let (stream1, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut link1 = SipLink::Tcp {
+        stream: stream1,
+        buf: Vec::new(),
+    };
+    let reg1 = timeout(Duration::from_secs(2), link1.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reg1.method, Some(SipMethod::Register));
+    link1
+        .send(reply(&reg1, "200 OK").serialize().as_bytes())
+        .await
+        .unwrap();
+    let ka1 = timeout(Duration::from_secs(2), link1.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    link1
+        .send(reply(&ka1, "200 OK").serialize().as_bytes())
+        .await
+        .unwrap();
+
+    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let inv = format!(
+        "INVITE sip:{DEVICE}@{REALM} SIP/2.0\r\nVia: SIP/2.0/TCP 127.0.0.1;branch=z9hG4bKtcpinv1;rport\r\nFrom: <sip:{PLATFORM}@{REALM}>;tag=tcpfrom\r\nTo: <sip:{DEVICE}@{REALM}>\r\nCall-ID: tcp-inv-1\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+        sdp("127.0.0.1", media.local_addr().unwrap().port()).len(),
+        sdp("127.0.0.1", media.local_addr().unwrap().port())
+    );
+    link1.send(inv.as_bytes()).await.unwrap();
+    let ans = timeout(Duration::from_secs(2), link1.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(ok(&ans));
+    assert!(
+        ans.get_header("Contact")
+            .unwrap_or_default()
+            .contains(";transport=tcp"),
+        "expected ;transport=tcp in Contact header: {:?}",
+        ans.get_header("Contact")
+    );
+
+    // Drop first TCP connection and verify device reconnects and re-registers cleanly
+    drop(link1);
+    let (stream2, _) = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut link2 = SipLink::Tcp {
+        stream: stream2,
+        buf: Vec::new(),
+    };
+    let reg2 = timeout(Duration::from_secs(2), link2.recv_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reg2.method, Some(SipMethod::Register));
+
+    // Drop connection and listener while device enters reconnect backoff, then stop immediately
+    drop(link2);
+    drop(listener);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    instance.stop().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stop should interrupt TCP reconnect immediately"
+    );
+}
+
+#[tokio::test]
+async fn playback_completion_sends_in_dialog_media_status_121() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "fps": 10 })).unwrap();
+    let instance = start(
+        cfg,
+        "pb-end-cam".into(),
+        operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        StreamProfile::new(builtin_clip(), Some(10), None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (reg, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform, peer, &reply(&reg, "200 OK").serialize()).await;
+    let (ka, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform, peer, &reply(&ka, "200 OK").serialize()).await;
+
+    // 1-second playback that finishes quickly
+    let offer = playback_sdp(
+        "127.0.0.1",
+        media.local_addr().unwrap().port(),
+        1_765_958_400,
+        1_765_958_401,
+        1_000_000_999,
+    );
+    let answer = invite_to(&platform, peer, DEVICE, "pb-finish", &offer).await;
+    assert!(ok(&answer));
+    let to_tag = parameter(answer.get_header("To").unwrap(), "tag")
+        .unwrap()
+        .to_owned();
+    send(
+        &platform,
+        peer,
+        &request("ACK", "pb-finish", 1, Some(&to_tag), ""),
+    )
+    .await;
+
+    let (notify, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>MediaStatus</CmdType>")
+            && m.body.contains("<NotifyType>121</NotifyType>")
+    })
+    .await;
+    assert_eq!(notify.get_header("Call-ID"), Some("pb-finish"));
+    assert_eq!(
+        notify.get_header("From").and_then(|v| parameter(v, "tag")),
+        Some(to_tag.as_str())
+    );
+    assert_eq!(
+        notify.get_header("To").and_then(|v| parameter(v, "tag")),
+        Some("loopback")
+    );
+    instance.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn deregister_skips_100_trying_and_completes_digest_challenge() {
+    let platform = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Config::parse(&json!({ "device_id": DEVICE })).unwrap();
+    let instance = start(
+        cfg,
+        "dereg-cam".into(),
+        operator(&platform.local_addr().unwrap().to_string()).unwrap(),
+        StreamProfile::new(builtin_clip(), None, None),
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+    let (reg, peer) = recv(&platform, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform, peer, &reply(&reg, "200 OK").serialize()).await;
+    let (ka, _) = recv(&platform, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform, peer, &reply(&ka, "200 OK").serialize()).await;
+
+    let stopping = instance.stop();
+    let platform_side = async {
+        let (dereg1, _) = recv(&platform, |m| {
+            m.method == Some(SipMethod::Register)
+                && m.get_header("Expires") == Some("0")
+                && m.get_header("Authorization").is_none()
+        })
+        .await;
+        // Send provisional 100 Trying first, then 401 Unauthorized
+        send(&platform, peer, &reply(&dereg1, "100 Trying").serialize()).await;
+        let mut challenge = reply(&dereg1, "401 Unauthorized");
+        challenge.headers.push((
+            "WWW-Authenticate".into(),
+            format!("Digest realm=\"{REALM}\", nonce=\"{NONCE}\", algorithm=MD5, qop=\"auth\""),
+        ));
+        send(&platform, peer, &challenge.serialize()).await;
+        let (dereg2, _) = recv(&platform, |m| {
+            m.method == Some(SipMethod::Register)
+                && m.get_header("Expires") == Some("0")
+                && m.get_header("Authorization").is_some()
+        })
+        .await;
+        send(&platform, peer, &reply(&dereg2, "100 Trying").serialize()).await;
+        send(&platform, peer, &reply(&dereg2, "200 OK").serialize()).await;
+    };
+    let (res, ()) = tokio::join!(stopping, platform_side);
+    res.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_batches_tcp_active_port_pool_and_global_settings_reload() {
+    let platform1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let platform2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let p1_addr = platform1.local_addr().unwrap();
+    let p2_addr = platform2.local_addr().unwrap();
+
+    let gb_settings = Arc::new(RwLock::new(GbSettings {
+        upstream_host: "127.0.0.1".into(),
+        upstream_port: p1_addr.port(),
+        upstream: p1_addr.to_string(),
+        platform_id: PLATFORM.into(),
+        domain: REALM.into(),
+        password: String::new(),
+        transport: "udp".into(),
+        media_port_min: 42_100,
+        media_port_max: 42_150,
+    }));
+    let cfg = Config::parse(&json!({ "device_id": DEVICE, "channels": 6 })).unwrap();
+    let op = Operator::resolve(&cfg, &gb_settings.read().unwrap()).unwrap();
+    let router = ChannelMediaRouter::single(
+        Arc::new(MediaLibrary::in_memory()),
+        StreamProfile::new(builtin_clip(), Some(15), None),
+    );
+    let instance = start_with_router(
+        cfg,
+        "batch-cam".into(),
+        op,
+        Some(Arc::clone(&gb_settings)),
+        router,
+        SharedFaultProfile::default(),
+        None,
+        Arc::new(RwLock::new(PlatformSettings::default())),
+        Arc::new(TrafficMeter::default()),
+    )
+    .await
+    .unwrap();
+
+    let (reg, peer) = recv(&platform1, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform1, peer, &reply(&reg, "200 OK").serialize()).await;
+    let (ka, _) = recv(&platform1, |m| {
+        m.body.contains("<CmdType>Keepalive</CmdType>")
+    })
+    .await;
+    send(&platform1, peer, &reply(&ka, "200 OK").serialize()).await;
+
+    // 1. Catalog batching: 6 channels split into 4 + 2 across 2 MESSAGEs
+    let query = format!(
+        "<Query><CmdType>Catalog</CmdType><SN>77</SN><DeviceID>{DEVICE}</DeviceID></Query>"
+    );
+    send(
+        &platform1,
+        peer,
+        &request("MESSAGE", "cat-batch", 1, None, &query),
+    )
+    .await;
+    let (ack, _) = recv(&platform1, |m| m.get_header("Call-ID") == Some("cat-batch")).await;
+    assert!(ok(&ack));
+    let mut batch_counts = Vec::new();
+    for _ in 0..2 {
+        let (cat, _) = recv(&platform1, |m| {
+            m.body.contains("<CmdType>Catalog</CmdType>") && m.body.contains("<SN>77</SN>")
+        })
+        .await;
+        assert!(cat.body.contains("<SumNum>6</SumNum>"));
+        let doc = roxmltree::Document::parse(strip_xml_decl(&cat.body)).unwrap();
+        let count = doc.descendants().filter(|n| n.has_tag_name("Item")).count();
+        batch_counts.push(count);
+        send(&platform1, peer, &reply(&cat, "200 OK").serialize()).await;
+    }
+    assert_eq!(batch_counts, vec![4, 2]);
+
+    // 2. TCP active push connects asynchronously in media worker and respects media port pool
+    let tcp_sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_port = tcp_sink.local_addr().unwrap().port();
+    let tcp_active_offer = format!(
+        "v=0\r\no={PLATFORM} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video {sink_port} TCP/RTP/AVP 96\r\na=recvonly\r\na=setup:passive\r\na=rtpmap:96 PS/90000\r\ny=0000000555\r\n"
+    );
+    let answer = invite_to(&platform1, peer, DEVICE, "tcp-active-1", &tcp_active_offer).await;
+    assert!(ok(&answer));
+    assert!(answer.body.contains("a=setup:active"));
+    let ans_sdp = SdpSession::parse(&answer.body).unwrap();
+    let advertised_port = ans_sdp.media[0].port;
+    assert!((42_100..=42_150).contains(&advertised_port));
+    let to_tag = parameter(answer.get_header("To").unwrap(), "tag").unwrap();
+    send(
+        &platform1,
+        peer,
+        &request("ACK", "tcp-active-1", 1, Some(to_tag), ""),
+    )
+    .await;
+    let (mut conn, remote_addr) = timeout(Duration::from_secs(2), tcp_sink.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_addr.port(), advertised_port);
+    let mut len_buf = [0u8; 2];
+    timeout(Duration::from_secs(2), conn.read_exact(&mut len_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(u16::from_be_bytes(len_buf) > 12);
+
+    // 3. Global GbSettings hot-reload switches upstream to platform2 and re-registers
+    {
+        let mut g = gb_settings.write().unwrap();
+        g.upstream_port = p2_addr.port();
+        g.upstream = p2_addr.to_string();
+    }
+    let (reg2, peer2) = recv(&platform2, |m| m.method == Some(SipMethod::Register)).await;
+    send(&platform2, peer2, &reply(&reg2, "200 OK").serialize()).await;
+    let snap = instance.snapshot().await;
+    assert_eq!(snap.details["upstream_port"], p2_addr.port());
+
+    instance.stop().await.unwrap();
 }

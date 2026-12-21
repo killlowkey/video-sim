@@ -587,3 +587,151 @@ async fn rtsp_supports_udp_dual_track_audio_digest_auth_and_substream() {
 
     instance.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn rtsp_dual_track_tcp_interleaved_allocates_distinct_channels_and_supports_star_keepalive() {
+    let instance = start_driver(
+        "rtsp",
+        json!({
+            "port": 0,
+            "audio_mode": "force_pcma"
+        }),
+    )
+    .await;
+    let url = instance.snapshot().await.details["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let addr = url
+        .strip_prefix("rtsp://")
+        .unwrap()
+        .strip_suffix("/live")
+        .unwrap();
+    let mut stream = BufReader::new(TcpStream::connect(addr).await.unwrap());
+
+    // SETUP video with omitted interleaved -> expects 0-1.
+    // Also tests UDP invalid alternative falling back to valid TCP alternative.
+    let v_track = format!("{url}/trackID=0");
+    send(
+        &mut stream,
+        "SETUP",
+        &v_track,
+        1,
+        "Transport: RTP/AVP;unicast;client_port=65535,RTP/AVP/TCP;unicast\r\n",
+    )
+    .await;
+    let (v_resp, _) = text(&mut stream).await;
+    assert!(v_resp.starts_with("RTSP/1.0 200 OK"), "{v_resp}");
+    assert!(v_resp.contains("interleaved=0-1"), "{v_resp}");
+    let session = v_resp
+        .lines()
+        .find_map(|l| l.strip_prefix("Session: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session_hdr = format!("Session: {session}\r\n");
+
+    // SETUP audio with colliding interleaved=0-1 -> must return 461.
+    let a_track = format!("{url}/trackID=1");
+    send(
+        &mut stream,
+        "SETUP",
+        &a_track,
+        2,
+        &format!("{session_hdr}Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n"),
+    )
+    .await;
+    let (conflict_resp, _) = text(&mut stream).await;
+    assert!(conflict_resp.starts_with("RTSP/1.0 461"), "{conflict_resp}");
+
+    // SETUP audio with omitted interleaved -> expects non-colliding 2-3.
+    send(
+        &mut stream,
+        "SETUP",
+        &a_track,
+        3,
+        &format!("{session_hdr}Transport: RTP/AVP/TCP;unicast\r\n"),
+    )
+    .await;
+    let (a_resp, _) = text(&mut stream).await;
+    assert!(a_resp.starts_with("RTSP/1.0 200 OK"), "{a_resp}");
+    assert!(a_resp.contains("interleaved=2-3"), "{a_resp}");
+
+    // GET_PARAMETER * with valid Session must return 200 OK.
+    send(&mut stream, "GET_PARAMETER", "*", 4, &session_hdr).await;
+    let (gp_resp, _) = text(&mut stream).await;
+    assert!(gp_resp.starts_with("RTSP/1.0 200 OK"), "{gp_resp}");
+
+    // PLAY and verify video on channel 0 (PT 96) and PCMA audio on channel 2 (PT 8).
+    send(&mut stream, "PLAY", &url, 5, &session_hdr).await;
+    let (play_resp, _) = text(&mut stream).await;
+    assert!(play_resp.starts_with("RTSP/1.0 200 OK"), "{play_resp}");
+
+    timeout(Duration::from_secs(2), async {
+        let mut saw_video = false;
+        let mut saw_pcma = false;
+        while !saw_video || !saw_pcma {
+            if let Reply::Binary(ch, pkt) = read_reply(&mut stream).await.unwrap() {
+                let pt = pkt[1] & 0x7f;
+                if ch == 0 && pt == 96 {
+                    saw_video = true;
+                } else if ch == 2 && pt == 8 {
+                    saw_pcma = true;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Hot-swap audio_mode to force_aac and verify audio payload type updates to PT 97.
+    instance
+        .action(
+            "switch_media",
+            json!({ "channel": 1, "audio_mode": "force_aac" }),
+        )
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let Reply::Binary(ch, pkt) = read_reply(&mut stream).await.unwrap()
+                && ch == 2
+                && (pkt[1] & 0x7f) == 97
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let snap = instance.snapshot().await.details;
+    assert_eq!(snap["streams"][0]["has_audio"], true);
+    assert_eq!(snap["streams"][0]["codec"], "H264+AAC");
+
+    // Hot-swap audio_mode to disabled and verify live_stats reflects has_audio = false.
+    instance
+        .action(
+            "switch_media",
+            json!({ "channel": 1, "audio_mode": "disabled" }),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let _ = read_reply(&mut stream).await.unwrap();
+            let s = instance.snapshot().await.details;
+            if s["streams"][0]["has_audio"] == false {
+                assert_eq!(s["streams"][0]["codec"], "H264");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    instance.stop().await.unwrap();
+}

@@ -45,6 +45,7 @@ async fn embedded_console_and_rest_lifecycle() -> anyhow::Result<()> {
             mcp_settings,
             media,
             traffic: Arc::clone(&traffic),
+            settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         },
         CancellationToken::new(),
         "127.0.0.1".into(),
@@ -700,6 +701,7 @@ async fn bulk_create_batch_fault_and_config_import_export() -> anyhow::Result<()
             mcp_settings,
             media,
             traffic,
+            settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         },
         CancellationToken::new(),
         "127.0.0.1".into(),
@@ -880,6 +882,268 @@ async fn bulk_create_batch_fault_and_config_import_export() -> anyhow::Result<()
     assert_eq!(merge_json["deleted"], 0);
     assert_eq!(merge_json["created"], 1);
     assert_eq!(engine.list().await?.len(), 2);
+
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_upsert_concurrency_large_import_media_404_and_channel_matching()
+-> anyhow::Result<()> {
+    let repo = Repository::in_memory().await?;
+    // #7: Concurrent set_setting upserts on the same key must not trigger PK conflict
+    let mut upsert_tasks = Vec::new();
+    for i in 0..16 {
+        let r = repo.clone();
+        upsert_tasks.push(tokio::spawn(async move {
+            r.set_setting("concurrent_key", json!({"seq": i})).await
+        }));
+    }
+    for task in upsert_tasks {
+        task.await??;
+    }
+    assert!(repo.get_setting("concurrent_key").await?.is_some());
+
+    let gb_settings = Arc::new(RwLock::new(GbSettings::default()));
+    let platform_settings = Arc::new(RwLock::new(PlatformSettings::default()));
+    let mcp_settings = Arc::new(RwLock::new(McpSettings::default()));
+    let media = Arc::new(MediaLibrary::in_memory());
+    let traffic = Arc::new(TrafficMeter::default());
+    let mut registry = DriverRegistry::default();
+    for driver in sim_proto::drivers_with_context(
+        Arc::clone(&gb_settings),
+        Arc::clone(&platform_settings),
+        Arc::clone(&media),
+        Arc::clone(&traffic),
+    ) {
+        registry.register(driver)?;
+    }
+    let engine = Arc::new(Engine::new(registry, repo));
+    let app = app(
+        api::ApiState {
+            engine: Arc::clone(&engine),
+            gb_settings: Arc::clone(&gb_settings),
+            platform_settings: Arc::clone(&platform_settings),
+            mcp_settings: Arc::clone(&mcp_settings),
+            media,
+            traffic,
+            settings_lock: Arc::new(tokio::sync::Mutex::new(())),
+        },
+        CancellationToken::new(),
+        "127.0.0.1".into(),
+        8080,
+    );
+
+    // #13: Deleting a nonexistent media file returns 404 with "媒体文件不存在"
+    let del_media = app
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            "/api/v1/media/not-exist.h264",
+            None,
+        ))
+        .await?;
+    assert_eq!(del_media.status(), 404);
+    assert_eq!(body(del_media).await["error"], "媒体文件不存在");
+
+    // #10: /api/v1/import and /api/v1/devices/batch accept >64 KiB JSON payloads
+    let mut many_devices = Vec::new();
+    for i in 0..700 {
+        many_devices.push(json!({
+            "name": format!("import-device-padding-long-name-{i:04}"),
+            "driver": "rtsp",
+            "config": { "port": 0, "channels": 1 }
+        }));
+    }
+    let large_import_payload = json!({
+        "mode": "replace",
+        "include_settings": false,
+        "bundle": {
+            "version": 1,
+            "devices": many_devices,
+        }
+    });
+    assert!(large_import_payload.to_string().len() > 64 * 1024);
+    let large_import_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/import",
+            Some(large_import_payload),
+        ))
+        .await?;
+    assert_eq!(large_import_res.status(), 200);
+    assert_eq!(body(large_import_res).await["created"], 700);
+
+    // Large /api/v1/devices/batch payload (>64 KiB of ids)
+    let all_ids: Vec<String> = engine.list().await?.into_iter().map(|d| d.id).collect();
+    let mut padded_ids = all_ids.clone();
+    while serde_json::to_string(&padded_ids)?.len() <= 64 * 1024 {
+        padded_ids.push(uuid::Uuid::new_v4().to_string());
+    }
+    let large_batch_res = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/devices/batch",
+            Some(json!({ "action": "delete", "ids": padded_ids })),
+        ))
+        .await?;
+    assert_eq!(large_batch_res.status(), 200);
+    assert_eq!(body(large_batch_res).await["succeeded"], 700);
+
+    // #10: replace mode rejects > MAX_DEVICES with 409 without wiping existing devices
+    let keep = engine
+        .create(sim_sdk::CreateDevice {
+            name: "keep-me".into(),
+            driver: "rtsp".into(),
+            config: json!({ "port": 0 }),
+        })
+        .await?;
+    let too_many: Vec<Value> = (0..=sim_engine::MAX_DEVICES)
+        .map(|i| json!({ "name": format!("d-{i}"), "driver": "rtsp", "config": { "port": 0 } }))
+        .collect();
+    let over_limit = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/v1/import",
+            Some(json!({
+                "mode": "replace",
+                "include_settings": false,
+                "bundle": { "version": 1, "devices": too_many }
+            })),
+        ))
+        .await?;
+    assert_eq!(over_limit.status(), 409);
+    assert_eq!(engine.list().await?.len(), 1);
+    engine.delete(&keep.id).await?;
+
+    // #11: Concurrent platform settings updates keep DB and memory in sync
+    let mut setting_tasks = Vec::new();
+    for i in 1..=10 {
+        let app_clone = app.clone();
+        setting_tasks.push(tokio::spawn(async move {
+            let res = app_clone
+                .oneshot(request(
+                    Method::PUT,
+                    "/api/v1/settings/platform",
+                    Some(json!({ "ip": format!("10.0.0.{i}") })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }));
+    }
+    for task in setting_tasks {
+        task.await?;
+    }
+    let mem_ip = platform_settings.read().unwrap().ip.clone();
+    let db_val = engine
+        .get_setting(api::PLATFORM_SETTINGS_KEY)
+        .await?
+        .unwrap();
+    assert_eq!(db_val["ip"].as_str(), Some(mem_ip.as_str()));
+
+    // #12: Stopped-state channel extraction alignment for GB28181, RTMP, and ONVIF
+    engine
+        .create(sim_sdk::CreateDevice {
+            name: "gb-stopped".into(),
+            driver: "gb28181".into(),
+            config: json!({ "device_id": "34020000001110000005", "channels": 2 }),
+        })
+        .await?;
+    engine
+        .create(sim_sdk::CreateDevice {
+            name: "rtmp-stopped".into(),
+            driver: "rtmp".into(),
+            config: json!({ "target_url": "rtmp://127.0.0.1:1935/live/cam?token=xyz", "channels": 2 }),
+        })
+        .await?;
+    engine
+        .create(sim_sdk::CreateDevice {
+            name: "onvif-stopped".into(),
+            driver: "onvif".into(),
+            config: json!({ "port": 8081, "rtsp_port": 0, "channels": 1, "discovery_enabled": false }),
+        })
+        .await?;
+
+    let streams_body = body(
+        app.clone()
+            .oneshot(request(Method::GET, "/api/v1/streams", None))
+            .await?,
+    )
+    .await;
+    let channels = streams_body["channels"].as_array().unwrap();
+    let gb_eps: Vec<&str> = channels
+        .iter()
+        .filter(|c| c["device_name"] == "gb-stopped")
+        .map(|c| c["endpoint"].as_str().unwrap())
+        .collect();
+    assert_eq!(gb_eps, vec!["34020000001320000005", "34020000001320000006"]);
+
+    let rtmp_eps: Vec<&str> = channels
+        .iter()
+        .filter(|c| c["device_name"] == "rtmp-stopped")
+        .map(|c| c["endpoint"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rtmp_eps,
+        vec![
+            "rtmp://127.0.0.1:1935/live/cam_ch1?token=xyz",
+            "rtmp://127.0.0.1:1935/live/cam_ch2?token=xyz",
+        ]
+    );
+
+    let onvif_ep = channels
+        .iter()
+        .find(|c| c["device_name"] == "onvif-stopped")
+        .unwrap()["endpoint"]
+        .as_str()
+        .unwrap();
+    assert_eq!(onvif_ep, "待启动分配");
+
+    // #12: RTSP active stream prefix matching (including /sub, excluding empty & ch10)
+    assert!(!api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch1",
+        0,
+        ""
+    ));
+    assert!(api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch1",
+        0,
+        "/live/ch1"
+    ));
+    assert!(api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch1",
+        0,
+        "/live/ch1/sub"
+    ));
+    assert!(!api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch1",
+        0,
+        "/live/ch10"
+    ));
+    assert!(api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch1",
+        0,
+        "/live/sub"
+    ));
+    assert!(!api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/live/ch2",
+        1,
+        "/live/sub"
+    ));
+    assert!(api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/unicast/c1/s0/live",
+        0,
+        "/unicast/c1/s1/live"
+    ));
+    assert!(!api::rtsp_stream_matches_channel(
+        "rtsp://127.0.0.1:554/unicast/c1/s0/live",
+        0,
+        "/unicast/c10/s0/live"
+    ));
 
     engine.shutdown().await;
     Ok(())

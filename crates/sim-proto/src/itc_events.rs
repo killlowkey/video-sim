@@ -2358,8 +2358,21 @@ pub(crate) fn apply_alarm_overrides(
     let Some(dst) = alarm_info.as_object_mut() else {
         return Ok(());
     };
+    let img_pairs = [
+        ("PanoramaImgBase64", "PanoramaImgLen"),
+        ("TargetImgBase64", "TargetImgLen"),
+        ("ImgDataBase64", "ImgLen"),
+        ("LibFaceImgBase64", "LibFaceImgLen"),
+        ("CapFaceImgBase64", "CapFaceImgLen"),
+        ("PlateImgBase64", "PlateImgLen"),
+    ];
     for (k, v) in overrides {
         if v.is_null() {
+            continue;
+        }
+        if img_pairs.iter().any(|(b64_key, _)| *b64_key == k.as_str())
+            && v.as_str().is_some_and(|s| s.trim().is_empty())
+        {
             continue;
         }
         // Keep TimestampMs=0 as "auto now" convenience from UI forms
@@ -2422,19 +2435,21 @@ pub(crate) fn apply_alarm_overrides(
     }
 
     // Auto-sync *ImgLen whenever caller passed raw base64 directly in custom_alarm_info
-    let img_pairs = [
-        ("PanoramaImgBase64", "PanoramaImgLen"),
-        ("TargetImgBase64", "TargetImgLen"),
-        ("ImgDataBase64", "ImgLen"),
-        ("LibFaceImgBase64", "LibFaceImgLen"),
-        ("CapFaceImgBase64", "CapFaceImgLen"),
-        ("PlateImgBase64", "PlateImgLen"),
-    ];
     for (b64_key, len_key) in img_pairs {
-        if let Some(raw_b64) = dst.get(b64_key).and_then(Value::as_str).map(str::to_owned)
-            && overrides.contains_key(b64_key)
+        if let Some(raw_b64) = overrides
+            .get(b64_key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let decoded = base64_decode(&raw_b64)?;
+            let decoded = base64_decode(raw_b64)?;
+            if decoded.len() > MAX_UPLOAD_IMAGE_BYTES {
+                return Err(DriverError::Invalid(format!(
+                    "图片大小 {} 字节超过限制 ({} 字节)",
+                    decoded.len(),
+                    MAX_UPLOAD_IMAGE_BYTES
+                )));
+            }
             dst.insert(b64_key.into(), json!(base64_encode(&decoded)));
             dst.insert(len_key.into(), json!(decoded.len()));
         }

@@ -13,12 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sim_media::{BUILTIN_ID, MediaLibrary, NetFaultProfile, StreamProfile};
+use sim_media::{BUILTIN_ID, MediaLibrary, NetFaultProfile, StreamProfile, VideoCodec};
 use sim_sdk::{
     ActionDescriptor, ConnectedPeer, DeviceInstance, DeviceSpec, DriverDescriptor, DriverError,
     PlatformSettings, ProtocolDriver, RuntimeSnapshot, TrafficMeter, async_trait,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -42,11 +43,15 @@ const MAX_HTTP_BODY: usize = 256 * 1024;
 const MAX_CLIENTS: usize = 64;
 const MAX_CHANNELS: u16 = 64;
 const MAX_RECENT_EVENTS: usize = 80;
+const MAX_REPLAY_SESSIONS: usize = 128;
+const MAX_FRAME_STREAMS: usize = 32;
+const MAX_NONCES: usize = 1024;
 const RECORD_RETENTION_DAYS: i64 = 30;
 const TZ_OFFSET_SECS: i64 = 8 * 3600; // Asia/Shanghai (UTC+8)
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const ALARM_HEARTBEAT: Duration = Duration::from_secs(15);
 const SESSION_TTL: Duration = Duration::from_secs(120);
+const NONCE_TTL: Duration = Duration::from_secs(300);
 const BOUNDARY: &str = "boundary";
 const DIGEST_REALM: &str = "ItcNetTV";
 
@@ -140,6 +145,11 @@ impl Config {
             return Err(DriverError::Invalid(format!(
                 "通道数量须在 1–{MAX_CHANNELS} 之间"
             )));
+        }
+        if cfg.port != 0 && cfg.port == cfg.rtsp_port {
+            return Err(DriverError::Invalid(
+                "HTTP 端口 (port) 与 RTSP 端口 (rtsp_port) 不能相同".into(),
+            ));
         }
         if cfg.username.len() > 64 || cfg.password.len() > 128 {
             return Err(DriverError::Invalid("用户名或密码长度超限".into()));
@@ -241,6 +251,8 @@ impl AutoEventWorker {
 }
 
 struct ReplaySession {
+    owner_session_id: String,
+    last_seen: Instant,
     session_id: String,
     #[allow(dead_code)]
     channel: u32,
@@ -254,7 +266,7 @@ struct ReplaySession {
 
 struct RecordFrameStreamHandle {
     stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl RecordFrameStreamHandle {
@@ -262,7 +274,9 @@ impl RecordFrameStreamHandle {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -282,7 +296,7 @@ struct ItcContext {
     http_port: u16,
     rtsp_port: u16,
     platform: Arc<RwLock<PlatformSettings>>,
-    profile: StreamProfile,
+    router: ChannelMediaRouter,
     traffic: Arc<TrafficMeter>,
     sessions: Mutex<HashMap<String, Session>>,
     nonces: Mutex<HashMap<String, Instant>>,
@@ -294,6 +308,7 @@ struct ItcContext {
     alarm_peers: Mutex<BTreeMap<u64, ConnectedPeer>>,
     event_seq: AtomicU64,
     recent_events: Mutex<VecDeque<EventRecord>>,
+    auto_event_generation: AtomicU64,
     auto_event_status: Mutex<AutoEventStatus>,
     auto_event_worker: Mutex<Option<AutoEventWorker>>,
     replay_sessions: Mutex<HashMap<String, ReplaySession>>,
@@ -310,12 +325,23 @@ impl ItcContext {
         );
         let now = Instant::now();
         let mut nonces = self.nonces.lock().unwrap();
-        nonces.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        nonces.retain(|_, ts| now.saturating_duration_since(*ts) < NONCE_TTL);
+        while nonces.len() >= MAX_NONCES {
+            if let Some(oldest_key) = nonces
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                nonces.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
         nonces.insert(nonce.clone(), now);
         nonce
     }
 
-    fn verify_digest(&self, header: &str, method: &str) -> bool {
+    fn verify_digest(&self, header: &str, method: &str, req_path: &str, req_target: &str) -> bool {
         let Some(rest) = header.trim().strip_prefix("Digest ") else {
             return false;
         };
@@ -335,12 +361,25 @@ impl ItcContext {
         let Some(response) = params.get("response") else {
             return false;
         };
+        if let Some(alg) = params.get("algorithm")
+            && !alg.eq_ignore_ascii_case("MD5")
+        {
+            return false;
+        }
         if username != &self.cfg.username || realm != DIGEST_REALM {
             return false;
         }
+        if uri != req_target && uri != req_path {
+            return false;
+        }
         {
-            let nonces = self.nonces.lock().unwrap();
-            if !nonces.contains_key(nonce) {
+            let now = Instant::now();
+            let mut nonces = self.nonces.lock().unwrap();
+            nonces.retain(|_, ts| now.saturating_duration_since(*ts) < NONCE_TTL);
+            let Some(&issued_at) = nonces.get(nonce) else {
+                return false;
+            };
+            if now.saturating_duration_since(issued_at) >= NONCE_TTL {
                 return false;
             }
         }
@@ -350,6 +389,9 @@ impl ItcContext {
         ));
         let ha2 = md5_hex(&format!("{method}:{uri}"));
         let expected = if let Some(qop) = params.get("qop") {
+            if !qop.eq_ignore_ascii_case("auth") {
+                return false;
+            }
             let Some(nc) = params.get("nc") else {
                 return false;
             };
@@ -363,12 +405,28 @@ impl ItcContext {
         expected.eq_ignore_ascii_case(response)
     }
 
+    fn prune_replay_sessions_locked(
+        &self,
+        active_sessions: &HashMap<String, Session>,
+        now: Instant,
+    ) {
+        let mut replays = self.replay_sessions.lock().unwrap();
+        replays.retain(|_, r| {
+            now.saturating_duration_since(r.last_seen) < SESSION_TTL
+                && active_sessions.contains_key(&r.owner_session_id)
+        });
+    }
+
     fn create_session(&self, peer_addr: SocketAddr) -> String {
         let id = format!("itc-{:016x}", rand::random::<u64>());
         let now = Instant::now();
         let now_ms = now_unix_ms();
         let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        if sessions.len() < before {
+            self.prune_replay_sessions_locked(&sessions, now);
+        }
         sessions.insert(
             id.clone(),
             Session {
@@ -386,7 +444,11 @@ impl ItcContext {
         let now = Instant::now();
         let now_ms = now_unix_ms();
         let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        if sessions.len() < before {
+            self.prune_replay_sessions_locked(&sessions, now);
+        }
         if let Some(session) = sessions.get_mut(session_id) {
             session.last_seen = now;
             session.last_seen_ms = now_ms;
@@ -397,16 +459,43 @@ impl ItcContext {
         }
     }
 
+    fn is_session_active(&self, session_id: &str) -> bool {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        if sessions.len() < before {
+            self.prune_replay_sessions_locked(&sessions, now);
+        }
+        sessions.contains_key(session_id)
+    }
+
     fn remove_session(&self, session_id: &str) {
         self.sessions.lock().unwrap().remove(session_id);
+        self.replay_sessions
+            .lock()
+            .unwrap()
+            .retain(|_, r| r.owner_session_id != session_id);
         let _ = self.logout_tx.send(session_id.to_owned());
     }
 
     fn active_session_count(&self) -> usize {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        if sessions.len() < before {
+            self.prune_replay_sessions_locked(&sessions, now);
+        }
         sessions.len()
+    }
+
+    fn active_replay_session_count(&self) -> usize {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        self.prune_replay_sessions_locked(&sessions, now);
+        self.replay_sessions.lock().unwrap().len()
     }
 
     fn register_alarm_peer(&self, peer_addr: SocketAddr, session_id: &str) -> u64 {
@@ -433,7 +522,11 @@ impl ItcContext {
         let mut out: Vec<ConnectedPeer> =
             self.alarm_peers.lock().unwrap().values().cloned().collect();
         let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
         sessions.retain(|_, s| now.saturating_duration_since(s.last_seen) < SESSION_TTL);
+        if sessions.len() < before {
+            self.prune_replay_sessions_locked(&sessions, now);
+        }
         for (sid, s) in sessions.iter() {
             out.push(ConnectedPeer {
                 ip: s.ip.clone(),
@@ -1049,7 +1142,7 @@ impl ItcContext {
                         "ReportSeq": seq as u32,
                         "EnterCount": enter,
                         "LeaveCount": leave,
-                        "TotalCount": enter + leave,
+                        "TotalCount": u64::from(enter) + u64::from(leave),
                         "CurrentPeopleCount": current,
                         "AverageStayTimeSec": 35,
                         "TargetCount": 1,
@@ -1344,7 +1437,9 @@ impl ItcContext {
     }
 
     fn stop_auto_events(&self) -> AutoEventStatus {
-        if let Some(mut worker) = self.auto_event_worker.lock().unwrap().take() {
+        let mut worker_slot = self.auto_event_worker.lock().unwrap();
+        self.auto_event_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut worker) = worker_slot.take() {
             worker.abort_and_stop();
         }
         let mut st = self.auto_event_status.lock().unwrap();
@@ -1398,7 +1493,11 @@ impl ItcContext {
         let include_image = input.include_image.unwrap_or(true);
         let max_count = input.max_count.unwrap_or(0);
 
-        self.stop_auto_events();
+        let mut worker_slot = self.auto_event_worker.lock().unwrap();
+        let generation = self.auto_event_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(mut old_worker) = worker_slot.take() {
+            old_worker.abort_and_stop();
+        }
 
         let status = AutoEventStatus {
             enabled: true,
@@ -1422,6 +1521,9 @@ impl ItcContext {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     _ = ticker.tick() => {
+                        if ctx.auto_event_generation.load(Ordering::SeqCst) != generation {
+                            break;
+                        }
                         let ev_key = &events[idx % events.len()];
                         let ch = if channel == 0 {
                             (idx as u32 % total_channels) + 1
@@ -1450,12 +1552,16 @@ impl ItcContext {
                         idx = idx.wrapping_add(1);
                         let done = {
                             let mut st = ctx.auto_event_status.lock().unwrap();
-                            st.sent_count = st.sent_count.saturating_add(1);
-                            if max_count > 0 && st.sent_count >= max_count {
-                                st.enabled = false;
+                            if ctx.auto_event_generation.load(Ordering::SeqCst) != generation {
                                 true
                             } else {
-                                false
+                                st.sent_count = st.sent_count.saturating_add(1);
+                                if max_count > 0 && st.sent_count >= max_count {
+                                    st.enabled = false;
+                                    true
+                                } else {
+                                    false
+                                }
                             }
                         };
                         if done {
@@ -1465,22 +1571,27 @@ impl ItcContext {
                 }
             }
             let mut st = ctx.auto_event_status.lock().unwrap();
-            st.enabled = false;
+            if ctx.auto_event_generation.load(Ordering::SeqCst) == generation {
+                st.enabled = false;
+            }
         });
 
-        *self.auto_event_worker.lock().unwrap() = Some(AutoEventWorker {
+        *worker_slot = Some(AutoEventWorker {
             stop: Some(stop_tx),
             task,
         });
         Ok(status)
     }
 
-    fn build_download_payload(&self, duration_secs: i32) -> Vec<u8> {
+    fn build_download_payload(&self, channel: u16, duration_secs: i64) -> Vec<u8> {
+        let profile = self.router.profile_for(channel, false);
         let secs = duration_secs.clamp(2, 30) as usize;
-        let frames_needed = (secs * self.profile.fps as usize).clamp(20, 300);
+        let frames_needed = secs
+            .saturating_mul(profile.fps.max(1) as usize)
+            .clamp(20, 300);
         let mut out = Vec::with_capacity(frames_needed * 1024);
         for i in 0..frames_needed {
-            let (nalus, _) = self.profile.frame_nalus(i);
+            let (nalus, _) = profile.frame_nalus(i);
             for nalu in nalus {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 out.extend_from_slice(&nalu);
@@ -1785,7 +1896,7 @@ impl ProtocolDriver for ItcNetTvDriver {
         let router = ChannelMediaRouter::new(
             Arc::clone(&self.media),
             cfg.channels,
-            profile.clone(),
+            profile,
             None,
             &cfg.channel_media,
         )?;
@@ -1801,7 +1912,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             Ipv4Addr::UNSPECIFIED,
             cfg.rtsp_port,
             cfg.channels,
-            router,
+            router.clone(),
             Arc::clone(&self.platform),
             Arc::clone(&self.traffic),
             options,
@@ -1838,7 +1949,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             http_port,
             rtsp_port: rtsp.port,
             platform: Arc::clone(&self.platform),
-            profile,
+            router,
             traffic: Arc::clone(&self.traffic),
             sessions: Mutex::new(HashMap::new()),
             nonces: Mutex::new(HashMap::new()),
@@ -1850,6 +1961,7 @@ impl ProtocolDriver for ItcNetTvDriver {
             alarm_peers: Mutex::new(BTreeMap::new()),
             event_seq: AtomicU64::new(0),
             recent_events: Mutex::new(VecDeque::new()),
+            auto_event_generation: AtomicU64::new(0),
             auto_event_status: Mutex::new(AutoEventStatus::default()),
             auto_event_worker: Mutex::new(None),
             replay_sessions: Mutex::new(HashMap::new()),
@@ -1878,7 +1990,7 @@ impl DeviceInstance for ItcInstance {
             .cloned()
             .collect();
         let auto_event = self.ctx.auto_event_status.lock().unwrap().clone();
-        let replay_sessions_count = self.ctx.replay_sessions.lock().unwrap().len();
+        let replay_sessions_count = self.ctx.active_replay_session_count();
         let mut connections = if stopped {
             Vec::new()
         } else {
@@ -2044,6 +2156,7 @@ async fn serve_http(
 
 struct ParsedRequest {
     method: String,
+    target: String,
     path: String,
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
@@ -2102,20 +2215,41 @@ impl ParsedRequest {
         None
     }
 
-    fn param_f64(&self, body: Option<&Value>, keys: &[&str]) -> Option<f64> {
+    fn param_i64(&self, body: Option<&Value>, keys: &[&str]) -> Option<i64> {
         for key in keys {
             if let Some(val) = body.and_then(|b| b.get(*key)) {
-                if let Some(n) = val.as_f64() {
+                if let Some(n) = val.as_i64() {
                     return Some(n);
                 }
                 if let Some(s) = val.as_str()
-                    && let Ok(n) = s.trim().parse::<f64>()
+                    && let Ok(n) = s.trim().parse::<i64>()
                 {
                     return Some(n);
                 }
             }
             if let Some(val) = self.query.get(*key)
-                && let Ok(n) = val.trim().parse::<f64>()
+                && let Ok(n) = val.trim().parse::<i64>()
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn param_f64(&self, body: Option<&Value>, keys: &[&str]) -> Option<f64> {
+        for key in keys {
+            if let Some(val) = body.and_then(|b| b.get(*key)) {
+                if let Some(n) = val.as_f64().filter(|v| v.is_finite()) {
+                    return Some(n);
+                }
+                if let Some(s) = val.as_str()
+                    && let Some(n) = s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+                {
+                    return Some(n);
+                }
+            }
+            if let Some(val) = self.query.get(*key)
+                && let Some(n) = val.trim().parse::<f64>().ok().filter(|v| v.is_finite())
             {
                 return Some(n);
             }
@@ -2172,23 +2306,33 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
 }
 
-async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Option<ParsedRequest>> {
+async fn read_request<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> io::Result<Option<ParsedRequest>> {
     let mut header_bytes = Vec::new();
     let res = timeout(IO_TIMEOUT, async {
         loop {
             let offset = header_bytes.len();
-            if header_bytes.len() > MAX_HTTP_HEADER {
+            let remaining = (MAX_HTTP_HEADER + 1).saturating_sub(offset);
+            if remaining == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "header too large",
                 ));
             }
-            let n = reader.read_until(b'\n', &mut header_bytes).await?;
+            let mut limited = (&mut *reader).take(remaining as u64);
+            let n = limited.read_until(b'\n', &mut header_bytes).await?;
             if n == 0 {
                 if header_bytes.is_empty() {
                     return Ok(false);
                 }
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            if header_bytes.len() > MAX_HTTP_HEADER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "header too large",
+                ));
             }
             if header_bytes[offset..] == *b"\r\n" || header_bytes[offset..] == *b"\n" {
                 return Ok(true);
@@ -2221,24 +2365,29 @@ async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Opti
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        },
+        None => 0,
+    };
     if content_len > MAX_HTTP_BODY {
         return Ok(None);
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0
-        && timeout(IO_TIMEOUT, reader.read_exact(&mut body))
-            .await
-            .is_err()
+        && !matches!(
+            timeout(IO_TIMEOUT, reader.read_exact(&mut body)).await,
+            Ok(Ok(_))
+        )
     {
         return Ok(None);
     }
 
     Ok(Some(ParsedRequest {
         method,
+        target: target.to_owned(),
         path: path.to_owned(),
         query,
         headers,
@@ -2247,7 +2396,7 @@ async fn read_request(reader: &mut BufReader<&mut TcpStream>) -> io::Result<Opti
 }
 
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer_addr: SocketAddr,
     ctx: Arc<ItcContext>,
     mut shutdown: broadcast::Receiver<()>,
@@ -2257,14 +2406,12 @@ async fn handle_connection(
         .local_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let (read_half, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
 
     loop {
-        let req = {
-            let mut reader = BufReader::new(&mut stream);
-            match read_request(&mut reader).await? {
-                Some(r) => r,
-                None => return Ok(()),
-            }
+        let Some(req) = read_request(&mut reader).await? else {
+            return Ok(());
         };
 
         let close_after = req
@@ -2276,23 +2423,31 @@ async fn handle_connection(
         if req.path.starts_with("/download/sdk-replay/")
             || req.path.starts_with("/download/replay/")
         {
+            let ch = req
+                .param_i32(None, &["id", "channel", "Channel", "ChnId"])
+                .unwrap_or(1)
+                .clamp(1, i32::from(ctx.cfg.channels.max(1))) as u16;
             let start_s = req
-                .param_i32(None, &["startTime", "StartTime"])
+                .param_i64(None, &["startTime", "StartTime"])
                 .unwrap_or(0);
             let end_s = req
-                .param_i32(None, &["endTime", "EndTime"])
-                .unwrap_or(start_s + 10);
-            let duration = (end_s - start_s).max(5);
-            let payload = ctx.build_download_payload(duration);
+                .param_i64(None, &["endTime", "EndTime"])
+                .unwrap_or_else(|| start_s.saturating_add(10));
+            let duration = end_s.saturating_sub(start_s).max(5);
+            let payload = ctx.build_download_payload(ch, duration);
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nX-Total-Estimate-Bytes: {}\r\nContent-Disposition: attachment; filename=\"record.mp4\"\r\nConnection: {}\r\n\r\n",
                 payload.len(),
                 payload.len(),
                 if close_after { "close" } else { "keep-alive" }
             );
-            stream.write_all(head.as_bytes()).await?;
-            stream.write_all(&payload).await?;
-            stream.flush().await?;
+            timeout(IO_TIMEOUT, async {
+                writer.write_all(head.as_bytes()).await?;
+                writer.write_all(&payload).await?;
+                writer.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "download write timeout"))??;
             ctx.traffic.record(0, payload.len() as u64);
             if close_after {
                 return Ok(());
@@ -2308,7 +2463,7 @@ async fn handle_connection(
                 .cloned()
             else {
                 write_json(
-                    &mut stream,
+                    &mut writer,
                     401,
                     "Unauthorized",
                     &json!({"Code": 401, "Message": "Session expired"}),
@@ -2318,14 +2473,21 @@ async fn handle_connection(
                 .await?;
                 return Ok(());
             };
-            return serve_alarm_stream(&mut stream, peer_addr, ctx, session_id, &mut shutdown)
-                .await;
+            return serve_alarm_stream(
+                &mut reader,
+                &mut writer,
+                peer_addr,
+                ctx,
+                session_id,
+                &mut shutdown,
+            )
+            .await;
         }
 
         if req.path == "/TVAPI/V1.0/RecordFrameStream/Start" {
             let (code, reason, payload) =
                 handle_record_frame_stream_start(&ctx, peer_addr, &req).await;
-            write_json(&mut stream, code, reason, &payload, &[], close_after).await?;
+            write_json(&mut writer, code, reason, &payload, &[], close_after).await?;
             if close_after {
                 return Ok(());
             }
@@ -2334,7 +2496,7 @@ async fn handle_connection(
 
         if req.path == "/TVAPI/V1.0/RecordFrameStream/Stop" {
             let (code, reason, payload) = handle_record_frame_stream_stop(&ctx, peer_addr, &req);
-            write_json(&mut stream, code, reason, &payload, &[], close_after).await?;
+            write_json(&mut writer, code, reason, &payload, &[], close_after).await?;
             if close_after {
                 return Ok(());
             }
@@ -2345,7 +2507,7 @@ async fn handle_connection(
         let (status_code, status_text, extra_headers, payload) =
             dispatch_rpc(&ctx, peer_addr, &host, &req);
         write_json(
-            &mut stream,
+            &mut writer,
             status_code,
             status_text,
             &payload,
@@ -2640,7 +2802,44 @@ fn build_record_find_results(
     (find_echo, results)
 }
 
-fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> Value {
+fn parse_datetime_secs(raw: &str) -> Option<i64> {
+    let (y, m, d) = parse_ymd(raw)?;
+    let hms = i64::from(parse_hms_to_sec(raw)?);
+    Some(
+        days_from_civil(y, m, d)
+            .saturating_mul(86_400)
+            .saturating_add(hms),
+    )
+}
+
+fn compute_frame_stream_duration_secs(start_raw: Option<&str>, end_raw: Option<&str>) -> usize {
+    if let (Some(s_raw), Some(e_raw)) = (start_raw, end_raw) {
+        if let (Some(s_dt), Some(e_dt)) = (parse_datetime_secs(s_raw), parse_datetime_secs(e_raw)) {
+            let diff = e_dt.saturating_sub(s_dt);
+            if diff > 0 {
+                return diff.clamp(5, 3600) as usize;
+            }
+            return 60;
+        }
+        if let (Some(s), Some(e)) = (parse_hms_to_sec(s_raw), parse_hms_to_sec(e_raw)) {
+            let diff = i64::from(e) - i64::from(s);
+            if diff > 0 {
+                return diff.clamp(5, 3600) as usize;
+            }
+            if diff < 0 && parse_ymd(s_raw).is_none() && parse_ymd(e_raw).is_none() {
+                return (diff + 86_400).clamp(5, 3600) as usize;
+            }
+        }
+    }
+    60
+}
+
+fn handle_replay_control(
+    ctx: &ItcContext,
+    host: &str,
+    owner_session_id: &str,
+    req: &ParsedRequest,
+) -> Value {
     let body = req.json_body();
     let ch = req
         .param_i32(body.as_ref(), &["Channel", "channel", "ChnId"])
@@ -2652,6 +2851,11 @@ fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> V
     let speed = req
         .param_f64(body.as_ref(), &["Speed", "speed"])
         .unwrap_or(1.0);
+    let safe_speed = if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.25, 16.0)
+    } else {
+        1.0
+    };
     let seek_time = req
         .param_i32(body.as_ref(), &["SeekTime", "seekTime"])
         .unwrap_or(0);
@@ -2671,7 +2875,9 @@ fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> V
         .param_str(body.as_ref(), &["UserIp", "userIp"])
         .unwrap_or_default();
 
+    let now = Instant::now();
     let mut sessions = ctx.replay_sessions.lock().unwrap();
+    sessions.retain(|_, r| now.saturating_duration_since(r.last_seen) < SESSION_TTL);
     let (sid, url, eff_speed, eff_seek, eff_start, eff_end) = match ctrl_type {
         1 => {
             // START
@@ -2680,32 +2886,47 @@ fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> V
             } else {
                 req_sid
             };
+            if !sessions.contains_key(&sid) {
+                while sessions.len() >= MAX_REPLAY_SESSIONS {
+                    if let Some(oldest_key) = sessions
+                        .iter()
+                        .min_by_key(|(_, r)| r.last_seen)
+                        .map(|(k, _)| k.clone())
+                    {
+                        sessions.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
+            }
             let url = ctx.channel_replay_url_for(host, ch as u16, Some(&sid));
             sessions.insert(
                 sid.clone(),
                 ReplaySession {
+                    owner_session_id: owner_session_id.to_owned(),
+                    last_seen: now,
                     session_id: sid.clone(),
                     channel: ch,
                     start_time: start_time.clone(),
                     end_time: end_time.clone(),
                     url: url.clone(),
-                    speed: if speed > 0.0 { speed } else { 1.0 },
+                    speed: safe_speed,
                     paused: false,
                     seek_time,
                 },
             );
-            (
-                sid,
-                url,
-                if speed > 0.0 { speed } else { 1.0 },
-                seek_time,
-                start_time,
-                end_time,
-            )
+            (sid, url, safe_speed, seek_time, start_time, end_time)
         }
         2 => {
             // STOP
-            let removed = sessions.remove(&req_sid);
+            let removed = if sessions
+                .get(&req_sid)
+                .is_some_and(|s| s.owner_session_id == owner_session_id)
+            {
+                sessions.remove(&req_sid)
+            } else {
+                None
+            };
             let url = removed
                 .as_ref()
                 .map(|s| s.url.clone())
@@ -2713,9 +2934,13 @@ fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> V
             (req_sid, url, 1.0, 0, start_time, end_time)
         }
         _ => {
-            if let Some(sess) = sessions.get_mut(&req_sid) {
+            if let Some(sess) = sessions
+                .get_mut(&req_sid)
+                .filter(|s| s.owner_session_id == owner_session_id)
+            {
+                sess.last_seen = now;
                 match ctrl_type {
-                    3 => sess.speed = speed.clamp(0.25, 16.0),
+                    3 => sess.speed = safe_speed,
                     4 => sess.paused = true,
                     5 => sess.seek_time = seek_time,
                     6 => sess.paused = false,
@@ -2735,7 +2960,7 @@ fn handle_replay_control(ctx: &ItcContext, host: &str, req: &ParsedRequest) -> V
                     ch as u16,
                     (!req_sid.is_empty()).then_some(req_sid.as_str()),
                 );
-                (req_sid, url, speed, seek_time, start_time, end_time)
+                (req_sid, url, safe_speed, seek_time, start_time, end_time)
             }
         }
     };
@@ -2771,23 +2996,22 @@ async fn handle_record_frame_stream_start(
         );
     };
     let _ = session_id;
+    if ctx.frame_streams.lock().unwrap().len() >= MAX_FRAME_STREAMS {
+        return (
+            429,
+            "Too Many Requests",
+            json!({"Code": 429, "Message": "Too many active record frame streams"}),
+        );
+    }
     let body = req.json_body();
     let ch = req
         .param_i32(body.as_ref(), &["channel", "Channel", "uChannel"])
         .unwrap_or(1)
         .clamp(1, i32::from(ctx.cfg.channels.max(1)));
-    let start_sec = req
-        .param_str(body.as_ref(), &["startTime", "StartTime"])
-        .as_deref()
-        .and_then(parse_hms_to_sec);
-    let end_sec = req
-        .param_str(body.as_ref(), &["endTime", "EndTime"])
-        .as_deref()
-        .and_then(parse_hms_to_sec);
-    let duration_secs: usize = match (start_sec, end_sec) {
-        (Some(s), Some(e)) if e > s => ((e - s) as usize).clamp(5, 3600),
-        _ => 60,
-    };
+    let start_raw = req.param_str(body.as_ref(), &["startTime", "StartTime"]);
+    let end_raw = req.param_str(body.as_ref(), &["endTime", "EndTime"]);
+    let duration_secs =
+        compute_frame_stream_duration_secs(start_raw.as_deref(), end_raw.as_deref());
     let listener = match bind_tcp_v4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) {
         Ok(l) => l,
         Err(err) => {
@@ -2800,71 +3024,101 @@ async fn handle_record_frame_stream_start(
     };
     let tcp_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let stream_id = format!("rfs-{:012x}", rand::random::<u64>() & 0xFFFF_FFFF_FFFF);
-    let profile = ctx.profile.clone();
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let sid_clone = stream_id.clone();
-    let ctx_cleanup = Arc::clone(ctx);
+    let profile = ctx.router.profile_for(ch as u16, false);
+    let codec_type: u8 = match profile.clip.video_codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::H265 => 2,
+    };
 
-    let task = tokio::spawn(async move {
-        let accepted = tokio::select! {
-            _ = &mut stop_rx => return,
-            res = timeout(Duration::from_secs(15), listener.accept()) => match res {
-                Ok(Ok((sock, _))) => sock,
-                _ => {
+    {
+        let mut streams = ctx.frame_streams.lock().unwrap();
+        if streams.len() >= MAX_FRAME_STREAMS {
+            return (
+                429,
+                "Too Many Requests",
+                json!({"Code": 429, "Message": "Too many active record frame streams"}),
+            );
+        }
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        streams.insert(
+            stream_id.clone(),
+            RecordFrameStreamHandle {
+                stop: Some(stop_tx),
+                task: None,
+            },
+        );
+        let sid_clone = stream_id.clone();
+        let ctx_cleanup = Arc::clone(ctx);
+
+        let task = tokio::spawn(async move {
+            let accepted = tokio::select! {
+                _ = &mut stop_rx => {
                     ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
                     return;
                 }
-            }
-        };
-        let mut sock = accepted;
-        let _ = sock.set_nodelay(true);
-        let ssrc: u32 = rand::random();
-        let fps = profile.fps.max(1);
-        let max_frames = (fps as usize)
-            .saturating_mul(duration_secs)
-            .clamp(25, 108_000);
-        let mut ticker = interval(profile.frame_period());
-        let mut ts: u32 = 0;
+                res = timeout(Duration::from_secs(15), listener.accept()) => match res {
+                    Ok(Ok((sock, _))) => sock,
+                    _ => {
+                        ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
+                        return;
+                    }
+                }
+            };
+            let mut sock = accepted;
+            let _ = sock.set_nodelay(true);
+            let ssrc: u32 = rand::random();
+            let fps = profile.fps.max(1);
+            let max_frames = (fps as usize)
+                .saturating_mul(duration_secs)
+                .clamp(25, 108_000);
+            let mut ticker = interval(profile.frame_period());
+            let mut ts: u32 = 0;
 
-        for idx in 0..max_frames {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                _ = ticker.tick() => {
-                    let (nalus, is_key) = profile.frame_nalus(idx);
-                    let mut payload = Vec::new();
-                    for nalu in nalus {
-                        payload.extend_from_slice(&[0, 0, 0, 1]);
-                        payload.extend_from_slice(&nalu);
+            for idx in 0..max_frames {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        let (nalus, is_key) = profile.frame_nalus(idx);
+                        let mut payload = Vec::new();
+                        for nalu in nalus {
+                            payload.extend_from_slice(&[0, 0, 0, 1]);
+                            payload.extend_from_slice(&nalu);
+                        }
+                        let mut flags: u32 = 0x0000_0001; // MARKER
+                        if is_key {
+                            flags |= 0x0000_0002; // KEY_FRAME
+                        }
+                        let header = build_record_frame_header(96, idx as u16, ts, ssrc, payload.len() as u32, flags);
+                        let write_res = timeout(IO_TIMEOUT, async {
+                            sock.write_all(&header).await?;
+                            sock.write_all(&payload).await
+                        })
+                        .await;
+                        if !matches!(write_res, Ok(Ok(()))) {
+                            break;
+                        }
+                        ctx_cleanup
+                            .traffic
+                            .record(1, (header.len() + payload.len()) as u64);
+                        ts = ts.wrapping_add(profile.rtp_ticks_per_frame());
                     }
-                    let mut flags: u32 = 0x0000_0001; // MARKER
-                    if is_key {
-                        flags |= 0x0000_0002; // KEY_FRAME
-                    }
-                    let header = build_record_frame_header(96, idx as u16, ts, ssrc, payload.len() as u32, flags);
-                    if sock.write_all(&header).await.is_err() || sock.write_all(&payload).await.is_err() {
-                        break;
-                    }
-                    ctx_cleanup
-                        .traffic
-                        .record(1, (header.len() + payload.len()) as u64);
-                    ts = ts.wrapping_add(profile.rtp_ticks_per_frame());
                 }
             }
-        }
-        // Send stream END packet (payloadType=127, flag=STREAM_END 0x4)
-        let end_hdr = build_record_frame_header(127, max_frames as u16, ts, ssrc, 0, 0x0000_0004);
-        let _ = sock.write_all(&end_hdr).await;
-        let _ = sock.flush().await;
-        ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
-    });
+            // Send stream END packet (payloadType=127, flag=STREAM_END 0x4)
+            let end_hdr =
+                build_record_frame_header(127, max_frames as u16, ts, ssrc, 0, 0x0000_0004);
+            let _ = timeout(IO_TIMEOUT, async {
+                sock.write_all(&end_hdr).await?;
+                sock.flush().await
+            })
+            .await;
+            ctx_cleanup.frame_streams.lock().unwrap().remove(&sid_clone);
+        });
 
-    ctx.frame_streams.lock().unwrap().insert(
-        stream_id.clone(),
-        RecordFrameStreamHandle {
-            stop: Some(stop_tx),
-            task,
-        },
-    );
+        if let Some(entry) = streams.get_mut(&stream_id) {
+            entry.task = Some(task);
+        }
+    }
 
     (
         200,
@@ -2877,7 +3131,7 @@ async fn handle_record_frame_stream_start(
                 "channel": ch,
                 "tcpPort": tcp_port,
                 "mediaType": 1,
-                "codecType": 1,
+                "codecType": codec_type,
                 "width": 1920,
                 "height": 1080,
             }
@@ -2941,7 +3195,7 @@ fn dispatch_rpc(
             let authed = req
                 .headers
                 .get("authorization")
-                .is_some_and(|h| ctx.verify_digest(h, &req.method));
+                .is_some_and(|h| ctx.verify_digest(h, &req.method, &req.path, &req.target));
             if !authed {
                 let nonce = ctx.issue_nonce();
                 let challenge = format!(
@@ -3215,7 +3469,7 @@ fn dispatch_rpc(
                 .unwrap_or(0);
             let body = req.json_body();
             let data = match command {
-                125 => handle_replay_control(ctx, host, req),
+                125 => handle_replay_control(ctx, host, session_id, req),
                 473 | 522 => {
                     let ch = req
                         .param_i32(body.as_ref(), &["Channel", "ChnId", "channel"])
@@ -3280,7 +3534,7 @@ fn dispatch_rpc(
             )
         }
         "/TVAPI/V1.0/Replay/Control" => {
-            let data = handle_replay_control(ctx, host, req);
+            let data = handle_replay_control(ctx, host, session_id, req);
             (
                 200,
                 "OK",
@@ -3356,7 +3610,8 @@ impl Drop for ListenerGuard {
 }
 
 async fn serve_alarm_stream(
-    stream: &mut TcpStream,
+    reader: &mut BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
     peer_addr: SocketAddr,
     ctx: Arc<ItcContext>,
     session_id: String,
@@ -3370,15 +3625,18 @@ async fn serve_alarm_stream(
     };
     let mut rx = ctx.event_tx.subscribe();
     let mut logout_rx = ctx.logout_tx.subscribe();
-    let (mut reader, mut writer) = stream.split();
 
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary={BOUNDARY}\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
     );
-    writer.write_all(header.as_bytes()).await?;
-    write_chunk(&mut writer, format!("--{BOUNDARY}\r\n").as_bytes()).await?;
-    write_multipart_json(&mut writer, r#"{"type":"heartbeat"}"#).await?;
-    writer.flush().await?;
+    timeout(IO_TIMEOUT, async {
+        writer.write_all(header.as_bytes()).await?;
+        write_chunk(writer, format!("--{BOUNDARY}\r\n").as_bytes()).await?;
+        write_multipart_json(writer, r#"{"type":"heartbeat"}"#).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alarm stream init write timeout"))??;
 
     let mut hb = interval(ALARM_HEARTBEAT);
     hb.tick().await; // consume immediate first tick
@@ -3387,14 +3645,25 @@ async fn serve_alarm_stream(
     loop {
         tokio::select! {
             _ = shutdown.recv() => {
-                let _ = writer.write_all(b"0\r\n\r\n").await;
-                let _ = writer.flush().await;
+                let _ = timeout(IO_TIMEOUT, async {
+                    writer.write_all(b"0\r\n\r\n").await?;
+                    writer.flush().await
+                })
+                .await;
                 return Ok(());
             }
             logged_out = logout_rx.recv() => {
-                if let Ok(sid) = logged_out && sid == session_id {
-                    let _ = writer.write_all(b"0\r\n\r\n").await;
-                    let _ = writer.flush().await;
+                let should_close = match logged_out {
+                    Ok(sid) => sid == session_id,
+                    Err(broadcast::error::RecvError::Lagged(_)) => !ctx.is_session_active(&session_id),
+                    Err(broadcast::error::RecvError::Closed) => true,
+                };
+                if should_close {
+                    let _ = timeout(IO_TIMEOUT, async {
+                        writer.write_all(b"0\r\n\r\n").await?;
+                        writer.flush().await
+                    })
+                    .await;
                     return Ok(());
                 }
             }
@@ -3405,14 +3674,22 @@ async fn serve_alarm_stream(
                 }
             }
             _ = hb.tick() => {
-                write_multipart_json(&mut writer, r#"{"type":"heartbeat"}"#).await?;
-                writer.flush().await?;
+                timeout(IO_TIMEOUT, async {
+                    write_multipart_json(writer, r#"{"type":"heartbeat"}"#).await?;
+                    writer.flush().await
+                })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alarm heartbeat write timeout"))??;
             }
             msg = rx.recv() => {
                 match msg {
                     Ok(json_body) => {
-                        write_multipart_json(&mut writer, &json_body).await?;
-                        writer.flush().await?;
+                        timeout(IO_TIMEOUT, async {
+                            write_multipart_json(writer, &json_body).await?;
+                            writer.flush().await
+                        })
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alarm event write timeout"))??;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -3445,8 +3722,8 @@ async fn write_multipart_json<W: AsyncWriteExt + Unpin>(
     write_chunk(stream, part.as_bytes()).await
 }
 
-async fn write_json(
-    stream: &mut TcpStream,
+async fn write_json<W: AsyncWriteExt + Unpin>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     payload: &Value,
@@ -3463,9 +3740,13 @@ async fn write_json(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await
+    timeout(IO_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http response write timeout"))?
 }
 
 fn parse_digest_params(raw: &str) -> HashMap<String, String> {
@@ -3926,6 +4207,265 @@ mod tests {
         let stop_st = inst.action("stop_auto_events", json!({})).await.unwrap();
         assert_eq!(stop_st["enabled"], false);
         assert!(stop_st["sent_count"].as_u64().unwrap() >= 1);
+
+        inst.stop().await.unwrap();
+    }
+
+    #[test]
+    fn itc_config_port_collision_param_f64_duration_and_image_override_validation() {
+        // #51 port == rtsp_port rejected when non-zero
+        assert!(Config::parse(&json!({ "port": 8090, "rtsp_port": 8090 })).is_err());
+        assert!(Config::parse(&json!({ "port": 0, "rtsp_port": 0 })).is_ok());
+
+        // #51 param_f64 rejects NaN / Infinity
+        let req = ParsedRequest {
+            method: "POST".into(),
+            target: "/test?speed=NaN&other=inf".into(),
+            path: "/test".into(),
+            query: HashMap::from([
+                ("speed".into(), "NaN".into()),
+                ("other".into(), "inf".into()),
+                ("ok".into(), "2.5".into()),
+            ]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(req.param_f64(None, &["speed"]), None);
+        assert_eq!(req.param_f64(None, &["other"]), None);
+        assert_eq!(req.param_f64(None, &["ok"]), Some(2.5));
+
+        // #50 cross-midnight duration calculation
+        assert_eq!(
+            compute_frame_stream_duration_secs(
+                Some("2026-12-17 23:50:00"),
+                Some("2026-12-18 00:10:00")
+            ),
+            1200
+        );
+        assert_eq!(
+            compute_frame_stream_duration_secs(Some("23:50:00"), Some("00:10:00")),
+            1200
+        );
+        assert_eq!(
+            compute_frame_stream_duration_secs(
+                Some("2026-12-17 10:00:00"),
+                Some("2026-12-17 10:05:00")
+            ),
+            300
+        );
+
+        // #51 apply_alarm_overrides ignores empty string and enforces 4 MiB limit
+        let mut alarm = json!({
+            "PanoramaImgBase64": "AAAA",
+            "PanoramaImgLen": 3,
+        });
+        let mut empty_override = serde_json::Map::new();
+        empty_override.insert("PanoramaImgBase64".into(), json!(""));
+        apply_alarm_overrides(&mut alarm, &empty_override, 12345).unwrap();
+        assert_eq!(alarm["PanoramaImgBase64"], "AAAA");
+
+        let oversized_b64 = "A".repeat(((MAX_UPLOAD_IMAGE_BYTES + 16) / 3 + 1) * 4);
+        let mut big_override = serde_json::Map::new();
+        big_override.insert("PanoramaImgBase64".into(), json!(oversized_b64));
+        assert!(apply_alarm_overrides(&mut alarm, &big_override, 12345).is_err());
+    }
+
+    #[tokio::test]
+    async fn itc_read_request_pipelining_header_limit_and_truncated_body() {
+        // Pipelined Keep-Alive requests on a single BufReader do not drop the second request
+        let wire = b"GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\nhiGET /b HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\nbye";
+        let mut reader = BufReader::new(&wire[..]);
+        let r1 = read_request(&mut reader).await.unwrap().unwrap();
+        assert_eq!(r1.path, "/a");
+        assert_eq!(r1.body, b"hi");
+        let r2 = read_request(&mut reader).await.unwrap().unwrap();
+        assert_eq!(r2.path, "/b");
+        assert_eq!(r2.body, b"bye");
+
+        // Oversized header line without newline is rejected cleanly
+        let huge = vec![b'X'; MAX_HTTP_HEADER + 512];
+        let mut huge_reader = BufReader::new(&huge[..]);
+        assert!(read_request(&mut huge_reader).await.unwrap().is_none());
+
+        // Truncated body returns None instead of zero-filled buffer
+        let truncated = b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\nshort";
+        let mut trunc_reader = BufReader::new(&truncated[..]);
+        assert!(read_request(&mut trunc_reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn itc_digest_strict_checks_replay_cleanup_total_count_and_auto_event_generation() {
+        let driver = ItcNetTvDriver {
+            media: Arc::new(MediaLibrary::in_memory()),
+            platform: Arc::new(RwLock::new(PlatformSettings::default())),
+            traffic: Arc::new(TrafficMeter::default()),
+        };
+        let inst = driver
+            .start(DeviceSpec {
+                id: "itc-reg-test".into(),
+                name: "SimReg".into(),
+                driver: "itc_nettv".into(),
+                config: json!({
+                    "port": 0,
+                    "rtsp_port": 0,
+                    "username": "admin",
+                    "password": "secret",
+                    "channels": 2
+                }),
+            })
+            .await
+            .unwrap();
+        let snap = inst.snapshot().await;
+        let port = snap.details["sdk_port"].as_u64().unwrap() as u16;
+
+        // #51 Digest URI mismatch and bad qop rejected
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(
+            b"POST /TVAPI/V1.0/Basic/Login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).await.unwrap();
+        let www_auth = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+            .unwrap();
+        let params = parse_digest_params(www_auth.strip_prefix("Digest ").unwrap());
+        let nonce = &params["nonce"];
+        let ha1 = md5_hex("admin:ItcNetTV:secret");
+
+        // Mismatched URI
+        let bad_uri = "/TVAPI/V1.0/Other";
+        let ha2_bad = md5_hex(&format!("POST:{bad_uri}"));
+        let resp_bad_uri = md5_hex(&format!("{ha1}:{nonce}:00000001:cn1:auth:{ha2_bad}"));
+        let auth_bad_uri = format!(
+            "Digest username=\"admin\", realm=\"ItcNetTV\", nonce=\"{nonce}\", uri=\"{bad_uri}\", qop=auth, nc=00000001, cnonce=\"cn1\", response=\"{resp_bad_uri}\""
+        );
+        let mut s_bad = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s_bad
+            .write_all(
+                format!(
+                    "POST /TVAPI/V1.0/Basic/Login HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_bad_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw_bad = String::new();
+        s_bad.read_to_string(&mut raw_bad).await.unwrap();
+        assert!(raw_bad.starts_with("HTTP/1.1 401"));
+
+        // Invalid qop=auth-int
+        let good_uri = "/TVAPI/V1.0/Basic/Login";
+        let ha2_good = md5_hex(&format!("POST:{good_uri}"));
+        let resp_bad_qop = md5_hex(&format!("{ha1}:{nonce}:00000001:cn1:auth-int:{ha2_good}"));
+        let auth_bad_qop = format!(
+            "Digest username=\"admin\", realm=\"ItcNetTV\", nonce=\"{nonce}\", uri=\"{good_uri}\", qop=auth-int, nc=00000001, cnonce=\"cn1\", response=\"{resp_bad_qop}\""
+        );
+        let mut s_qop = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s_qop
+            .write_all(
+                format!(
+                    "POST /TVAPI/V1.0/Basic/Login HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_bad_qop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw_qop = String::new();
+        s_qop.read_to_string(&mut raw_qop).await.unwrap();
+        assert!(raw_qop.starts_with("HTTP/1.1 401"));
+
+        // #48 Pipelined Keep-Alive requests on live HTTP server + #51 replay cleanup on logout
+        let session_id = digest_login(port, "admin", "secret").await;
+        let mut ka_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req1 = format!(
+            "GET /TVAPI/V1.0/Basic/KeepLive?session_id={session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+        );
+        let req2 = format!(
+            "GET /TVAPI/V1.0/Device/GetInfo?session_id={session_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut both = Vec::new();
+        both.extend_from_slice(req1.as_bytes());
+        both.extend_from_slice(req2.as_bytes());
+        ka_sock.write_all(&both).await.unwrap();
+        let mut ka_resp = String::new();
+        timeout(Duration::from_secs(2), ka_sock.read_to_string(&mut ka_resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ka_resp.matches("HTTP/1.1 200 OK").count(), 2);
+
+        // Start a replay session, verify count == 1, then logout and verify count == 0
+        let _ = http_json_call(
+            port,
+            "POST",
+            &format!("/TVAPI/V1.0/Replay/Control?session_id={session_id}"),
+            Some(&json!({ "Channel": 1, "CtrlType": 1, "Speed": "NaN" })),
+        )
+        .await;
+        assert_eq!(inst.snapshot().await.details["replay_sessions"], 1);
+        let _ = http_json_call(
+            port,
+            "POST",
+            &format!("/TVAPI/V1.0/Basic/Logout?session_id={session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(inst.snapshot().await.details["replay_sessions"], 0);
+
+        // #50 Download with extreme i32::MAX startTime does not overflow
+        let mut dl_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        dl_sock
+            .write_all(
+                format!(
+                    "GET /download/sdk-replay/2026-12-17?id=2&startTime={}&endTime={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    i32::MAX,
+                    i32::MIN
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut dl_raw = Vec::new();
+        dl_sock.read_to_end(&mut dl_raw).await.unwrap();
+        assert!(String::from_utf8_lossy(&dl_raw).starts_with("HTTP/1.1 200 OK"));
+
+        // #51 TotalCount u32::MAX + 1 does not overflow
+        let ev = inst
+            .action(
+                "trigger_event",
+                json!({
+                    "event_type": "people_flow",
+                    "enter_count": u32::MAX,
+                    "leave_count": 1,
+                    "include_image": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ev["payload_preview"]["AlarmInfo"]["TotalCount"],
+            u64::from(u32::MAX) + 1
+        );
+
+        // #49 Rapid auto_events restart preserves enabled=true
+        inst.action(
+            "start_auto_events",
+            json!({ "scenario": "security", "interval_ms": 500, "max_count": 1 }),
+        )
+        .await
+        .unwrap();
+        inst.action(
+            "start_auto_events",
+            json!({ "scenario": "campus", "interval_ms": 5000, "max_count": 100 }),
+        )
+        .await
+        .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(inst.snapshot().await.details["auto_event"]["enabled"], true);
+        inst.action("stop_auto_events", json!({})).await.unwrap();
 
         inst.stop().await.unwrap();
     }

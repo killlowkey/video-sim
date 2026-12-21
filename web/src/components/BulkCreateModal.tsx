@@ -20,10 +20,10 @@ const PREFIXES: Record<string, string> = {
   gb28181: '国标相机', onvif: 'ONVIF相机', rtsp: 'RTSP流', itc_nettv: 'ITC设备', rtmp: 'RTMP推流', uniview: '宇视设备',
 }
 const COUNT_PRESETS = [5, 10, 20, 50]
-const PORT_KEYS = ['port', 'rtsp_port']
+const PORT_KEYS = ['port', 'rtsp_port', 'local_port']
 
-function bulkDefaults(fields: ReturnType<typeof parseSchemaFields>, driverId: string) {
-  const defaults = initialFormValues(fields)
+function bulkDefaults(fields: ReturnType<typeof parseSchemaFields>, driverId: string, gbGlobal?: GbSettings) {
+  const defaults = initialFormValues(fields, [], gbGlobal)
   if (driverId === 'gb28181') defaults.device_id = ''
   return defaults
 }
@@ -49,7 +49,7 @@ export function BulkCreateModal({
   const [startIndex, setStartIndex] = useState('1')
   const [portStep, setPortStep] = useState('1')
   const [drafts, setDrafts] = useState<Record<string, FormValues>>({})
-  const defaults = useMemo(() => bulkDefaults(fields, driverId), [fields, driverId])
+  const defaults = useMemo(() => bulkDefaults(fields, driverId, gbGlobal), [fields, driverId, gbGlobal])
   const values = drafts[driverId] ?? defaults
   const [errors, setErrors] = useState<FormErrors>({})
   const [autoStart, setAutoStart] = useState(false)

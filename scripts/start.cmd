@@ -9,6 +9,14 @@ if "%VIDEOSIM_DB%"=="" set "VIDEOSIM_DB=%SCRIPT_DIR%data\videosim.db"
 set "ACTION=run"
 if /I "%~1"=="start" (set "ACTION=start" & shift) else if /I "%~1"=="stop" (set "ACTION=stop" & shift) else if /I "%~1"=="restart" (set "ACTION=restart" & shift) else if /I "%~1"=="status" (set "ACTION=status" & shift) else if /I "%~1"=="run" (set "ACTION=run" & shift)
 
+set "EXTRA_ARGS="
+:collect_args
+if "%~1"=="" if [%1]==[] goto args_done
+set "EXTRA_ARGS=%EXTRA_ARGS% %1"
+shift
+goto collect_args
+:args_done
+
 if /I "%ACTION%"=="stop" goto do_stop
 if /I "%ACTION%"=="status" goto do_status
 
@@ -43,11 +51,11 @@ if /I "%ACTION%"=="restart" (
 )
 if /I "%ACTION%"=="start" goto do_start
 
-"%VIDEOSIM%" --host "%VIDEOSIM_HOST%" --port "%VIDEOSIM_PORT%" --db "%VIDEOSIM_DB%" %*
+"%VIDEOSIM%" --host "%VIDEOSIM_HOST%" --port "%VIDEOSIM_PORT%" --db "%VIDEOSIM_DB%"%EXTRA_ARGS%
 exit /b %ERRORLEVEL%
 
 :do_start
-start "VideoSim" /B "%VIDEOSIM%" --host "%VIDEOSIM_HOST%" --port "%VIDEOSIM_PORT%" --db "%VIDEOSIM_DB%" %*
+start "VideoSim" /B "%VIDEOSIM%" --host "%VIDEOSIM_HOST%" --port "%VIDEOSIM_PORT%" --db "%VIDEOSIM_DB%"%EXTRA_ARGS%
 echo VideoSim started in background on http://%VIDEOSIM_HOST%:%VIDEOSIM_PORT%
 exit /b 0
 

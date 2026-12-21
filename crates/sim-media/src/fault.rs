@@ -134,7 +134,10 @@ impl FaultInjector {
     }
 
     pub fn should_drop_packet(&mut self, profile: &NetFaultProfile) -> bool {
-        if !profile.enabled || profile.packet_loss_pct <= 0.0 {
+        if !profile.enabled
+            || !profile.packet_loss_pct.is_finite()
+            || profile.packet_loss_pct <= 0.0
+        {
             self.burst_remaining = 0;
             return false;
         }
@@ -143,8 +146,11 @@ impl FaultInjector {
             return true;
         }
         let burst = profile.burst_loss_len.max(1);
-        // Scale trigger probability by burst length so average loss matches packet_loss_pct.
-        let trigger_pct = profile.packet_loss_pct / f32::from(burst);
+        let l = (f64::from(profile.packet_loss_pct) / 100.0).clamp(0.0, 1.0);
+        let b = f64::from(burst);
+        // Exact renewal-process inversion so steady-state drop rate matches packet_loss_pct:
+        // l = p * b / (1 + p * (b - 1))  =>  p = l / (b * (1 - l) + l).
+        let trigger_pct = (l / (b * (1.0 - l) + l) * 100.0) as f32;
         if self.next_pct() < trigger_pct {
             self.burst_remaining = burst.saturating_sub(1);
             return true;
@@ -157,7 +163,7 @@ impl FaultInjector {
             return None;
         }
         let jitter = if profile.jitter_ms > 0 {
-            (self.next_u64() % u64::from(profile.jitter_ms + 1)) as u32
+            (self.next_u64() % (u64::from(profile.jitter_ms) + 1)) as u32
         } else {
             0
         };
@@ -238,5 +244,27 @@ mod tests {
             }
         }
         assert!((50..=160).contains(&mutated), "mutated={mutated}");
+    }
+
+    #[test]
+    fn burst_loss_rate_matches_target_at_high_loss_and_jitter_no_overflow() {
+        let profile = NetFaultProfile {
+            enabled: true,
+            packet_loss_pct: 50.0,
+            burst_loss_len: 10,
+            delay_ms: 0,
+            jitter_ms: u32::MAX,
+            ..Default::default()
+        };
+        let mut inj = FaultInjector::new(12345);
+        let total = 200_000usize;
+        let dropped = (0..total)
+            .filter(|_| inj.should_drop_packet(&profile))
+            .count();
+        let rate = dropped as f64 / total as f64;
+        // Exact renewal inversion should yield ~0.50 (old formula yielded ~0.357).
+        assert!((0.48..=0.52).contains(&rate), "rate={rate}");
+        // Must not overflow when jitter_ms == u32::MAX.
+        let _ = inj.extra_delay(&profile);
     }
 }
